@@ -14,10 +14,12 @@
   <a href="docs/DAUNTLESS_1_14_7_PORT.md"><img alt="Dauntless: 1.14.7" src="https://img.shields.io/badge/Dauntless-1.14.7-orange"></a>
   <a href="https://github.com/pranav158/Mystic-Paradox/releases"><img alt="Launcher: download" src="https://img.shields.io/badge/launcher-download-brightgreen"></a>
   <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-lightgrey">
+  <img alt="Status: rewrite in progress" src="https://img.shields.io/badge/status-rewrite%20in%20progress-yellow">
   <a href="https://discord.gg/e3HuAZGdU3"><img alt="Discord: join the server" src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
 <p align="center">
+  <a href="#-mystic-paradox-is-being-rewritten">The rewrite</a> ·
   <a href="#-play-on-the-official-server">Play</a> ·
   <a href="#-whats-in-the-game">What works</a> ·
   <a href="#-host-your-own-server">Host your own</a> ·
@@ -44,7 +46,28 @@
 > [!IMPORTANT]
 > Unofficial and community-developed. Not affiliated with, endorsed by, or sponsored by Phoenix Labs,
 > Epic Games, Forte Labs, or any current or former Dauntless rights holder. This repository ships
-> **source code only** — no game files, SDK or game data.
+> **source code only** — no game files, SDK, game data or assets.
+
+## 🔧 Mystic Paradox is being rewritten
+
+> [!IMPORTANT]
+> Mystic Paradox is being rebuilt from the ground up: the server stack, the launcher, realms, game performance and parts
+> of the game side. The new code is written from scratch and does not reuse the old code this project started from. The
+> official server keeps running while the work goes on.
+>
+> **Some of the new code may be published here from time to time; what is published, and when, is up to the
+> maintainer.** The official server runs newer code than `main`, and `main` holds the latest public version.
+
+If you use code from this project, keep the credits and follow the [license](#-license-and-credits), also for code that
+has been refactored or rewritten with tools.
+
+### What this repository will not contain
+
+- **Game files, assets and game data** — nothing from the game, nothing extracted from it, and no SDK.
+- **Our own art and content** — new models, armour, animations, icons and other assets made for the official server
+  are not published here.
+- **Server infrastructure** — the official server's hosting, deployment and moderation tools.
+- **Anti-cheat** and other parts whose purpose depends on not being public.
 
 ## 🎮 Play on the official server
 
@@ -82,12 +105,9 @@ Everything here runs on the official server today.
 | **Dauntless 1.14.7** (CL `647472`) | ✅ **Live** on the official server; `main` targets 1.14.7 — [progress notes](docs/DAUNTLESS_1_14_7_PORT.md) · [co-op and realms](docs/SELF_HOSTING.md#co-op-hunts-and-paradox-realms) |
 | **Dauntless 1.12.0** (CL `392819`) | 🗄️ Legacy, no longer updated — build it from the [`dauntless-1.12.0`](https://github.com/pranav158/Mystic-Paradox/tree/dauntless-1.12.0) tag |
 
-The official server runs a newer build than `main`: its code is published here in stages, so some of what you
-play may not be in this repository yet.
-
 ## 🏠 Host your own server
 
-Run Mystic Paradox for yourself and your friends, from source:
+Run Mystic Paradox for yourself and your friends, from source. These steps are for the current code in `main`.
 
 1. **Read the [FAQ](docs/FAQ.md)** — what the project is, what it isn't, and where to get help.
 2. **Install Dauntless 1.14.7** from Epic with your own account — [Installing Dauntless](docs/INSTALLING_DAUNTLESS.md).
@@ -112,6 +132,8 @@ Run Mystic Paradox for yourself and your friends, from source:
 
 ## 🗂️ Repository layout
 
+The current layout; it will change with the rewrite.
+
 | Folder | What it is |
 |---|---|
 | [`ParadoxBackend`](ParadoxBackend) | Account and metagame backend (login, characters, inventory, progression, store, party, co-op hunts, Paradox realms…) — Node/TypeScript + MongoDB (or SQLite for a local realm) |
@@ -132,15 +154,28 @@ Run Mystic Paradox for yourself and your friends, from source:
   configuration with secrets removed, reproduction steps and logs.
 - 🔒 **Security problems:** report them privately — see [SECURITY.md](SECURITY.md).
 
-Pull requests are welcome. Never submit game files, leaked source or secrets. Project support is not
-provided on Reddit.
+Pull requests are welcome. While the rewrite is in progress, a change to a part that is being rewritten may not be
+merged; ask on Discord first. Never submit game files, leaked source or secrets. Project support is not provided on
+Reddit.
+
+## 🕰️ History
+
+| When | What |
+|---|---|
+| **July 2026** | Mystic Paradox starts from **Undaunted**, a private server stack for Dauntless 1.4.4, used as the upstream |
+| **July 2026** | The stack is ported to **Dauntless 1.12.0**: backend and game runtime moved to the newer game build |
+| **October 2026** | Ported again to **Dauntless 1.14.7**, the game's final release; Paradox realms (player-hosted hubs and hunts) go live |
+| **November 2026** | The rewrite begins: the whole project is rebuilt with new code |
 
 ## 📜 License and credits
 
 [AGPL-3.0-only](LICENSE), with additional terms in [ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md) — details in
 [Scope and legal](docs/SCOPE_AND_LEGAL.md).
 
-- Based on **[Undaunted](https://github.com/SyST3MDeV/Undaunted)** by gwog / Gregory Morford (AGPLv3).
+- Upstream: **[Undaunted](https://github.com/SyST3MDeV/Undaunted)** by gwog / Gregory Morford (AGPLv3), the
+  Dauntless 1.4.4 server stack this project started from. Mystic Paradox ported that stack to Dauntless 1.12.0 and
+  then to 1.14.7.
+- The rewrite replaces the whole project with new code, not only the parts that came from Undaunted.
 - **Mystic Paradox** is a separate community project with substantial independent changes, maintained
   by **Mystic / Pranav Karande**.
 - Development assistance: [Claude](https://www.anthropic.com/claude) (Anthropic).
