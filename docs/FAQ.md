@@ -4,8 +4,8 @@ Answers to the questions I receive most often about Mystic Paradox.
 
 ## Can you add the game files and generated SDK files to the repository?
 
-No. The game files and generated SDK files contain intellectual property belonging to Phoenix Labs
-and/or Forte Labs. I cannot upload, distribute or provide them. You must obtain the required game
+No. Dauntless, its files, assets and the SDK headers belong to Phoenix Labs and its owners and are not
+distributed here. I cannot upload, distribute or provide them. You must obtain the required game
 files lawfully and generate the SDK from your own compatible installation by following
 [Generating the SDK](GENERATING_SDK.md) and [Generating game data](GENERATING_GAME_DATA.md).
 
@@ -14,6 +14,18 @@ files lawfully and generate the SDK from your own compatible installation by fol
 Yes. Mystic Paradox gets updates most weeks: fixes, new features and events. The launcher installs them by
 itself, and news and changelogs are posted on our [Discord server](https://discord.gg/e3HuAZGdU3). How the final release was
 ported is in [DAUNTLESS_1_14_7_PORT.md](DAUNTLESS_1_14_7_PORT.md).
+
+## Is the latest code in this repository?
+
+No. The source here is the code Mystic Paradox released before 10 November 2026, under AGPL-3.0. Later releases are
+not published here and are not open source. [NOTICE.md](../NOTICE.md) has the details.
+
+## Why is DLSS not included?
+
+NVIDIA DLSS and Reflex are not included: NVIDIA's licence (section 4(e)) does not allow its SDK to
+become subject to an open-source licence such as the AGPL, so they are kept in a separate module that is not part of this repository. AMD FidelityFX
+Super Resolution 2.2 is included under its own MIT licence; [ParadoxRuntime/fsr](../ParadoxRuntime/fsr/README.md)
+says how to turn it on.
 
 ## Is there a public server or launcher?
 

@@ -155,7 +155,8 @@ servers.
 
 ### The Gauntlet, guilds and more (17 October to early November 2026)
 
-On the official server; the code reaches this repository in stages.
+On the official server. This repository holds the code released before 10 November 2026; the rest runs only on the
+official server.
 
 - **The Gauntlet** is open, with its season leaderboard, and **guilds** work.
 - **Leaderboards**, **Slayer's Path**, the **Hunt Pass**, **loadouts**, **pets** and the in-game store are saved on
@@ -164,7 +165,7 @@ On the official server; the code reaches this repository in stages.
 - **Paradox Isle events**, with their own rewards.
 - **Chat** works in the 1.14.7 client.
 - **DLSS upscaling** (NVIDIA DLSS), turned on in the launcher's settings. The DLSS module is not part of this
-  repository.
+  repository. **AMD FSR 2.2** is in this repository's runtime ([ParadoxRuntime/fsr](../ParadoxRuntime/fsr/README.md)).
 
 ### Still open
 

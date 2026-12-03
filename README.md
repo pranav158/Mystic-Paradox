@@ -1,27 +1,26 @@
 <p align="center">
-  <img src="docs/assets/banner.webp" alt="Mystic Paradox — open-source Dauntless server project" width="100%">
+  <img src="docs/assets/banner.webp" alt="Mystic Paradox — Dauntless private server project" width="100%">
 </p>
 
 <h1 align="center">Mystic Paradox</h1>
 
 <p align="center">
-  <b>Open-source private server for Dauntless</b> — play Dauntless 1.14.7 again on the official Mystic Paradox
-  server, or run a server of your own.
+  <b>Private server for Dauntless</b> — play Dauntless 1.14.7 again on the official Mystic Paradox server. This
+  repository holds the code released before 10 November 2026, under AGPL-3.0.
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-blue"></a>
+  <a href="NOTICE.md"><img alt="License: AGPL-3.0-only, code before 10 November 2026" src="https://img.shields.io/badge/license-AGPL--3.0--only%20(before%2010%20Nov%202026)-blue"></a>
   <a href="docs/DAUNTLESS_1_14_7_PORT.md"><img alt="Dauntless: 1.14.7" src="https://img.shields.io/badge/Dauntless-1.14.7-orange"></a>
   <a href="https://github.com/pranav158/Mystic-Paradox/releases"><img alt="Launcher: download" src="https://img.shields.io/badge/launcher-download-brightgreen"></a>
   <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-lightgrey">
-  <img alt="Status: rewrite in progress" src="https://img.shields.io/badge/status-rewrite%20in%20progress-yellow">
   <a href="https://discord.gg/e3HuAZGdU3"><img alt="Discord: join the server" src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
 <p align="center">
-  <a href="#-mystic-paradox-is-being-rewritten">The rewrite</a> ·
+  <a href="#-what-this-repository-holds">This repository</a> ·
   <a href="#-play-on-the-official-server">Play</a> ·
-  <a href="#-whats-in-the-game">What works</a> ·
+  <a href="#-on-the-official-server">Official server</a> ·
   <a href="#-host-your-own-server">Host your own</a> ·
   <a href="#-documentation">Docs</a> ·
   <a href="docs/FAQ.md">FAQ</a> ·
@@ -48,26 +47,25 @@
 > Epic Games, Forte Labs, or any current or former Dauntless rights holder. This repository ships
 > **source code only** — no game files, SDK, game data or assets.
 
-## 🔧 Mystic Paradox is being rewritten
+## 📦 What this repository holds
 
 > [!IMPORTANT]
-> Mystic Paradox is being rebuilt from the ground up: the server stack, the launcher, realms, game performance and parts
-> of the game side. The new code is written from scratch and does not reuse the old code this project started from. The
-> official server keeps running while the work goes on.
->
-> **Some of the new code may be published here from time to time; what is published, and when, is up to the
-> maintainer.** The official server runs newer code than `main`, and `main` holds the latest public version.
+> The source here is the code Mystic Paradox released before 10 November 2026, under AGPL-3.0. Later releases are not
+> published here and are not open source.
 
-If you use code from this project, keep the credits and follow the [license](#-license-and-credits), also for code that
-has been refactored or rewritten with tools.
+The official server runs a newer, rewritten version that is not published here. If you use code from this project, keep
+the credits and follow the [license](#-license-and-credits), also for code that has been refactored or rewritten with
+tools.
 
-### What this repository will not contain
+### What this repository does not contain
 
-- **Game files, assets and game data** — nothing from the game, nothing extracted from it, and no SDK.
-- **Our own art and content** — new models, armour, animations, icons and other assets made for the official server
-  are not published here.
-- **Server infrastructure** — the official server's hosting, deployment and moderation tools.
+- **Game files, assets and game data** — Dauntless, its files, assets and the SDK headers belong to Phoenix Labs and its
+  owners and are not distributed here. Nothing extracted from the game either, such as store or catalogue tables.
+- **Our own art and content** — new models, armour, animations, icons and other assets made for the official server.
 - **Anti-cheat** and other parts whose purpose depends on not being public.
+- **NVIDIA DLSS and Reflex** — NVIDIA's licence (section 4(e)) does not allow its SDK to become
+  subject to an open-source licence such as the AGPL, so they are kept in a separate module that is not part of this repository. AMD FidelityFX Super
+  Resolution 2.2 is included under its own MIT licence.
 
 ## 🎮 Play on the official server
 
@@ -80,9 +78,10 @@ has been refactored or rewritten with tools.
 
 Questions, news and help are on our [Discord server](https://discord.gg/e3HuAZGdU3).
 
-## ✨ What's in the game
+## ✨ On the official server
 
-Everything here runs on the official server today.
+The official server runs a newer, rewritten version of the Mystic Paradox code that is not published here. This is
+what players get there today. It is not a list of what this repository contains.
 
 - **Hubs:** Ramsgate and the Training Grounds.
 - **Hunts:** the Shattered Isles and the Hunting Grounds, **Escalations**, **Trials**, **the Gauntlet** and
@@ -95,8 +94,9 @@ Everything here runs on the official server today.
   **Mystic Relay**, so the game does not depend on rented game servers. Host a realm of your own from the launcher
   and choose who can join: Solo, Allowlisted or Public. A self-hosted server can run realms too, or classic
   dedicated hubs and hunts.
-- **Graphics:** NVIDIA **DLSS** upscaling, turned on in the launcher's settings. The DLSS module is not part of this
-  repository.
+- **Graphics:** NVIDIA **DLSS** upscaling, turned on in the launcher's settings; the DLSS module is not part of this
+  repository. AMD **FSR 2.2** is in this repository's runtime, off unless switched on (see
+  [ParadoxRuntime/fsr](ParadoxRuntime/fsr/README.md)).
 - **Launcher:** sign in with email or Discord; the launcher and the game's runtime update themselves; install checks;
   and **About → Check this build** confirms that your launcher and its files match the official release.
 
@@ -132,7 +132,7 @@ Run Mystic Paradox for yourself and your friends, from source. These steps are f
 
 ## 🗂️ Repository layout
 
-The current layout; it will change with the rewrite.
+The layout of the code released before 10 November 2026.
 
 | Folder | What it is |
 |---|---|
@@ -154,8 +154,8 @@ The current layout; it will change with the rewrite.
   configuration with secrets removed, reproduction steps and logs.
 - 🔒 **Security problems:** report them privately — see [SECURITY.md](SECURITY.md).
 
-Pull requests are welcome. While the rewrite is in progress, a change to a part that is being rewritten may not be
-merged; ask on Discord first. Never submit game files, leaked source or secrets. Project support is not provided on
+Pull requests are welcome. The official server runs a newer, rewritten version, so a change here may not reach it;
+ask on Discord first. Never submit game files, leaked source or secrets. Project support is not provided on
 Reddit.
 
 ## 🕰️ History
@@ -165,22 +165,34 @@ Reddit.
 | **July 2026** | Mystic Paradox starts from **Undaunted**, a private server stack for Dauntless 1.4.4, used as the upstream |
 | **July 2026** | The stack is ported to **Dauntless 1.12.0**: backend and game runtime moved to the newer game build |
 | **October 2026** | Ported again to **Dauntless 1.14.7**, the game's final release; Paradox realms (player-hosted hubs and hunts) go live |
-| **November 2026** | The rewrite begins: the whole project is rebuilt with new code |
+| **10 November 2026** | Releases from this date on are not open source; this repository keeps the code released before it |
 
 ## 📜 License and credits
 
-[AGPL-3.0-only](LICENSE), with additional terms in [ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md) — details in
-[Scope and legal](docs/SCOPE_AND_LEGAL.md).
+The source here is the code Mystic Paradox released before 10 November 2026, under AGPL-3.0
+([AGPL-3.0-only](LICENSE), with additional terms in [ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md)). Later releases are
+not published here and are not open source. Details in [Scope and legal](docs/SCOPE_AND_LEGAL.md) and
+[NOTICE.md](NOTICE.md).
 
-- Upstream: **[Undaunted](https://github.com/SyST3MDeV/Undaunted)** by gwog / Gregory Morford (AGPLv3), the
-  Dauntless 1.4.4 server stack this project started from. Mystic Paradox ported that stack to Dauntless 1.12.0 and
-  then to 1.14.7.
-- The rewrite replaces the whole project with new code, not only the parts that came from Undaunted.
-- **Mystic Paradox** is a separate community project with substantial independent changes, maintained
-  by **Mystic / Pranav Karande**.
+- **Backend and runtime:** they began as a modified version of
+  **[Undaunted](https://github.com/SyST3MDeV/Undaunted)** by gwog / Gregory Morford (AGPL-3.0), the Dauntless 1.4.4
+  server stack this project started from. The code in this repository is that version, as released before
+  10 November 2026. Mystic Paradox has since rewritten the codebase. What stays the same is what the game itself
+  defines: its endpoints, request and reply formats, status codes and engine hooks. Any server for Dauntless has to match these. They belong to the game, not to
+  Undaunted, and the 1.14.7 hooks are our own reverse-engineering work.
+- **Launcher, transport and runtime loader:** our own work; the loader builds on
+  [coldloader-proxy](https://github.com/denuvosanctuary/coldloader-proxy), whose licence (LGPL-3.0) still covers its
+  parts. Versions released before 10 November 2026 were published under AGPL-3.0, and those copies keep that licence.
+  From 10 November 2026 they are rewritten, proprietary, and no longer offered under the AGPL.
+- **The game:** Dauntless, its files, assets and the SDK headers belong to Phoenix Labs and its owners and are not
+  distributed here.
+- **Graphics:** NVIDIA DLSS and Reflex are not included: NVIDIA's licence (section 4(e)) does not
+  allow its SDK to become subject to an open-source licence such as the AGPL, so they are kept in a separate module that is not part of this repository.
+  AMD FidelityFX Super Resolution 2.2 is included under its own MIT licence.
+- **Mystic Paradox** is a separate community project, maintained by **Mystic / Pranav Karande**.
 - Development assistance: [Claude](https://www.anthropic.com/claude) (Anthropic).
-- DLSS upscaling uses **NVIDIA DLSS**. NVIDIA and DLSS are trademarks and/or registered trademarks of NVIDIA
-  Corporation in the U.S. and other countries.
+- AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. NVIDIA, DLSS and Reflex are trademarks and/or
+  registered trademarks of NVIDIA Corporation in the U.S. and other countries.
 
 Full provenance in [NOTICE.md](NOTICE.md).
 
