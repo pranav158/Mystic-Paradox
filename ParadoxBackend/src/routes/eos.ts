@@ -233,7 +233,6 @@ eosRouter.post("/account/api/oauth/token", async (req, res) => {
             res.send();
             return;
         }
-
         const TargetChangelist = Number(process.env.TARGET_CHANGELIST ?? NaN);
 
         // Fails closed if TARGET_CHANGELIST is unset/misconfigured, not open.
@@ -260,7 +259,7 @@ eosRouter.post("/account/api/oauth/token", async (req, res) => {
         // lifetime therefore invalidates the code instead of allowing stale beta access.
         try {
             const RuntimeChannel = ParseRuntimeChannel(CodeRecord.runtimeChannel);
-            AssertRuntimeChannelMatchesAccount(RuntimeChannel, Account.roles);
+            AssertRuntimeChannelMatchesAccount(RuntimeChannel, Account.roles, Account.userId);
             AssertRuntimeHashApproved(RuntimeChannel, CodeRecord.runtimeSha256);
         } catch (error) {
             const Code = error instanceof LauncherApiError ? error.code : "INTERNAL";
@@ -310,7 +309,7 @@ eosRouter.post("/account/api/oauth/token", async (req, res) => {
 });
 
 eosRouter.get("/account/api/oauth/verify", (req, res) => {
-    logger.info("Verifying token");
+    logger.debug("Verifying token");
 
     const Token = GetBearerToken(req);
 

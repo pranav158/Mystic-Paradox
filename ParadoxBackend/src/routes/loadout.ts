@@ -19,12 +19,11 @@ import {
 } from "../controllers/loadout";
 import {
     MAX_TOTAL_LOADOUT_SLOTS,
-    ResolvePlayerJourneyTotalLoadoutSlots,
     ResolveWireLoadoutSlotCounts
 } from "../loadoutSlots";
+import { PurchasedLoadoutSlots, ResolveEntitledLoadoutSlots } from "../loadoutEntitlement";
 import { CharacterOwnershipError } from "../controllers/starterManifest";
 import {
-    GetPlayerJourney,
     HostWriteHooks,
     IsHostRuntimeAuth,
     RefuseUnauthorizedHostWrite,
@@ -45,11 +44,12 @@ const NO_PLAYER_SENTINEL = "INVALID";
 // [2026-10-08] Slot counts come from ResolveWireLoadoutSlotCounts: the default slot is a CHARACTER slot on the
 // wire (see the helper). The old 1 account + (N-1) character split made the gameserver re-request /unlock/1
 // after every response, forever. Totals, caps and UI tiles are unchanged.
-function LoadoutPayload(Loadouts: any[], Persistent: any, ActiveIndex: number) {
+// [2026-11-02] `Purchased`: the account's bought slots (loadoutEntitlement.ts), reported as account slots.
+function LoadoutPayload(Loadouts: any[], Persistent: any, ActiveIndex: number, Purchased: number) {
     return {
         loadouts: Loadouts,
         persistent: Persistent,
-        ...ResolveWireLoadoutSlotCounts(Loadouts.length),
+        ...ResolveWireLoadoutSlotCounts(Loadouts.length, Purchased),
         active_index: ActiveIndex,
         needs_migration: false
     };
@@ -102,7 +102,13 @@ function NoteLoadoutUnlockRequest(UserId: string, CharacterId: string, Delta: nu
     } catch { /* diagnostic only */ }
 }
 
-loadoutRouter.get("/loadout/:userId//all", HasParadoxBackendAuth, async (req: any, res) => {
+// [2026-11-04] GET .../slotcount (the client's GetCharacterSlotCountEndpoint, FOnlineLoadoutPhoenix::GetLoadoutSlotCount): the
+// client asks it right after a loadout slot purchase. Without the route it got a 404 and showed "Unable to save your loadout. Please
+// try again later." although the slot was granted and paid. It answers exactly what /all answers: the slot counts are fields of the
+// same payload (num_/max_account_slots, num_/max_character_slots), and the row grows to the entitled total first.
+const LOADOUT_READ_PATHS = ["all", "slotcount"] as const;
+
+for (const Path of LOADOUT_READ_PATHS) loadoutRouter.get(`/loadout/:userId//${Path}`, HasParadoxBackendAuth, async (req: any, res) => {
     const RequestorAccountId = req.AuthData.IsGameserver ? req.params.userId : req.AuthData.userId;
 
     if(RequestorAccountId === NO_PLAYER_SENTINEL){
@@ -117,7 +123,7 @@ loadoutRouter.get("/loadout/:userId//all", HasParadoxBackendAuth, async (req: an
     res.send();
 });
 
-loadoutRouter.get("/loadout/:userId/:characterId/all", HasParadoxBackendAuth, async (req: any, res) => {
+for (const Path of LOADOUT_READ_PATHS) loadoutRouter.get(`/loadout/:userId/:characterId/${Path}`, HasParadoxBackendAuth, async (req: any, res) => {
     const RequestorAccountId = req.AuthData.IsGameserver ? req.params.userId : req.AuthData.userId;
     const CharacterId = req.params.characterId;
 
@@ -130,7 +136,13 @@ loadoutRouter.get("/loadout/:userId/:characterId/all", HasParadoxBackendAuth, as
     }
 
     let State: Awaited<ReturnType<typeof GetLoadoutStateForUserIdAndCharacterId>>;
+    let Purchased = 0;
     try {
+        // [2026-11-02] A slot bought in the store (or unlocked on Slayer's Path) is there at the next read: the row grows to the
+        // entitled total (monotonic, appended at the end, so no saved loadout moves).
+        const Entitled = await ResolveEntitledLoadoutSlots(RequestorAccountId);
+        Purchased = Entitled.purchased;
+        await EnsureTotalLoadoutSlots(RequestorAccountId, CharacterId, Entitled.total);
         State = await GetLoadoutStateForUserIdAndCharacterId(RequestorAccountId, CharacterId);
     } catch (Err) {
         if (Err instanceof CharacterOwnershipError) {
@@ -142,13 +154,13 @@ loadoutRouter.get("/loadout/:userId/:characterId/all", HasParadoxBackendAuth, as
         throw Err;
     }
 
-    logger.info(`Fetched ${State.loadouts.length} loadout(s) for userId ${RequestorAccountId} and characterId ${CharacterId}`);
+    logger.info(`Fetched ${State.loadouts.length} loadout(s) for userId ${RequestorAccountId} and characterId ${CharacterId}${Path === "all" ? "" : ` (${Path})`}`);
 
     res.status(200);
     res.json({
         code: null,
         message: "OK",
-        payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex)
+        payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex, Purchased)
     });
 });
 
@@ -194,10 +206,12 @@ loadoutRouter.post("/loadout/:userId/:characterId/unlock/:numSlots", HasParadoxB
     }
 
     let State: Awaited<ReturnType<typeof GetLoadoutStateForUserIdAndCharacterId>>;
+    let Purchased = 0;
     try {
-        const Journey = await GetPlayerJourney(RequestorAccountId);
-        const AuthoritativeTotalSlots = ResolvePlayerJourneyTotalLoadoutSlots(Journey?.nodes);
-        await EnsureTotalLoadoutSlots(RequestorAccountId, CharacterId, AuthoritativeTotalSlots);
+        // [2026-11-02] The authoritative total is the Slayer's Path slots plus the slots bought in the store.
+        const Entitled = await ResolveEntitledLoadoutSlots(RequestorAccountId);
+        Purchased = Entitled.purchased;
+        await EnsureTotalLoadoutSlots(RequestorAccountId, CharacterId, Entitled.total);
         State = await GetLoadoutStateForUserIdAndCharacterId(RequestorAccountId, CharacterId);
     } catch (Err) {
         if (Err instanceof CharacterOwnershipError) {
@@ -208,7 +222,7 @@ loadoutRouter.post("/loadout/:userId/:characterId/unlock/:numSlots", HasParadoxB
         throw Err;
     }
 
-    const Wire = ResolveWireLoadoutSlotCounts(State.loadouts.length);
+    const Wire = ResolveWireLoadoutSlotCounts(State.loadouts.length, Purchased);
     logger.info(`Loadout slot entitlement reconciled userId=${RequestorAccountId} characterId=${CharacterId} gameserverDelta=${RequestedAdditionalSlots} authoritativeTotalSlots=${State.loadouts.length} wire=account:${Wire.num_account_slots}/${Wire.max_account_slots},character:${Wire.num_character_slots}/${Wire.max_character_slots}`);
     NoteLoadoutUnlockRequest(RequestorAccountId, CharacterId, RequestedAdditionalSlots, State.loadouts.length);
     // [2026-10-15] A host's unlock is tagged like its other writes (the summary holds counts only, no ids).
@@ -218,7 +232,7 @@ loadoutRouter.post("/loadout/:userId/:characterId/unlock/:numSlots", HasParadoxB
     res.status(200).json({
         code: null,
         message: "OK",
-        payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex)
+        payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex, Purchased)
     });
 });
 
@@ -260,7 +274,7 @@ loadoutRouter.post("/loadout/:userId/:characterId/active/:index", HasParadoxBack
     res.status(200).json({
         code: null,
         message: "OK",
-        payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex)
+        payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex, await PurchasedLoadoutSlots(RequestorAccountId))
     });
 });
 
@@ -329,7 +343,7 @@ loadoutRouter.post("/loadout/:userId/:characterId/:index", HasParadoxBackendAuth
         res.json({
             code: null,
             message: "OK",
-            payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex)
+            payload: LoadoutPayload(State.loadouts, State.persistent, State.activeIndex, await PurchasedLoadoutSlots(RequestorAccountId))
         });
     }
     else{

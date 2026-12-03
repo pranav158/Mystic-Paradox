@@ -12,6 +12,7 @@ import {
     ApplyMasteryReport,
     ApplyMasteryReportWithPlan,
     BuildMasteryObjectiveCheck,
+    BuildMasteryXpBarCheck,
     DescribeMasteryLimits,
     HOST_MASTERY_MAX_COMPLETED_COUNT,
     HOST_MASTERY_MAX_NEWLY_COMPLETED,
@@ -19,6 +20,8 @@ import {
     HostMasteryLimits,
     HostObjectiveIdRefusal,
     IsMasteryObjectiveIdShape,
+    IsMasteryXpBarIdShape,
+    LaterXpBarState,
     MasteryCardTrackFor,
     MasteryHostLimits,
     PlanMasteryReport,
@@ -421,4 +424,84 @@ test("applying without limits reads and writes exactly what it did before (no to
     assert.deepEqual(Fake.Increments.sort(), [["MasteryTrack_PlayerLevel", 70], ["MasteryTrack_Weapon_Axe", 70]]);
     assert.deepEqual(Fake.Reads, []);                                                        // every claimed track was credited, so none was read back
     assert.equal(Applied.plan.newlyCompleted.length, 70);
+});
+
+// ---- [2026-10-26] mastery card XP bars: one state, ordered by level, then value -----------------------------------------------
+
+const PrestigeBar = "MasteryObjective_Weapon_Axe_Mantis_PrestigeXP";
+const BaseBar = "MasteryObjective_Weapon_Axe_Mantis_XP";
+const IsBar = (Id: string) => Id === PrestigeBar || Id === BaseBar;
+
+test("the later of two XP-bar states is the higher level, or at the same level the higher value", () => {
+    assert.deepEqual(LaterXpBarState(undefined, { value: 50, completedCount: 0 }), { value: 50, completedCount: 0 });
+    assert.deepEqual(LaterXpBarState({ value: 950, completedCount: 10 }, { value: 50, completedCount: 11 }), { value: 50, completedCount: 11 });
+    assert.deepEqual(LaterXpBarState({ value: 50, completedCount: 11 }, { value: 990, completedCount: 10 }), { value: 50, completedCount: 11 });
+    assert.deepEqual(LaterXpBarState({ value: 50, completedCount: 11 }, { value: 70, completedCount: 11 }), { value: 70, completedCount: 11 });
+    assert.deepEqual(LaterXpBarState({ value: 70, completedCount: 11 }, { value: 60, completedCount: 11 }), { value: 70, completedCount: 11 });
+});
+
+test("a prestige bar that filled is stored at its new level with its remainder, not clamped, so the next fight does not pay again", () => {
+    // The live case (7edfa0da, 26 Oct): stored level 10 with a full bar; the fight adds a level, keeps the remainder and pays a core.
+    const Body = { progress_tracks: [], objectives: [Done(PrestigeBar, 50, 11), Done("MasteryObjective_Weapon_Hammer_Generic_Damage8", 5, 99)] };
+    const Plan = PlanMasteryReport(Body, Stored([[PrestigeBar, 950, 10]]), Limits(), IsBar);
+    assert.deepEqual(Plan.objectives.find((Row) => Row.objectiveId === PrestigeBar), { objectiveId: PrestigeBar, value: 50, completedCount: 11, xpBar: true });
+    assert.deepEqual(Plan.merged.get(PrestigeBar), { value: 50, completedCount: 11 });                 // the response hands back the remainder
+    assert.deepEqual(Plan.clamped, ["MasteryObjective_Weapon_Hammer_Generic_Damage8 count 99->10"]);   // other objectives keep the clamp
+    assert.equal(Plan.objectives.find((Row) => Row.objectiveId === "MasteryObjective_Weapon_Hammer_Generic_Damage8")?.xpBar, undefined);
+    assert.equal(Plan.newlyCompleted.includes(PrestigeBar), false);                                     // a level-up is not a new completion
+
+    // A report from before that fight (level 10, a fuller bar) arriving late cannot take the bar back.
+    const Stale = PlanMasteryReport({ progress_tracks: [], objectives: [Done(PrestigeBar, 990, 10)] }, Stored([[PrestigeBar, 50, 11]]), Limits(), IsBar);
+    assert.deepEqual(Stale.merged.get(PrestigeBar), { value: 50, completedCount: 11 });
+    // Progress inside the same level is stored; a smaller one at that level is not.
+    const Fill = PlanMasteryReport({ progress_tracks: [], objectives: [Done(PrestigeBar, 400, 11)] }, Stored([[PrestigeBar, 50, 11]]), undefined, IsBar);
+    assert.deepEqual(Fill.merged.get(PrestigeBar), { value: 400, completedCount: 11 });
+    const Less = PlanMasteryReport({ progress_tracks: [], objectives: [Done(PrestigeBar, 40, 11)] }, Stored([[PrestigeBar, 400, 11]]), undefined, IsBar);
+    assert.deepEqual(Less.merged.get(PrestigeBar), { value: 400, completedCount: 11 });
+    // A dedicated server's report merges a bar the same way.
+    const Dedicated = PlanMasteryReport(Body, Stored([[PrestigeBar, 950, 10]]), undefined, IsBar);
+    assert.deepEqual(Dedicated.merged.get(PrestigeBar), { value: 50, completedCount: 11 });
+});
+
+test("a bar's level is never clamped and its value still is; duplicates of a bar keep the later state", () => {
+    const High = PlanMasteryReport({ progress_tracks: [], objectives: [Done(PrestigeBar, 5e8, 250)] }, new Map(), Limits(), IsBar);
+    assert.deepEqual(High.merged.get(PrestigeBar), { value: 100_000_000, completedCount: 250 });
+    assert.deepEqual(High.clamped, [`${PrestigeBar} value 500000000->100000000`]);
+    const Twice = PlanMasteryReport({ progress_tracks: [], objectives: [Done(BaseBar, 900, 3), Done(BaseBar, 20, 4), Done(BaseBar, 950, 3)] },
+        new Map(), Limits(), IsBar);
+    assert.deepEqual(Twice.objectives, [{ objectiveId: BaseBar, value: 20, completedCount: 4, xpBar: true }]);
+});
+
+test("a bar completing for the first time still credits its card once", () => {
+    const Body = { progress_tracks: [Claim("MasteryTrack_PlayerLevel", 1), Claim("MasteryTrack_Weapon_Axe", 1)], objectives: [Done(PrestigeBar, 30, 1)] };
+    const First = PlanMasteryReport(Body, new Map(), Limits(), IsBar);
+    assert.deepEqual(First.newlyCompleted, [PrestigeBar]);
+    assert.deepEqual(First.credits, { MasteryTrack_PlayerLevel: 1, MasteryTrack_Weapon_Axe: 1 });
+    const Next = PlanMasteryReport({ ...Body, objectives: [Done(PrestigeBar, 10, 2)] }, Stored([[PrestigeBar, 30, 1]]), Limits(), IsBar);
+    assert.deepEqual([Next.newlyCompleted, Next.credits], [[], {}]);
+});
+
+test("applying the live case writes the bar as one state and answers with the remainder, with no limits warning", async () => {
+    const Fake = FakeUnitOfWork([{ objectiveId: PrestigeBar, value: 950, completedCount: 10 }]);
+    const Applied = await ApplyMasteryReportWithPlan("user-1", { progress_tracks: [], objectives: [Done(PrestigeBar, 50, 11)] }, Fake.UnitOfWork,
+        Limits({ isKnownObjective: (Id) => Id === PrestigeBar }));
+    assert.deepEqual(Fake.Merged, [{ objectiveId: PrestigeBar, value: 50, completedCount: 11, xpBar: true }]);
+    assert.deepEqual(Applied.payload.objectives.map((Row: any) => [Row.objective_id, Row.progress, Row.completed_count]), [[PrestigeBar, 50, 11]]);
+    assert.equal(DescribeMasteryLimits(Applied.plan), undefined);
+});
+
+test("the XP-bar check comes from the cards' bar ids, with the id suffix as its fallback", () => {
+    const Check = BuildMasteryXpBarCheck({ cards: [{ baseXpObjectiveId: BaseBar, prestigeXpObjectiveId: PrestigeBar }, { baseXpObjectiveId: "" }, {}] });
+    assert.equal(Check?.(BaseBar), true);
+    assert.equal(Check?.(PrestigeBar), true);
+    assert.equal(Check?.("MasteryObjective_Weapon_Axe_Mantis_Kill"), false);
+    for (const Bad of [undefined, null, {}, { cards: "x" }, { cards: [] }, { cards: [{ baseXpObjectiveId: 1 }] }]) assert.equal(BuildMasteryXpBarCheck(Bad), undefined);
+
+    for (const Id of [BaseBar, PrestigeBar, "MasteryObjective_Weapon_DP_Trials_Exotic_XP_Prestige", "MasteryObjective_Behemoth_Charrogg_XP"]) {
+        assert.equal(IsMasteryXpBarIdShape(Id), true, Id);
+    }
+    for (const Id of ["MasteryObjective_Weapon_Axe_Mantis_Kill", "AchievementObjective_Some_XP", "MasteryObjective_XP", "Objective_A_XP",
+        "MasteryObjective_Weapon_Axe_Mantis_XPS"]) {
+        assert.equal(IsMasteryXpBarIdShape(Id), false, Id);
+    }
 });

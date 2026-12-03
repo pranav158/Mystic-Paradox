@@ -88,6 +88,20 @@ export const STARTER_GLIDER_CATALOG_ID = "GD_FRAME_STARTER_BASE";
 // pieces. Currency (CURRENCY_*) starter grants live in the WALLET (STARTER_WALLET in wallet.ts)
 // and are projected into inventory responses by MergeWalletIntoStacked - they are deliberately
 // NOT duplicated here, matching the user's explicit instruction.
+// [2026-10-30] The daily draft token is kept at 0, as a stack that
+// is present with quantity 0 (a presence marker), no longer given as 1:
+//   - the day's challenge does not need it: at each new day the daily component removes every regular token, grants the premium daily
+//     token and drafts with that (the hub's [GrantTrace]: RemoveBountyTokens, ServerInitializeBounties +1 premium, RefundBounties +1
+//     premium), so the 5 Oct failure below is covered by the game's own grant;
+//   - re-adding 1 whenever the stack was gone, and the game's own "default" grant of 4 when the stack is missing on a hub arrival, kept
+//     refilling it; a stack present at 0 is not missing (the reconcile adds 0, and a removal down to 0 keeps the stack).
+export const STARTER_STACKED_ZERO_MARKERS: ReadonlySet<string> = new Set(["TOKEN_DAILY_CHALLENGE_DRAFT"]);
+
+/** The quantity a starter stacked item is seeded and reconciled with: 0 for a presence marker, else 1. */
+export function StarterStackedQuantity(catalogId: string): number {
+    return STARTER_STACKED_ZERO_MARKERS.has(catalogId) ? 0 : 1;
+}
+
 export const STARTER_STACKED_CATALOG_IDS = [
     // [1.14.7 ROOT-CAUSE FIX 2026-10-05] The daily-bounty draft token.
     //
@@ -248,7 +262,7 @@ export function BuildStarterManifest(): StarterManifest {
     return {
         instanceIdsByCatalogId: InstanceIdsByCatalogId,
         instancedItems: InstancedItems,
-        stackedItems: STARTER_STACKED_CATALOG_IDS.map((catalogId) => ({ catalogId, quantity: 1 })),
+        stackedItems: STARTER_STACKED_CATALOG_IDS.map((catalogId) => ({ catalogId, quantity: StarterStackedQuantity(catalogId) })),
         loadoutSlot: BuildStarterLoadoutSlot(InstanceIdsByCatalogId, Persistent),
         persistent: Persistent,
     };
@@ -344,7 +358,7 @@ function ReconcileMissingStarterStackedItems(existingStacked: any[]): {
     const AddedCatalogIds: string[] = [];
     for (const CatalogId of STARTER_STACKED_CATALOG_IDS) {
         if (OwnedCatalogIds.has(CatalogId)) continue;
-        StackedItems.push({ catalogId: CatalogId, quantity: 1 });
+        StackedItems.push({ catalogId: CatalogId, quantity: StarterStackedQuantity(CatalogId) });
         OwnedCatalogIds.add(CatalogId);
         AddedCatalogIds.push(CatalogId);
     }
@@ -473,7 +487,7 @@ export async function EnsureStarterBootstrapRecordsInTransaction(repos: Reposito
         const repaired = RepairStarterInstancedItems([], ParseArray(loadout!.loadouts)[0]);
         inventory = {
             characterId, userId, instancedItems: JSON.stringify(repaired.instancedItems),
-            stackedItems: JSON.stringify(STARTER_STACKED_CATALOG_IDS.map((catalogId) => ({ catalogId, quantity: 1 }))),
+            stackedItems: JSON.stringify(STARTER_STACKED_CATALOG_IDS.map((catalogId) => ({ catalogId, quantity: StarterStackedQuantity(catalogId) }))),
             revision: 0, bootstrapVersion: BOOTSTRAP_VERSION
         };
         await repos.inventories.create(inventory, session);

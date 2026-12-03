@@ -19,4 +19,8 @@ export interface PlayerHostedHuntManifest extends HuntManifest {
 
 export function CompletionModeFor(resolver: HuntResolver, matchmakerHuntId: string, behemothPath: string | undefined): GuardCompletionMode;
 
+/** [2026-10-18] The `?game=` option a story-mission, event or Gauntlet row needs on its map URL, or "". */
+export function GameModeOptionFor(resolver: HuntResolver, matchmakerHuntId: string): string;
+
+/** The manifest's mapPath carries the row's `?game=` option when GameModeOptionFor gives one. */
 export function ResolvePlayerHostedManifest(resolver: HuntResolver, huntId: string, expectedPlayers: string[]): PlayerHostedHuntManifest;

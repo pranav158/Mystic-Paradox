@@ -343,9 +343,7 @@ async function ResolveAdminAccountForDiscordUser(discordUser: DiscordUser, ip: s
                 providerSubject: discordUser.id,
                 userId: UserId,
                 providerUsername: discordUser.username,
-                providerAvatarUrl: discordUser.avatar
-                    ? `https://cdn.discordapp.com/avatars/${discordUser.id}/${discordUser.avatar}.png`
-                    : undefined,
+                providerAvatarUrl: discordUser.avatar ?? undefined,
                 linkedAt: Now
             }, Session);
             await Repos.admin.appendAudit({

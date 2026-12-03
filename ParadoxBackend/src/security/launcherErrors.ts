@@ -24,6 +24,8 @@ type CoreLauncherErrorCode =
     | "AUTH_ACCOUNT_BANNED"
     | "AUTH_APPROVAL_PENDING"
     | "AUTH_APPROVAL_REJECTED"
+    // [2026-10-19] The test server makes no new accounts (config/serverInstance.ts).
+    | "AUTH_REGISTRATION_CLOSED"
     | "AUTH_USERNAME_REQUIRED"
     | "AUTH_REFRESH_INVALID"
     | "AUTH_UNAUTHORIZED"
@@ -40,6 +42,8 @@ type CoreLauncherErrorCode =
     | "AUTH_DISCORD_ONLY_LOGIN"
     | "AUTH_TESTER_REQUIRED"
     | "AUTH_CHANNEL_MISMATCH"
+    // [2026-10-17] The launcher's channel switch from an account that is not a test-channel account (services/runtimeChannelChoice.ts).
+    | "CHANNEL_SWITCH_UNAVAILABLE"
     // [2026-10-14] Terms of Use / Privacy Policy consent and the account deletion hold (launcherAuth routes, accountConsent.ts).
     | "CONSENT_REQUIRED"
     | "CONSENT_AGE_REQUIRED"
@@ -64,6 +68,8 @@ type CoreLauncherErrorCode =
     // is stale (409, the answer carries the current document).
     | "NOTICES_INVALID"
     | "NOTICES_VERSION_CONFLICT"
+    // [2026-10-21] The test server's sign-in from the main server could not be checked (testServer/mainHandoff.ts).
+    | "TEST_SERVER_HANDOFF_FAILED"
     | "NOT_FOUND"
     | "INTERNAL";
 
@@ -91,6 +97,7 @@ const StatusByCode: Record<CoreLauncherErrorCode, number> = {
     AUTH_ACCOUNT_DISABLED: 403,
     AUTH_ACCOUNT_BANNED: 403,
     AUTH_APPROVAL_PENDING: 403,
+    AUTH_REGISTRATION_CLOSED: 403,
     AUTH_APPROVAL_REJECTED: 403,
     AUTH_USERNAME_REQUIRED: 403,
     AUTH_REFRESH_INVALID: 401,
@@ -109,6 +116,7 @@ const StatusByCode: Record<CoreLauncherErrorCode, number> = {
     AUTH_DISCORD_ONLY_LOGIN: 409,
     AUTH_TESTER_REQUIRED: 403,
     AUTH_CHANNEL_MISMATCH: 409,
+    CHANNEL_SWITCH_UNAVAILABLE: 403,
     // [2026-10-14] CONSENT_REQUIRED defaults to 400 (registration); a refusal of a game session or realm hosting sends 403 with
     // { status: 403 } (LauncherApiError options), like the other statuses one code can carry.
     CONSENT_REQUIRED: 400,
@@ -132,6 +140,7 @@ const StatusByCode: Record<CoreLauncherErrorCode, number> = {
     // [2026-10-15] Launcher notices: a refused save (400) and a stale expectedVersion (409).
     NOTICES_INVALID: 400,
     NOTICES_VERSION_CONFLICT: 409,
+    TEST_SERVER_HANDOFF_FAILED: 502,
     NOT_FOUND: 404,
     INTERNAL: 500
 };

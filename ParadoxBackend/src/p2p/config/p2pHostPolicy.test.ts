@@ -14,6 +14,7 @@ import {
     HostIneligibilityReason,
     KNOWN_GAME_EXE_SHA256,
     P2PArtifactSources,
+    P2PRuntimeChannelForAccount,
     ReadP2PArtifactPolicy,
     ReadP2PHostEligibilityPolicy,
     ReadP2PHuntDrainCapMs,
@@ -213,4 +214,15 @@ test("a feed for another changelist, or a Guard manifest without co-op roles, su
     assert.equal(ReadP2PArtifactPolicy({ TARGET_CHANGELIST: "647472", P2P_TRANSPORT_MODULE_SHA256: HASHES.steamBridge,
         P2P_TRANSPORT_RUNTIME_SHA256: HASHES.steamRuntime, P2P_ADMISSION_PUBLIC_XY_SHA256: HASHES.admissionPublicKey },
         { ...FEED, guardArtifacts: [] }).steamBridge, HASHES.steamBridge);
+});
+
+// [2026-10-17] A host's artifacts are checked against its own channel: the test channel for a listed test account, else
+// P2P_RUNTIME_CHANNEL (default stable).
+test("a test account hosts against the test channel's files; everyone else against P2P_RUNTIME_CHANNEL", () => {
+    const env = { MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS: "acc-1" } as NodeJS.ProcessEnv;
+    assert.equal(P2PRuntimeChannelForAccount("acc-1", env), "dev");
+    assert.equal(P2PRuntimeChannelForAccount("acc-2", env), "stable");
+    assert.equal(P2PRuntimeChannelForAccount(undefined, env), "stable");
+    assert.equal(P2PRuntimeChannelForAccount("acc-2", { ...env, P2P_RUNTIME_CHANNEL: "beta" }), "beta");
+    assert.equal(P2PRuntimeChannelForAccount("acc-1", { ...env, P2P_RUNTIME_CHANNEL: "beta", MYSTICPARADOX_TEST_CHANNEL: "dev" }), "dev");
 });

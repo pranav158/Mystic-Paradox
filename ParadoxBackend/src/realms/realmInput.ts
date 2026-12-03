@@ -139,7 +139,9 @@ export function ParseSettingsBody(body: unknown): Parsed<RealmSettingsInput> {
         if (typeof source.listed !== "boolean") return Fail("listed must be true or false.");
         input.listed = source.listed;
     }
-    if (input.joinPolicy === undefined && input.listed === undefined) return Fail("Nothing to change: send joinPolicy and/or listed.");
+    if (input.joinPolicy === undefined && input.listed === undefined) {
+        return Fail("Nothing to change: send joinPolicy and/or listed.");
+    }
     return Ok(input);
 }
 
@@ -298,7 +300,7 @@ export function ParseEntryRealm(value: unknown): Parsed<EntryRealmInput> {
 
 export const BAN_REASON_MAX_LENGTH = 200;
 
-/** POST .../members/:accountId/ban: an optional reason of at most 200 characters, without control characters. */
+/** POST .../members/:accountId/ban (and [2026-10-21] .../kick): an optional reason of at most 200 characters, without control characters. */
 export function ParseBanBody(body: unknown): Parsed<{ reason?: string }> {
     const source = AsObject(body);
     if (source === undefined) return Fail("The request body must be a JSON object.");

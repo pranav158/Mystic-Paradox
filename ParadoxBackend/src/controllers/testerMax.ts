@@ -17,6 +17,7 @@ import { GetInventoryStoragePolicy } from "../inventoryStoragePolicy";
 import { PLATINUM_AGGREGATE_ID } from "../platinumWallet";
 import { ConfirmPublicProgressionRank, GrantProgressionXp, IsApprovedXpProgressionTrack, MAX_PROGRESSION_GRANT_AMOUNT, RankForProgress, TrackCapXp } from "./progression";
 import { RunInventoryTransaction } from "./inventory";
+import { GetOperationsPolicy } from "../services/operationsPolicy";
 import {
     IsValidTesterMaxRunId,
     RunTesterMax,
@@ -140,6 +141,12 @@ export async function TesterMaxPlayer(req: Request, res: Response): Promise<void
         res.status(422).json({ error: { code: "ADMIN_TESTER_MAX_KIT_INVALID", message: "The tester kit cannot run.", problems: Problems } });
         return;
     }
+    // [2026-10-18] The grant emergency stop covers the tester tool too. [2026-10-19] No linked Discord is needed here; that
+    // rule is only for the Discord bot's requests (checked by the manager's bot gateway).
+    if ((await GetOperationsPolicy()).grantsStopped === true) {
+        res.status(423).json({ error: { code: "GRANTS_STOPPED", message: "Item grants are stopped by the emergency switch." } });
+        return;
+    }
     if (RunsInProgress.has(TargetUserId)) {
         res.status(409).json({ error: { code: "ADMIN_TESTER_MAX_BUSY", message: "A max run for this account is already in progress." } });
         return;
@@ -185,4 +192,36 @@ export async function TesterMaxPlayer(req: Request, res: Response): Promise<void
     }
     logger.error(`[TesterMax] run=${RunId} user=${TargetUserId} failed: ${Failure}`);
     res.status(500).json({ error: { code: "ADMIN_TESTER_MAX_FAILED", message: "The tester max run failed; see the audit record." }, requestId: RequestId });
+}
+
+/**
+ * [2026-10-18] Whether an account is already maxed: every progression track the kit names is at (or past) its target. A kit
+ * without progression tracks never counts as maxed. Pure; `readProgress` reads one track.
+ */
+export async function TesterMaxedState(kit: TesterMaxKit, checks: TesterMaxKitChecks, readProgress: (progressionId: string) => Promise<number>):
+    Promise<{ maxed: boolean; tracks: Array<{ progressionId: string; progress: number; target: number | null }> }> {
+    const Tracks: Array<{ progressionId: string; progress: number; target: number | null }> = [];
+    for (const Entry of kit.progression ?? []) {
+        const Target = Entry.targetProgress === "max" ? checks.trackCapXp(Entry.progressionId) : Entry.targetProgress;
+        Tracks.push({ progressionId: Entry.progressionId, progress: await readProgress(Entry.progressionId), target: Target ?? null });
+    }
+    return { maxed: Tracks.length > 0 && Tracks.every((Track) => Track.target !== null && Track.progress >= Track.target), tracks: Tracks };
+}
+
+// GET /admin/v1/players/:userId/tester-max/status: { maxed, tracks } for the bulk max, which skips accounts already maxed.
+export async function TesterMaxStatus(req: Request, res: Response): Promise<void> {
+    const TargetUserId = String(req.params.userId ?? "");
+    const Target = await GetRepositories().launcherAccounts.findByUserId(TargetUserId);
+    if (!Target) {
+        res.status(404).json({ error: { code: "NOT_FOUND", message: "Player not found." } });
+        return;
+    }
+    const Loaded = LoadTesterMaxKit();
+    const Checks = DefaultTesterMaxChecks();
+    if (Loaded.kit === undefined || ValidateTesterMaxKit(Loaded.kit, Checks).length > 0) {
+        res.status(503).json({ error: { code: "ADMIN_TESTER_MAX_KIT_MISSING", message: "The tester kit is missing or invalid." } });
+        return;
+    }
+    const Deps = DefaultTesterMaxDeps();
+    res.json(await TesterMaxedState(Loaded.kit as TesterMaxKit, Checks, (progressionId) => Deps.readTrackProgress(TargetUserId, progressionId)));
 }

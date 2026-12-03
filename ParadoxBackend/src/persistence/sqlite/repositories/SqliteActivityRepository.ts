@@ -7,7 +7,7 @@
  */
 
 import type { ActivityDailyKey, ActivityFlagRecord, ActivityFlagStatus, ActivityHuntRecord, ActivityHuntResult, ActivityRepository,
-    SlayersPathUnlockRecord } from "../../contracts/ActivityRepository";
+    ActivitySessionRecord, SlayersPathUnlockRecord } from "../../contracts/ActivityRepository";
 import type { SqliteDatabase } from "../database";
 import { Doc, RoundTrip } from "../docTable";
 import { Tables } from "../tables";
@@ -17,7 +17,7 @@ import { Tables } from "../tables";
 export class SqliteActivityRepository implements ActivityRepository {
     constructor(private readonly db: SqliteDatabase) {}
 
-    async addToDaily(key: ActivityDailyKey, increments: Record<string, number>, ttlAt: Date): Promise<Record<string, any>> {
+    async addToDaily(key: ActivityDailyKey, increments: Record<string, number>, ttlAt: Date, lastPlayedAt?: string): Promise<Record<string, any>> {
         const Id = `${key.userId}:${key.day}`;
         return this.db.write(undefined, (c) => {
             const Row = Tables.playerActivityDaily.row(c, Id);
@@ -25,6 +25,7 @@ export class SqliteActivityRepository implements ActivityRepository {
             delete Body._id;
             for (const [Path, Amount] of Object.entries(increments)) AddAtPath(Body, Path, Amount);
             Body.ttlAt = ttlAt.toISOString();
+            if (lastPlayedAt !== undefined && !(typeof Body.lastPlayedAt === "string" && Body.lastPlayedAt >= lastPlayedAt)) Body.lastPlayedAt = lastPlayedAt;
             if (Row) {
                 if (!Tables.playerActivityDaily.replaceFrom(c, Row, Body)) {
                     throw new Error(`SQLITE_CONCURRENT_MODIFICATION: playerActivityDaily/${Id} changed during a read-modify-write`);
@@ -87,6 +88,40 @@ export class SqliteActivityRepository implements ActivityRepository {
 
     async findHuntsForAccount(userId: string, limit: number): Promise<ActivityHuntRecord[]> {
         return this.db.read(undefined, (c) => Tables.activityHunts.find(c, "userId = ?", [userId], { orderBy: "startedAt DESC", limit }) as unknown as ActivityHuntRecord[]);
+    }
+
+    async findHuntsInRange(filter: { fromIso: string; toIso: string }, limit: number): Promise<ActivityHuntRecord[]> {
+        const Where = "startedAt >= ? AND startedAt < ?";
+        return this.db.read(undefined, (c) => Tables.activityHunts.find(c, Where, [filter.fromIso, filter.toIso],
+            { orderBy: "startedAt DESC", limit }) as unknown as ActivityHuntRecord[]);
+    }
+
+    async findHuntsByRefs(huntRefs: readonly string[], limit: number): Promise<ActivityHuntRecord[]> {
+        if (huntRefs.length === 0) return [];
+        const Marks = huntRefs.map(() => "?").join(", ");
+        return this.db.read(undefined, (c) => Tables.activityHunts.find(c, `json_extract(doc, '$.huntRef') IN (${Marks})`, huntRefs.map(String),
+            { orderBy: "startedAt DESC", limit }) as unknown as ActivityHuntRecord[]);
+    }
+
+    async upsertSession(record: ActivitySessionRecord): Promise<void> {
+        await this.db.write(undefined, (c) => {
+            const Row = Tables.activitySessions.row(c, record._id);
+            const Old = Row?.doc as Partial<ActivitySessionRecord> | undefined;
+            const Body: Doc = {
+                userId: Old?.userId ?? record.userId,
+                startedAt: Old?.startedAt ?? record.startedAt,
+                lastSeenAt: typeof Old?.lastSeenAt === "string" && Old.lastSeenAt > record.lastSeenAt ? Old.lastSeenAt : record.lastSeenAt,
+                minutes: Math.max(Number(Old?.minutes) || 0, record.minutes),
+                ttlAt: record.ttlAt.toISOString()
+            };
+            if (Row === undefined) Tables.activitySessions.insert(c, record._id, Body);
+            else Tables.activitySessions.replaceFrom(c, Row, Body);
+        });
+    }
+
+    async findSessionsForAccount(userId: string, limit: number): Promise<ActivitySessionRecord[]> {
+        return this.db.read(undefined, (c) => Tables.activitySessions.find(c, "userId = ?", [userId], { orderBy: "startedAt DESC", limit })
+            .map((Row) => ({ ...(Row as any), ttlAt: new Date(String((Row as any).ttlAt)) })) as ActivitySessionRecord[]);
     }
 
     async insertUnlockIfAbsent(record: SlayersPathUnlockRecord): Promise<boolean> {

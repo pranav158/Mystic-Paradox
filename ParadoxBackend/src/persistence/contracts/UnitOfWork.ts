@@ -30,11 +30,20 @@ import { InventoryTransactionRepository } from "./InventoryTransactionRepository
 import { FriendshipRepository } from "./FriendshipRepository";
 import { AdminRepository } from "./AdminRepository";
 import { EscalationProgressRepository } from "./EscalationProgressRepository";
+import { GauntletProgressRepository } from "./GauntletProgressRepository";
+import { TrialsRunRepository } from "./TrialsRunRepository";
+import { TrackedObjectivesRepository } from "./TrackedObjectivesRepository";
+import { SlayerLinkRepository } from "./SlayerLinkRepository";
+import { WeaponTrackerRepository } from "./WeaponTrackerRepository";
+import { TestChannelRepository } from "./TestChannelRepository";
+import { CreatorProgramRepository } from "./CreatorProgramRepository";
+import { PackDeliveryRepository } from "./PackDeliveryRepository";
 import { BountyStateRepository } from "./BountyStateRepository";
 import { CooldownStateRepository } from "./CooldownStateRepository";
 import { EntitlementRepository } from "./EntitlementRepository";
 import { EmailCodeRepository } from "./EmailCodeRepository";
 import { PartyRepository } from "./PartyRepository";
+import { GuildRepository } from "./GuildRepository";
 import { LauncherGuardRepository } from "./LauncherGuardRepository";
 import { EconomyRollupRepository } from "./EconomyRollupRepository";
 import { ActivityRepository } from "./ActivityRepository";
@@ -56,8 +65,23 @@ export interface RepositoryProvider {
     progressionTracks: ProgressionTrackRepository;
     progressionGrants: ProgressionGrantRepository;
     escalationProgress: EscalationProgressRepository;
+    gauntletProgress: GauntletProgressRepository;
+    // [2026-10-23] The won trials, one record per player and run (the Trials leaderboards).
+    trialsRuns: TrialsRunRepository;
     bountyStates: BountyStateRepository;
     cooldownStates: CooldownStateRepository;
+    // [2026-10-20] The quests and craftables each account tracks.
+    trackedObjectives: TrackedObjectivesRepository;
+    // [2026-11-04] Slayer Link: each account's link slots and link requests.
+    slayerLinks: SlayerLinkRepository;
+    // [2026-11-07] Each weapon's trackers (Weapon Part: Tracker) and their counts.
+    weaponTrackers: WeaponTrackerRepository;
+    // [2026-10-21] The accounts the dashboard put on the test (dev) channel.
+    testChannel: TestChannelRepository;
+    // [2026-10-24] Support a Creator: creators, codes, reward kits, supports and reward claims.
+    creatorProgram: CreatorProgramRepository;
+    // [2026-10-27] Item packs queued for an account (the starter pack, a fresh start's compensation, a staff grant).
+    packDeliveries: PackDeliveryRepository;
 
     // [2026-10-14] Daily economy rollups for the monitors (diagnostics/economyLedgerMonitor.ts). Never read by a grant.
     economyRollups: EconomyRollupRepository;
@@ -89,6 +113,8 @@ export interface RepositoryProvider {
 
     // Durable Phoenix party authority and revisioned realtime outbox.
     parties: PartyRepository;
+    // [2026-10-21] Guilds: the guild, its members and its invites (contracts/GuildRepository.ts).
+    guilds: GuildRepository;
 
     // Short-lived, challenge-bound launcher integrity sessions. Raw session secrets are never stored.
     launcherGuard: LauncherGuardRepository;

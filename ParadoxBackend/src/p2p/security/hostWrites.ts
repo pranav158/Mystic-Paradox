@@ -1,12 +1,12 @@
 import { Request } from "express";
-import type { ExtensionHttpResponse, HostWriteAuthorizeOptions, HostWriteKind, HostWriteRecordInput } from "../../extensions/p2p";
+import type { ExtensionHttpResponse, HostSessionFacts, HostWriteAuthorizeOptions, HostWriteKind, HostWriteRecordInput } from "../../extensions/p2p";
 import { logger } from "../../logger";
 import { GetMongoDb } from "../../persistence/mongo/client";
 import { GetP2PRepositories, P2PHuntSessionRecord } from "../persistence";
 import { P2PCollections } from "../persistence/mongo/collections";
-import { ListHubPresentAccounts, PlayerHostRuntimeAuthData } from "./hostCapabilities";
-import { HostPolicyRefuses, NoteHostPolicyWouldRefuse } from "./hostPolicyMode";
-import { HubPresenceView, HubWriteDenialReason, HuntAllowsWriteKind, IsRealmHubSession } from "./hubAuthorization";
+import { IsRecentlyDepartedHubMember, ListHubPresentAccounts, PlayerHostRuntimeAuthData } from "./hostCapabilities";
+import { NoteHostPolicyWouldRefuse } from "./hostPolicyMode";
+import { HubPresenceView, HubWriteDenialReason, HuntAllowsWriteKind, HuntRosterRowServed, IsRealmHubSession, SessionServesPlayerSaves } from "./hubAuthorization";
 
 /*
  * [2026-10-13 realms S3] Writes a hosting runtime makes for its players besides inventory (XP, mastery, objectives,
@@ -26,11 +26,8 @@ export function HostWritesEnabled(environment: NodeJS.ProcessEnv = process.env):
     return !/^(0|false|off|no)$/i.test(environment.P2P_HOST_WRITES?.trim() ?? "");
 }
 
-// [2026-10-15] A drained hunt still serves its players until its server ends, so their saves keep working (BeginDrainPartySession).
-const RUNNING_STATES = new Set(["RUNNING", "DRAINING"]);
-
 /**
- * [2026-10-16] The write-kind reasons: the host policy's (hostPolicyMode.ts), which observe mode only logs. Every other reason is about
+ * [2026-10-16] The write-kind reasons: the host policy's (hostPolicyMode.ts), which is monitor only (logged). Every other reason is about
  * who may write and always refuses.
  */
 export const HOST_WRITE_KIND_POLICY_REASONS: ReadonlySet<string> = new Set(["WRITE_KIND_NOT_ALLOWED_IN_HUB", "WRITE_KIND_NOT_ALLOWED"]);
@@ -39,7 +36,9 @@ export const HOST_WRITE_KIND_POLICY_REASONS: ReadonlySet<string> = new Set(["WRI
  * Why a host write of `kind` for `targetUserId` is refused, or undefined when it may proceed. `presence` is the hub's
  * present accounts and is read only for a hub session (without it, only the host is present). A call without `kind` checks
  * a hunt as before and refuses a hub, which allows only named kinds. [2026-10-16] `checkKind: false` leaves the write kind out and
- * checks only who may write (observe mode, after a write-kind refusal).
+ * checks only who may write (after a write-kind refusal, which only logs).
+ * [2026-10-30] A hunt's member whose link dropped is served for the departure grace (HuntRosterRowServed); `nowMs` is the clock
+ * it is judged by (default: now).
  */
 export function HostWriteDenialReason(
     auth: Partial<PlayerHostRuntimeAuthData> | undefined,
@@ -47,19 +46,19 @@ export function HostWriteDenialReason(
     targetUserId: string,
     kind?: HostWriteKind,
     presence?: HubPresenceView,
-    options: { checkKind?: boolean } = {}
+    options: { checkKind?: boolean; nowMs?: number } = {}
 ): string | undefined {
     const CheckKind = options.checkKind !== false;
+    const NowMs = options.nowMs ?? Date.now();
     if (auth?.IsPlayerHostRuntime !== true || auth.IsGameserver !== false ||
         typeof auth.p2pSessionId !== "string" || !Number.isSafeInteger(auth.p2pGeneration)) return "PLAYER_HOST_AUTH_REQUIRED";
     if (hunt == undefined || hunt.sessionId !== auth.p2pSessionId || hunt.generation !== auth.p2pGeneration) return "HUNT_NOT_FOUND";
-    const running = RUNNING_STATES.has(hunt.state) || (hunt.state === "SUSPECT" && hunt.preSuspectState === "RUNNING");
-    if (!running) return "HUNT_NOT_RUNNING";
+    if (!SessionServesPlayerSaves(hunt)) return "HUNT_NOT_RUNNING";
     if (IsRealmHubSession(hunt)) return HubWriteDenialReason(hunt, kind, targetUserId, presence, CheckKind);
     if (CheckKind && !HuntAllowsWriteKind(kind)) return "WRITE_KIND_NOT_ALLOWED";
     const participant = hunt.roster.find((entry) => entry.accountId === targetUserId);
     if (participant == undefined) return "NOT_A_MEMBER";
-    if (targetUserId !== hunt.hostAccountId && participant.admissionState !== "ADMITTED") return "MEMBER_NOT_ADMITTED";
+    if (targetUserId !== hunt.hostAccountId && !HuntRosterRowServed(participant, NowMs)) return "MEMBER_NOT_ADMITTED";
     return undefined;
 }
 
@@ -87,6 +86,24 @@ function ContextOf(hunt: P2PHuntSessionRecord): HostWriteContext {
     };
 }
 
+/**
+ * [2026-10-17] One line for a hub write accepted only because its player departed within the grace (hubAuthorization.ts).
+ * [2026-10-30] The same line for a hunt's write accepted because its member's link dropped within the grace (HuntRosterRowServed).
+ */
+function NoteDepartedMemberWrite(hunt: P2PHuntSessionRecord | undefined, kind: HostWriteKind, targetUserId: string): void {
+    if (hunt == undefined) return;
+    if (IsRealmHubSession(hunt)) {
+        if (!IsRecentlyDepartedHubMember(hunt.sessionId, hunt.generation, targetUserId)) return;
+        logger.info(`[HostParity] departed-member write kind=${kind} target=${targetUserId} session=${hunt.sessionId}` +
+            ` hub=${hunt.hubKind ?? "-"}: the player left the hub moments ago; a dedicated hub accepted these saves`);
+        return;
+    }
+    const participant = hunt.roster.find((entry) => entry.accountId === targetUserId);
+    if (participant?.admissionState !== "LOST" || !HuntRosterRowServed(participant, Date.now())) return;
+    logger.info(`[HostParity] departed-member write kind=${kind} target=${targetUserId} session=${hunt.sessionId}` +
+        ` hunt: the player's link dropped moments ago; a dedicated server accepted these saves`);
+}
+
 export async function AuthorizeHostWrite(req: Request, kind: HostWriteKind, targetUserId: string,
     options: HostWriteAuthorizeOptions = {}): Promise<ExtensionHttpResponse | undefined> {
     const auth = (req as any).AuthData as Partial<PlayerHostRuntimeAuthData> | undefined;
@@ -94,10 +111,6 @@ export async function AuthorizeHostWrite(req: Request, kind: HostWriteKind, targ
     if (!HostWritesEnabled()) {
         if (!quiet) logger.warn(`[HostWrite] refused kind=${kind} target=${targetUserId} reason=HOST_WRITES_OFF`);
         return { status: 403, body: { code: "P2P_HOST_WRITE_DENIED", message: "Host writes are switched off.", payload: null } };
-    }
-    // [2026-10-17] Dedicated parity (extensions/p2p.ts HostWriteAuthorizeOptions.parity): observe mode only, never in enforce.
-    if (options.parity === true && HostPolicyRefuses()) {
-        return { status: 403, body: { code: "P2P_HOST_WRITE_DENIED", message: "This host may not do a dedicated server's work here.", payload: null } };
     }
     const hunt = typeof auth?.p2pSessionId === "string" ? await GetP2PRepositories().p2pHunts.findHunt(auth.p2pSessionId) : undefined;
     // A hub has no frozen roster: who is present comes from its presence rows (cached for a second, as the runtime's own
@@ -115,12 +128,14 @@ export async function AuthorizeHostWrite(req: Request, kind: HostWriteKind, targ
     }
     let denial = HostWriteDenialReason(auth, hunt, targetUserId, kind, presence);
     const hubTag = hunt?.hubKind != undefined ? ` hub=${hunt.hubKind}` : "";
-    // [2026-10-16] Observe mode (hostPolicyMode.ts): a write kind this session does not take is logged, not refused, once the
-    // write passes every check of who may write. A probe (the XP route trying its kinds) is never let through this way.
-    if (denial !== undefined && HOST_WRITE_KIND_POLICY_REASONS.has(denial) && options.probe !== true && !HostPolicyRefuses()) {
+    // [2026-10-16] A write kind this session does not take is logged, not refused, once the write passes every check of who may
+    // write (hostPolicyMode.ts: monitor only, one rule set since 17 Oct). A probe (the XP route trying its kinds) is never let through
+    // this way.
+    if (denial !== undefined && HOST_WRITE_KIND_POLICY_REASONS.has(denial) && options.probe !== true) {
         const identity = HostWriteDenialReason(auth, hunt, targetUserId, kind, presence, { checkKind: false });
         if (identity === undefined) {
             NoteHostPolicyWouldRefuse(`write kind=${kind}`, `target=${targetUserId} session=${auth?.p2pSessionId ?? "-"} reason=${denial}${hubTag}`);
+            NoteDepartedMemberWrite(hunt!, kind, targetUserId);
             (req as any)[CONTEXT_KEY] = ContextOf(hunt!);
             return undefined;
         }
@@ -132,6 +147,7 @@ export async function AuthorizeHostWrite(req: Request, kind: HostWriteKind, targ
         }
         return { status: 403, body: { code: "P2P_HOST_WRITE_DENIED", message: "This host may not write this player's state.", payload: null } };
     }
+    if (options.probe !== true) NoteDepartedMemberWrite(hunt!, kind, targetUserId);
     (req as any)[CONTEXT_KEY] = ContextOf(hunt!);
     return undefined;
 }
@@ -197,5 +213,29 @@ export async function RecordHostWrite(req: Request, write: HostWriteRecordInput)
         await Sink(BuildHostWriteRow(context, write, at));
     } catch (error) {
         logger.error(`[HostWrite] tag not stored kind=${write.kind} target=${write.targetUserId} session=${context.sessionId}: ${error}`);
+    }
+}
+
+/** [2026-10-18] The session of a hosting runtime's request (its capability's session), or undefined. Never throws. */
+export async function HostSessionFactsOf(req: Request): Promise<HostSessionFacts | undefined> {
+    try {
+        const auth = (req as any).AuthData as Partial<PlayerHostRuntimeAuthData> | undefined;
+        if (typeof auth?.p2pSessionId !== "string") return undefined;
+        const hunt = await GetP2PRepositories().p2pHunts.findHunt(auth.p2pSessionId);
+        if (hunt == undefined) return undefined;
+        return {
+            sessionId: hunt.sessionId,
+            generation: hunt.generation,
+            isHub: IsRealmHubSession(hunt),
+            huntDefinitionId: hunt.huntDefinitionId,
+            ...(typeof hunt.gauntletLevel === "number" ? { gauntletLevel: hunt.gauntletLevel } : {}),
+            ...(typeof hunt.matchmakerHuntId === "string" ? { matchmakerHuntId: hunt.matchmakerHuntId } : {}),
+            ...(typeof hunt.hostAccountId === "string" ? { hostAccountId: hunt.hostAccountId } : {}),
+            rosterAccountIds: hunt.roster.map((entry) => entry.accountId),
+            createdAt: hunt.createdAt
+        };
+    } catch (error) {
+        logger.error(`[HostWrite] session facts unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
     }
 }

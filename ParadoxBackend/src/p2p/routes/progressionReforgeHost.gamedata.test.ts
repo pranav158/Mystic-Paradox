@@ -68,6 +68,12 @@ const TrackRepository = {
         Tracks.set(Key(userId, progressionId), Next);
         return Next;
     },
+    setConfirmedPremiumRank: async (userId: string, progressionId: string, rank: number) => {
+        const Current = Tracks.get(Key(userId, progressionId)) ?? { userId, progressionId, progress: 0, confirmedFremiumRank: 0, confirmedPremiumRank: 0, updateVersion: 1 };
+        const Next = { ...Current, confirmedPremiumRank: Math.max(Current.confirmedPremiumRank ?? 0, rank), updatedAt: "2026-10-14T00:00:00.000Z" };
+        Tracks.set(Key(userId, progressionId), Next);
+        return Next;
+    },
     getAllForUser: async () => [],
     getObjectives: async () => [],
     mergeObjectives: async () => undefined,
@@ -77,7 +83,15 @@ const GrantRepository = {
     findByGrantId: async (GrantId: string) => Grants.get(GrantId),
     insertApplied: async (Record: any) => { Grants.set(Record.grantId, Record); },
 };
-const Repositories = { progressionTracks: TrackRepository, progressionGrants: GrantRepository };
+// The entitlements a player holds (the premium rank confirm reads the Hunt Pass's premium pass).
+const Held = new Map<string, string[]>();
+const EntitlementRepository = {
+    findByUserId: async (userId: string) => {
+        const Names = Held.get(userId);
+        return Names === undefined ? undefined : { userId, entitlements: Names.map((name) => ({ name, duration: 0, activatedDate: null })) };
+    },
+};
+const Repositories = { progressionTracks: TrackRepository, progressionGrants: GrantRepository, entitlements: EntitlementRepository };
 
 const SWORD = "ExperienceTrack_Weapon_Sword";
 
@@ -261,32 +275,31 @@ test("the banked restore of that reforge is accepted for the present member and 
     });
 });
 
-test("a host cannot reset or restore a reforge of a session that is a hunt: refused, nothing changes, nothing is tagged", async () => {
+// [2026-10-17] One rule set: a reforge write kind a session does not take (REFORGE is a hub action, not a hunt's) is logged as
+// [HostPolicyObserve] and goes through, tagged like any other reforge write.
+test("a hunt's host may reset and restore a reforge: the kind a hunt does not take is logged, not refused; both are applied and tagged, with no hub (2026-10-17)", async () => {
     await WithRealm("RAMSGATE", async ({ kit, hub, rows }) => {
         TurnIntoHunt(kit, hub);
         Seed(Kit_.MEMBER, SWORD, CAP + 500);
         const Reset = await Send("DELETE", RESET(Kit_.MEMBER), HostHeaders(hub, Kit_.MEMBER));
-        assert.equal(Reset.status, 403);
-        assert.equal(Reset.json.code, "P2P_HOST_WRITE_DENIED");
+        assert.equal(Reset.status, 200, JSON.stringify(Reset.json));
         const Restore = await Send("POST", RESTORE(Kit_.MEMBER, 500), HostHeaders(hub, Kit_.MEMBER));
-        assert.equal(Restore.status, 403);
-        assert.equal(Restore.json.code, "P2P_HOST_WRITE_DENIED");
-        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, CAP + 500);
-        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).reforge, undefined);
-        assert.equal(rows.length, 0);
+        assert.equal(Restore.status, 200, JSON.stringify(Restore.json));
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, 500);
+        assert.deepEqual(rows.map((Row) => [Row.kind, Row.hubKind, Row.summary.route]), [["REFORGE", undefined, "delete"], ["REFORGE", undefined, "purchase"]]);
     });
 });
 
-test("a host cannot reset or restore a reforge in a Training hub: refused, nothing changes, nothing is tagged", async () => {
+// [2026-10-17] A Training hub writes what Ramsgate writes except the reforge (a hub action it does not take): that write is logged, not refused.
+test("a Training hub's host may reset and restore a reforge as Ramsgate's host does: the REFORGE kind it does not take is logged, not refused (2026-10-17)", async () => {
     await WithRealm("TRAINING", async ({ hub, rows }) => {
         Seed(Kit_.MEMBER, SWORD, CAP + 500);
         const Reset = await Send("DELETE", RESET(Kit_.MEMBER), HostHeaders(hub, Kit_.MEMBER));
-        assert.equal(Reset.status, 403);
-        assert.equal(Reset.json.code, "P2P_HOST_WRITE_DENIED");
+        assert.equal(Reset.status, 200, JSON.stringify(Reset.json));
         const Restore = await Send("POST", RESTORE(Kit_.MEMBER, 500), HostHeaders(hub, Kit_.MEMBER));
-        assert.equal(Restore.status, 403);
-        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, CAP + 500);
-        assert.equal(rows.length, 0);
+        assert.equal(Restore.status, 200, JSON.stringify(Restore.json));
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, 500);
+        assert.deepEqual(rows.map((Row) => [Row.kind, Row.hubKind]), [["REFORGE", "TRAINING"], ["REFORGE", "TRAINING"]]);
     });
 });
 
@@ -380,34 +393,42 @@ test("a hub's prestige +1 needs an open reforge: without one it is refused, noth
     });
 });
 
-test("a hub's host takes no XP: a weapon or player XP grant is refused, and a prestige grant that is not +1 is refused by the limits", async () => {
+// [2026-10-17] A hub takes no XP as a write kind, but that is a policy rule: the XP is logged as [HostPolicyObserve] and applied. The
+// reforge's game rule (a prestige grant that is not +1) and the per-grant limits still refuse.
+test("a hub's host's weapon and player XP grants are logged as a kind the hub does not take, then applied and tagged XP; a prestige grant that is not +1 is still refused by the limits (2026-10-17)", async () => {
     await WithRealm("RAMSGATE", async ({ hub, rows }) => {
         Seed(Kit_.MEMBER, SWORD, 100);
         const Xp = await Send("POST", GrantPath(Kit_.MEMBER, SWORD, 98), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "hub-xp-1"));
-        assert.equal(Xp.status, 403);
-        assert.equal(Xp.json.code, "P2P_HOST_WRITE_DENIED");
-        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, 100);
+        assert.equal(Xp.status, 200, JSON.stringify(Xp.json));
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, 198);
+        Seed(Kit_.MEMBER, "ExperienceTrack_PlayerLevel", 500);
+        const Level = await Send("POST", GrantPath(Kit_.MEMBER, "ExperienceTrack_PlayerLevel", 98), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "hub-level-xp-1"));
+        assert.equal(Level.status, 200, JSON.stringify(Level.json));
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, "ExperienceTrack_PlayerLevel")).progress, 598);
+        assert.deepEqual(rows.map((Row) => Row.kind), ["XP", "XP"]);
 
         SeedOpenReforge(Kit_.MEMBER);
         const Two = await Send("POST", GrantPath(Kit_.MEMBER, PRESTIGE_SWORD, 2), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "hub-prestige-2x"));
         assert.equal(Two.status, 403);
         assert.equal(Two.json.code, "HOST_WRITE_LIMIT");
         assert.equal(Tracks.get(Key(Kit_.MEMBER, PRESTIGE_SWORD)), undefined);
-        assert.equal(rows.length, 0);
+        assert.equal(rows.length, 2, "the refused +1 is not tagged");
     });
 });
 
 // [2026-10-16] The one XP a hub takes: the active Hunt Pass track's, which the game awards in town.
 // It is authorized as HUNT_PASS_XP; every other track stays refused.
-test("a hub's host may grant Hunt Pass XP on the active season track, tagged HUNT_PASS_XP; a weapon track stays refused", async () => {
+// [2026-10-17] The weapon XP is a kind the hub does not take: logged as [HostPolicyObserve], applied and tagged XP (one rule set).
+test("a hub's host may grant Hunt Pass XP on the active season track, tagged HUNT_PASS_XP; a weapon track is logged as a kind the hub does not take, applied and tagged XP (2026-10-17)", async () => {
     await WithRealm("RAMSGATE", async ({ hub, rows }) => {
         const HuntPass = await Send("POST", GrantPath(Kit_.MEMBER, "season43", 5), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "hub-hp-xp-1"));
         assert.equal(HuntPass.status, 200, JSON.stringify(HuntPass.json));
         assert.deepEqual(rows.map((Row) => Row.kind), ["HUNT_PASS_XP"]);
         Seed(Kit_.MEMBER, SWORD, 100);
         const Weapon = await Send("POST", GrantPath(Kit_.MEMBER, SWORD, 5), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "hub-weapon-xp-1"));
-        assert.equal(Weapon.status, 403);
-        assert.equal(Weapon.json.code, "P2P_HOST_WRITE_DENIED");
+        assert.equal(Weapon.status, 200, JSON.stringify(Weapon.json));
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, 105);
+        assert.deepEqual(rows.map((Row) => Row.kind), ["HUNT_PASS_XP", "XP"]);
     });
     await WithRealm("TRAINING", async ({ hub, rows }) => {
         const HuntPass = await Send("POST", GrantPath(Kit_.MEMBER, "season43", 5), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "dojo-hp-xp-1"));
@@ -416,27 +437,6 @@ test("a hub's host may grant Hunt Pass XP on the active season track, tagged HUN
     });
 });
 
-// [2026-10-16] MYSTICPARADOX_HOST_POLICY observe (the live default; the hub test kit sets enforce): the XP route still tries
-// its kinds quietly first, so the Hunt Pass grant keeps its HUNT_PASS_XP tag, and a weapon grant the hub does not take goes through as
-// XP (logged by the module as [HostPolicyObserve]) instead of 403.
-test("observe: a hub's weapon XP grant is accepted and tagged XP, and the Hunt Pass grant keeps its HUNT_PASS_XP tag", async () => {
-    const Saved = process.env.MYSTICPARADOX_HOST_POLICY;
-    delete process.env.MYSTICPARADOX_HOST_POLICY;
-    try {
-        await WithRealm("RAMSGATE", async ({ hub, rows }) => {
-            const HuntPass = await Send("POST", GrantPath(Kit_.MEMBER, "season43", 5), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "observe-hp-xp-1"));
-            assert.equal(HuntPass.status, 200, JSON.stringify(HuntPass.json));
-            Seed(Kit_.MEMBER, SWORD, 100);
-            const Weapon = await Send("POST", GrantPath(Kit_.MEMBER, SWORD, 5), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "observe-weapon-xp-1"));
-            assert.equal(Weapon.status, 200, JSON.stringify(Weapon.json));
-            assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).progress, 105);
-            assert.deepEqual(rows.map((Row) => Row.kind), ["HUNT_PASS_XP", "XP"]);
-        });
-    } finally {
-        if (Saved === undefined) delete process.env.MYSTICPARADOX_HOST_POLICY;
-        else process.env.MYSTICPARADOX_HOST_POLICY = Saved;
-    }
-});
 
 test("in a hunt the prestige +1 stays XP: accepted and tagged as XP, as before", async () => {
     await WithRealm("RAMSGATE", async ({ kit, hub, rows }) => {
@@ -452,15 +452,26 @@ test("in a hunt the prestige +1 stays XP: accepted and tagged as XP, as before",
     });
 });
 
-test("a Training hub refuses the prestige +1 as well: nothing stored, nothing tagged", async () => {
+// [2026-10-17] A Training hub takes no REFORGE kind, which is a policy rule: its prestige +1 is logged and goes through when the reforge
+// rules allow it (an open reforge, +1). The open-reforge rule itself still refuses (409) when no reforge is open.
+test("a Training hub's prestige +1 needs an open reforge (409 without one); with one it is applied, logged as a REFORGE kind the hub does not take, and tagged XP (2026-10-17)", async () => {
     await WithRealm("TRAINING", async ({ hub, rows }) => {
+        const NoReforge = await Send("POST", GrantPath(Kit_.MEMBER, PRESTIGE_SWORD, 1), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "dojo-prestige-0"));
+        assert.equal(NoReforge.status, 409);
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, PRESTIGE_SWORD)), undefined);
+        assert.equal(rows.length, 0);
+
         SeedOpenReforge(Kit_.MEMBER);
         const Plus = await Send("POST", GrantPath(Kit_.MEMBER, PRESTIGE_SWORD, 1), WithGrantId(HostHeaders(hub, Kit_.MEMBER), "dojo-prestige-1"));
-        assert.equal(Plus.status, 403);
-        assert.equal(Plus.json.code, "P2P_HOST_WRITE_DENIED");
-        assert.equal(Tracks.get(Key(Kit_.MEMBER, PRESTIGE_SWORD)), undefined);
-        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).reforge.prestigeGranted, false);
-        assert.equal(rows.length, 0);
+        assert.equal(Plus.status, 200, JSON.stringify(Plus.json));
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, PRESTIGE_SWORD)).progress, 1);
+        assert.equal(Tracks.get(Key(Kit_.MEMBER, SWORD)).reforge.prestigeGranted, true);
+        // Tagged as XP, not REFORGE: the Training hub does not take the REFORGE kind, so the XP route authorizes the +1 and the tag keeps
+        // that kind. The tag has no reforgeId. Flagged for review (a reversal that looks for REFORGE tags would not find it).
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].kind, "XP");
+        assert.equal(rows[0].hubKind, "TRAINING");
+        assert.deepEqual(rows[0].summary, { track: PRESTIGE_SWORD, amount: 1, grantId: "dojo-prestige-1" });
     });
 });
 
@@ -522,6 +533,31 @@ test("a hunt's host confirms an admitted member's rank and is refused for a non-
         const Short = await Send("POST", ConfirmPath(Kit_.MEMBER, SWORD, 5), HostHeaders(hub, Kit_.MEMBER));
         assert.equal(Short.status, 409);
         assert.equal(rows.length, 1);
+    });
+});
+
+test("a hub's host confirms a member's premium Hunt Pass rank: stored apart from the public rank and tagged with its kind; no pass 403, another kind 404 (2026-10-29)", async () => {
+    const PremiumPath = (userId: string, rank: number) => `/progression/${userId}/season43/${rank}/confirm/premium`;
+    await WithRealm("RAMSGATE", async ({ hub, rows }) => {
+        Held.clear();
+        Seed(Kit_.MEMBER, "season43", 2100);
+        const NoPass = await Send("POST", PremiumPath(Kit_.MEMBER, 21), HostHeaders(hub, Kit_.MEMBER));
+        assert.equal(NoPass.status, 403, JSON.stringify(NoPass.json));
+        assert.equal(rows.length, 0);
+
+        Held.set(Kit_.MEMBER, ["season43_premium"]);
+        const Confirmed = await Send("POST", PremiumPath(Kit_.MEMBER, 21), HostHeaders(hub, Kit_.MEMBER));
+        assert.equal(Confirmed.status, 200, JSON.stringify(Confirmed.json));
+        assert.equal(Confirmed.json.payload.confirmed_premium_rank, 21);
+        assert.equal(Confirmed.json.payload.confirmed_fremium_rank, 0, "the public rank is its own confirm");
+        assert.equal(Confirmed.json.payload.progress, 2100);
+        assert.deepEqual(rows.map((Row) => [Row.kind, Row.summary]),
+            [["RANK_CONFIRM", { track: "season43", kind: "premium", rank: 21, previousRank: 0, confirmedRank: 21 }]]);
+
+        // The same rank again changes nothing and is not tagged; an unknown kind is still no route.
+        assert.equal((await Send("POST", PremiumPath(Kit_.MEMBER, 21), HostHeaders(hub, Kit_.MEMBER))).status, 200);
+        assert.equal(rows.length, 1);
+        assert.equal((await Send("POST", `/progression/${Kit_.MEMBER}/season43/21/confirm/other`, HostHeaders(hub, Kit_.MEMBER))).status, 404);
     });
 });
 

@@ -56,7 +56,7 @@ import crypto from "node:crypto";
 
 import { logger } from "../logger";
 import { loadGameData, tryLoadGameData } from "../gameData/loader";
-import { GauntletMatchmakingEnabled } from "../matchmakingHuntPolicy";
+import { GauntletEnabledFor, GauntletMatchmakingEnabled } from "../matchmakingHuntPolicy";
 import { GetCharactersForUid } from "./character";
 import { GetInventoryForUserIdAndCharacterId, RunInventoryTransaction } from "./inventory";
 
@@ -281,9 +281,14 @@ export function PlanHostPlayerJourney(storedNodes: any, mergedNodes: any, graph:
 // (matchmakingHuntPolicy.ts).
 export const GAUNTLET_UNLOCK_NODE = "Gauntlet_Unlock";
 
-/** The journey nodes served as Locked: Gauntlet_Unlock while MYSTICPARADOX_GAUNTLET is not on, else none. */
-export function JourneyNodesShownLocked(environment: NodeJS.ProcessEnv = process.env): readonly string[] {
-    return GauntletMatchmakingEnabled(environment) ? [] : [GAUNTLET_UNLOCK_NODE];
+/**
+ * The journey nodes served as Locked: Gauntlet_Unlock unless Gauntlet is on for this account, else none. [2026-10-18] Per account:
+ * with MYSTICPARADOX_GAUNTLET=testers only the test channel accounts see their unlock (matchmakingHuntPolicy.ts). [2026-10-21] Gauntlet
+ * is on by default, so the node is served as stored unless the switch is off (or testers, for the other accounts).
+ */
+export function JourneyNodesShownLocked(environment: NodeJS.ProcessEnv = process.env, userId?: string): readonly string[] {
+    const Enabled = userId === undefined ? GauntletMatchmakingEnabled(environment) : GauntletEnabledFor(userId, environment);
+    return Enabled ? [] : [GAUNTLET_UNLOCK_NODE];
 }
 
 /** A copy of the map for a journey answer, with every shown-locked node that is present set to Locked (0). The input is not changed. */

@@ -11,6 +11,7 @@
 
 import { Router } from "express";
 import { logger } from "../logger";
+import { BOUNTY_CLAIM_VAULT_COINS, VAULT_COINS_CATALOG_ID } from "../controllers/wallet";
 
 export const tuningRouter = Router();
 
@@ -25,22 +26,20 @@ export const tuningRouter = Router();
 // and the captured dates are all in the past (2020-2024). With an empty list - or only expired
 // windows - the component finds no active season and fails. These windows deliberately cover the
 // present so the season dates resolve. Shape taken verbatim from the captured response.
-function BountyGrantWindows(){
+// [2026-10-30] No Bounty Token on a claim any more: a window of
+// TOKEN_BOUNTY_DRAFT_PREMIUM x1 gave every claimed bounty its draft token back, while the live service ran that grant only as a
+// few days' event. The Vault Coins window stays, and it alone gives the component its season dates: this list must keep one window
+// that covers the present (an empty list disconnects the player), so to stop the Vault Coins too, keep a window with another item.
+export function BountyGrantWindows(){
     const Start = new Date(Date.UTC(2026, 0, 1)).toISOString();
     const End = new Date(Date.UTC(2027, 11, 31)).toISOString();
     return [
         {
-            on_claim_grant_item_amount: 1,
+            // [2026-10-17] Vault Coins: the claim pays them (controllers/wallet.ts BOUNTY_CLAIM_VAULT_COINS).
+            on_claim_grant_item_amount: BOUNTY_CLAIM_VAULT_COINS,
             on_claim_grant_item_end_date: End,
             on_claim_grant_item_event_id: "",
-            on_claim_grant_item_id: "TOKEN_BOUNTY_DRAFT_PREMIUM",
-            on_claim_grant_item_start_date: Start
-        },
-        {
-            on_claim_grant_item_amount: 5,
-            on_claim_grant_item_end_date: End,
-            on_claim_grant_item_event_id: "",
-            on_claim_grant_item_id: "CURRENCY_PRESTIGE",
+            on_claim_grant_item_id: VAULT_COINS_CATALOG_ID,
             on_claim_grant_item_start_date: Start
         }
     ];

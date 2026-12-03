@@ -18,7 +18,9 @@ import {
     HubTicketDenialError,
     HubTicketDenialReason,
     IsHubTransitionAllowed,
+    IsKeptEntryUnused,
     IsPresenceExpired,
+    KEPT_ENTRY_UNUSED_AFTER_MS,
     IsRealmHub,
     NextHubState,
     NextPresenceState,
@@ -27,7 +29,7 @@ import {
     PRESENCE_ALL_STATES,
     PRESENCE_LIVE_STATES
 } from "./realmHubRules";
-import { IsRealmHostingEnabled, ReadRealmHubPolicy, RealmHostIneligibilityReason } from "./realmHubPolicy";
+import { IsRealmHostingEnabled, ReadRealmHubPolicy, RealmHostCpuNote, RealmHostIneligibilityReason } from "./realmHubPolicy";
 
 const NOW = Date.parse("2026-10-14T12:00:00.000Z");
 const iso = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
@@ -166,6 +168,10 @@ test("monitor: startup and offer deadlines, the session's own expiry, the operat
     assert.deepEqual(DecideHubTick(lease("RUNNING"), { ...tick, hostingEnabled: false }), { action: "END", terminal: "ABORTED", reason: "REALM_HOSTING_DISABLED" });
     // A hub that is not live is never touched.
     assert.deepEqual(DecideHubTick(lease("COMPLETED"), { ...tick, emergencyStop: true }), { action: "NONE" });
+    // [2026-10-23] Maintenance's close way, its countdown over: the hub ends (not a host failure).
+    assert.deepEqual(DecideHubTick(lease("RUNNING"), { ...tick, realmsClosed: true }), { action: "END", terminal: "ABORTED", reason: "SERVER_MAINTENANCE" });
+    assert.deepEqual(DecideHubTick(lease("COMPLETED"), { ...tick, realmsClosed: true }), { action: "NONE" });
+    assert.equal(HubEndCountsAsHostFailure("SERVER_MAINTENANCE"), false);
     assert.deepEqual(DecideHubTick(lease("ABORTED"), tick), { action: "NONE" });
 });
 
@@ -221,6 +227,15 @@ test("an entry request creates a row, reuses a waiting one and starts over from 
     for (const state of ["ADMITTED", "LOST", "LEFT", "REMOVED", "EXPIRED"] as const) {
         assert.equal(DecideEntryRequest({ state, expiresAt: iso(30_000) }, iso(0)), "REENTER", state);
     }
+});
+
+test("[2026-10-28] a kept entry is unused once its game fetched the key long enough ago and no server collected it", () => {
+    assert.equal(KEPT_ENTRY_UNUSED_AFTER_MS, 10_000);
+    assert.equal(IsKeptEntryUnused(undefined, NOW), false, "never handed to the game (the end of a co-op hunt), or no record");
+    assert.equal(IsKeptEntryUnused({ issuedAt: NOW - 9_999 }, NOW), false, "its travel may still be under way");
+    assert.equal(IsKeptEntryUnused({ issuedAt: NOW - 10_000 }, NOW), true);
+    assert.equal(IsKeptEntryUnused({ issuedAt: NOW - 300_000 }, NOW), true);
+    assert.equal(IsKeptEntryUnused({ issuedAt: NOW - 300_000, consumedAt: NOW - 299_000 }, NOW), false, "the game reached the hub on it");
 });
 
 function ticketCheck(overrides: Partial<HubTicketCheck> = {}): HubTicketCheck {
@@ -302,7 +317,9 @@ test("MYSTICPARADOX_REALMS_HOSTING and the realm hub thresholds", () => {
     const defaults = ReadRealmHubPolicy({});
     assert.equal(defaults.capabilityTtlMs, 24 * 3_600_000);
     assert.equal(defaults.minimumFreeMemoryMiB, 3072);
-    assert.equal(defaults.minimumCommitHeadroomMiB, 4096);
+    assert.equal(defaults.minimumCommitHeadroomMiB, 2048);
+    assert.equal(ReadRealmHubPolicy({ P2P_REALM_MIN_COMMIT_HEADROOM_MIB_PER_SERVER: "3072" }).minimumCommitHeadroomMiB, 3072);
+    assert.equal(ReadRealmHubPolicy({ P2P_REALM_MIN_COMMIT_HEADROOM_MIB_PER_SERVER: "100" }).minimumCommitHeadroomMiB, 2048, "out of range = default");
     const tuned = ReadRealmHubPolicy({ P2P_REALM_HUB_CAPABILITY_TTL_HOURS: "12", P2P_REALM_MIN_FREE_MEMORY_MIB_PER_SERVER: "2048" });
     assert.equal(tuned.capabilityTtlMs, 12 * 3_600_000);
     assert.equal(tuned.minimumFreeMemoryMiB, 2048);
@@ -341,7 +358,13 @@ test("realm host eligibility keeps consent, version, artifacts, transport and Gu
     assert.equal(reason(hostPresence({ guardVerified: false })), "HOST_GUARD_UNVERIFIED");
     assert.equal(reason(hostPresence({ guardVerified: false }), false), undefined);
     assert.equal(reason(hostPresence({ expiresAt: iso(-1) })), "HOST_PRESENCE_STALE");
-    assert.equal(reason(hostPresence({ powerSaver: true })), "HOST_CPU_UNSUITABLE");
+    // [2026-10-22] Power saver alone no longer refuses a host. [2026-10-23] Nor does a load sample over the limit (logged where the
+    // hunt starts, RealmHostCpuNote); too few cores still do.
+    assert.equal(reason(hostPresence({ powerSaver: true })), undefined);
+    assert.equal(reason(hostPresence({ cpuLoadPercent: 95 })), undefined);
+    assert.equal(reason(hostPresence({ logicalCpuCount: 1 })), "HOST_CPU_UNSUITABLE");
+    assert.equal(RealmHostCpuNote(hostPresence({ cpuLoadPercent: 95 }), hostPolicy), "processor load 95% (above 85%, logged only)");
+    assert.equal(RealmHostCpuNote(hostPresence({ cpuLoadPercent: 40 }), hostPolicy), undefined);
     // The realm's memory floors replace the official ones (4096 / 6144 MiB).
     assert.equal(reason(hostPresence({ freePhysicalMemoryMiB: 3100, commitHeadroomMiB: 4100 })), undefined);
     assert.equal(reason(hostPresence({ freePhysicalMemoryMiB: 3000 })), "HOST_MEMORY_LOW");

@@ -17,6 +17,15 @@ test("1.12 policy distinguishes transmog unlocks from functional gear", () => {
     assert.equal(GetInventoryStoragePolicy("AC_BACK_HP06-1_01")?.storage, "instanced");
 });
 
+// [2026-10-31] Every stackable cell is known, so the grant and pack routes take a build's cells (they came back unknown).
+test("cells are known stackable items without a cap", () => {
+    for (const CatalogId of ["CELL_VSSTAGGER_BASEDMG_E", "CELL_DONTGETHIT_DAMAGE_E", "CELL_PART_BREAK_ATKSPD_UP_E", "CELL_LOWHP_ATKSPD_E",
+        "CELL_TRIALS_01_E", "CELL_VSSTAGGER_BASEDMG_UC"]) {
+        assert.equal(GetInventoryStoragePolicy(CatalogId)?.storage, "stacked", CatalogId);
+        assert.equal(GetInventoryStoragePolicy(CatalogId)?.maxQuantity, 0, CatalogId);
+    }
+});
+
 test("authoritative grant normalization moves catalog-declared stackables out of instanced adds", () => {
     const Result = NormalizeInventoryGrantCollections(
         "TX-1",

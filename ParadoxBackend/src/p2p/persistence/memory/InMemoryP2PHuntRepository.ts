@@ -35,6 +35,11 @@ function Copy<T>(value: T): T {
     return value === undefined ? value : structuredClone(value);
 }
 
+/** [2026-11-09 evening] A seat a party took by joining a running hunt and still holds (findLiveHuntJoinedByParty). */
+function JoinedSeatOf(entry: P2PHuntSessionRecord["roster"][number], partyId: string): boolean {
+    return entry.joinedPartyId === partyId && entry.returnedToHubAt == undefined && entry.removedAt == undefined && entry.joinFailedAt == undefined;
+}
+
 function DuplicateKey(index: string): Error {
     const error = new Error(`E11000 duplicate key error (${index})`);
     (error as any).code = 11000;
@@ -73,6 +78,15 @@ export class InMemoryP2PHuntRepository implements P2PHuntRepository {
         const matching = [...this.hunts.values()].filter((hunt) => typeof hunt.activePartyKey === "string" &&
             hunt.sessionKind !== "REALM_HUB" && hunt.roster.some((entry) => entry.accountId === accountId))
             .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+        return Copy(matching[0]);
+    }
+
+    async findLiveHuntJoinedByParty(partyId: string, _session?: ClientSession): Promise<P2PHuntSessionRecord | undefined> {
+        const joinedAt = (hunt: P2PHuntSessionRecord) => hunt.roster.filter((entry) => JoinedSeatOf(entry, partyId))
+            .reduce((latest, entry) => (entry.joinedAt ?? "") > latest ? entry.joinedAt ?? "" : latest, "");
+        const matching = [...this.hunts.values()].filter((hunt) => typeof hunt.activePartyKey === "string" &&
+            hunt.sessionKind !== "REALM_HUB" && hunt.roster.some((entry) => JoinedSeatOf(entry, partyId)))
+            .sort((a, b) => joinedAt(b).localeCompare(joinedAt(a)));
         return Copy(matching[0]);
     }
 
@@ -194,6 +208,16 @@ export class InMemoryP2PHuntRepository implements P2PHuntRepository {
         return true;
     }
 
+    async extendSessionExpiry(sessionId: string, generation: number, expiresAt: string, _session?: ClientSession): Promise<void> {
+        const hunt = this.hunts.get(sessionId);
+        if (hunt != undefined && hunt.generation === generation && hunt.expiresAt < expiresAt) hunt.expiresAt = expiresAt;
+    }
+
+    async extendHostCapabilityExpiry(capabilityId: string, expiresAt: string, _session?: ClientSession): Promise<void> {
+        const capability = this.capabilities.get(capabilityId);
+        if (capability != undefined && capability.revokedAt == undefined && capability.expiresAt < expiresAt) capability.expiresAt = expiresAt;
+    }
+
     async revokeGeneration(sessionId: string, generation: number, revokedAt: string, _session?: ClientSession): Promise<void> {
         for (const capability of this.capabilities.values()) {
             if (capability.sessionId === sessionId && capability.generation === generation && capability.revokedAt === undefined) capability.revokedAt = revokedAt;
@@ -274,6 +298,29 @@ export class InMemoryP2PHuntRepository implements P2PHuntRepository {
         participant.admissionState = "LOST";
         participant.disconnectedAt = input.disconnectedAt;
         participant.rejoinDeadline = input.rejoinDeadline;
+        return Copy(hunt);
+    }
+
+    async markParticipantRemoved(input: {
+        sessionId: string; generation: number; accountId: string; removedAt: string;
+    }, _session?: ClientSession): Promise<P2PHuntSessionRecord | undefined> {
+        const hunt = this.hunts.get(input.sessionId);
+        const participant = hunt?.roster.find((entry) => entry.accountId === input.accountId);
+        if (hunt == undefined || participant == undefined || hunt.generation !== input.generation || participant.removedAt != undefined) return undefined;
+        participant.removedAt = input.removedAt;
+        return Copy(hunt);
+    }
+
+    async markParticipantJoinFailed(input: {
+        sessionId: string; generation: number; accountId: string; failedAt: string; reason: string;
+    }, _session?: ClientSession): Promise<P2PHuntSessionRecord | undefined> {
+        const hunt = this.hunts.get(input.sessionId);
+        const participant = hunt?.roster.find((entry) => entry.accountId === input.accountId);
+        if (hunt == undefined || participant == undefined || hunt.generation !== input.generation ||
+            !["HOST_READY", "ADMITTING", "RUNNING"].includes(hunt.state) ||
+            !(participant.admissionState === "PENDING" || participant.admissionState === "ISSUED")) return undefined;
+        participant.joinFailedAt = input.failedAt;
+        participant.joinFailureReason = input.reason;
         return Copy(hunt);
     }
 

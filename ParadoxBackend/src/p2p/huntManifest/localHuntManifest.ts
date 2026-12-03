@@ -74,9 +74,44 @@ export function LocalHuntResolver(environment: NodeJS.ProcessEnv = process.env):
     return CachedResolver.resolver;
 }
 
-/** A player-hosted hunt's launch manifest from the local tables: the shape DeployServer's route returns. */
+// [2026-11-05] A test map in place of a hunt's own, to try a new island on one server before it
+// goes anywhere else. MYSTICPARADOX_TEST_HUNT_MAPS names matchmaker hunts and the map each loads instead, several separated by
+// ";": "Adventure_IslandR=/Game/Maps/islands/adventure/<island>/<map>". The hunt keeps its own rows (roster,
+// island spec, atmosphere, options); only its map path changes. Unset or empty: every hunt loads its own map. An entry that is not
+// <hunt id>=/Game/<path> (letters, digits, "_" and "/" only) is reported once and ignored.
+export const TEST_HUNT_MAPS_ENV = "MYSTICPARADOX_TEST_HUNT_MAPS";
+const TEST_HUNT_ID = /^[A-Za-z0-9_]{1,64}$/;
+const TEST_MAP_PATH = /^\/Game(\/[A-Za-z0-9_]+){2,12}$/;
+let ReportedTestHuntMaps: string | undefined;
+
+/** The hunt -> test map entries of MYSTICPARADOX_TEST_HUNT_MAPS (see above). */
+export function ReadTestHuntMaps(environment: NodeJS.ProcessEnv = process.env): Map<string, string> {
+    const Raw = (environment[TEST_HUNT_MAPS_ENV] ?? "").trim();
+    const Maps = new Map<string, string>();
+    const Ignored: string[] = [];
+    for (const Entry of Raw.split(";").map((Part) => Part.trim()).filter((Part) => Part !== "")) {
+        const At = Entry.indexOf("=");
+        const Hunt = At > 0 ? Entry.slice(0, At).trim() : "";
+        const MapPath = At > 0 ? Entry.slice(At + 1).trim() : "";
+        if (TEST_HUNT_ID.test(Hunt) && TEST_MAP_PATH.test(MapPath) && MapPath.length <= 200) Maps.set(Hunt, MapPath);
+        else Ignored.push(Entry.slice(0, 80));
+    }
+    if (Raw !== ReportedTestHuntMaps) {
+        ReportedTestHuntMaps = Raw;
+        if (Maps.size > 0) logger.info(`[HuntManifest] ${TEST_HUNT_MAPS_ENV}: ${[...Maps].map(([Hunt, MapPath]) => `${Hunt} -> ${MapPath}`).join(", ")}`);
+        if (Ignored.length > 0) logger.warn(`[HuntManifest] ${TEST_HUNT_MAPS_ENV}: ignored ${Ignored.length} entr${Ignored.length === 1 ? "y" : "ies"} (not <hunt id>=/Game/<path>): ${Ignored.join(" | ")}`);
+    }
+    return Maps;
+}
+
+/** A player-hosted hunt's launch manifest from the local tables: the shape DeployServer's route returns (with a test map, if set). */
 export function ResolveLocalHuntLaunchManifest(HuntId: string, ExpectedPlayers: string[], environment: NodeJS.ProcessEnv = process.env) {
-    return ResolvePlayerHostedManifest(LocalHuntResolver(environment), HuntId, ExpectedPlayers);
+    const Manifest = ResolvePlayerHostedManifest(LocalHuntResolver(environment), HuntId, ExpectedPlayers);
+    const TestMap = ReadTestHuntMaps(environment).get(Manifest.matchmakerHuntId);
+    if (TestMap === undefined) return Manifest;
+    const Options = Manifest.mapPath.includes("?") ? Manifest.mapPath.slice(Manifest.mapPath.indexOf("?")) : "";
+    logger.info(`[HuntManifest] ${Manifest.matchmakerHuntId} (${HuntId}) loads the test map ${TestMap} instead of ${Manifest.mapPath} (${TEST_HUNT_MAPS_ENV})`);
+    return { ...Manifest, mapPath: TestMap + Options };
 }
 
 export interface HuntManifestStartupSummary {

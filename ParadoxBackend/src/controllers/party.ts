@@ -76,6 +76,46 @@ function ToInvite(record: PartyInviteRecord): PartyInvite {
     };
 }
 
+/**
+ * [2026-10-21] The party's shared hunt as one member sees it (POST /party). A member who is not on the roster of the party's
+ * player-hosted hunt (left out: a realm it may not enter, or not in a game) is not part of that hunt, so for it the party reads as idle
+ * and it gets no candidate: its game is never sent after a hunt it cannot enter (before, every member was handed the leader's
+ * candidate). Members on the roster, and every member when no roster is known (a dedicated hunt), get the shared hunt as before.
+ */
+export function PartyHuntFor<T>(userId: string, instance: T | undefined, roster: readonly string[] | undefined): T | undefined {
+    if (instance === undefined || roster === undefined) return instance;
+    return roster.includes(userId) ? instance : undefined;
+}
+
+/** The game's own hunt id of the return to Ramsgate (Ghidra: the FString at 0x146D33A38, built from this literal at 0x1406B60BF). */
+export const CITY_RETURN_HUNT_ID = "ShatteredIsles_ReturnToRamsgate";
+
+/**
+ * [2026-10-23] Whether POST /party names the party's return to Ramsgate for this member. After a hunt that ends on a results screen
+ * (Escalation, Gauntlet, Trials, event and quest maps) each member's game waits for a city session of its own and leaves the party when
+ * none comes (end-of-hunt check, Ghidra 0x141CC9750: "Party leader failed to initiate matchmaking in a reasonable time. Party member
+ * leaving party."). It gets one only by following the party's candidate as a CITY session, which it does when the party's
+ * `playerHuntId` is the city's id and it is a member of the candidate (UpdateMatchmakingForPartyMember 0x141C47260 ->
+ * JoinMatchmakingSessionToCity 0x141C30E70); any other id is followed as an island session, which never completes that wait. So the
+ * party is named as returning to Ramsgate when this member's own candidate is its realm hub's Ramsgate entry (placed with the first
+ * player back) while the party's hunt, which it is still in, is an ISLAND hunt. A Hunting Ground (SHARED) has no results screen: its
+ * member follows the island id and travels at once, as it always did.
+ */
+export function PartyCityReturnFor(candidate: { Source?: string; HuntId: string } | undefined,
+    partyHunt: { GameMode?: string } | undefined): boolean {
+    return candidate?.Source === "REALM_HUB" && candidate.HuntId === CITY_RETURN_HUNT_ID && partyHunt?.GameMode === "ISLAND";
+}
+
+/** [2026-10-21] The roster of the party's player-hosted hunt; undefined without one or when it cannot be read (then nothing changes). */
+export async function PartyHuntRoster(partyId: string): Promise<string[] | undefined> {
+    try {
+        return await GetP2PExtension().matchmaking.partyHuntRoster(partyId);
+    } catch (error) {
+        logger.warn(`[Party] hunt roster of party ${partyId} unavailable: ${error}`);
+        return undefined;
+    }
+}
+
 export async function GetPartyForPlayer(playerId: string): Promise<Party | undefined> {
     return ToParty(await GetRepositories().parties.findByMember(playerId));
 }

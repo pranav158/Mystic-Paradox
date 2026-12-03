@@ -5,13 +5,20 @@ import { IncrementMetric, SetMetric } from "../../observability/metrics";
 import { GetMongoDb } from "../../persistence/mongo/client";
 import { Collections } from "../../persistence/mongo/collections";
 import {
+    NoteSettingWarning,
     NormalizeOperationsPolicyRecord,
     OperationsPolicy,
     ReadOperationsPolicyRecord,
-    ResolveOperationsPolicy
+    ResolveOperationsPolicy,
+    SettingWarning
 } from "../../services/operationsPolicy";
 import { WithP2PTransaction } from "../persistence";
 import { BuildRewardInvariantAlert, NormalizeOperationsAlertReason } from "./operationsAlerts";
+
+function ShownValue(value: unknown): string {
+    const text = JSON.stringify(value) ?? String(value);
+    return text.length > 40 ? `${text.slice(0, 40)}...` : text;
+}
 
 // The module's fields of the shared operations policy document: the durable P2P emergency stop,
 // the central reward rollout and the co-op transport. They share the document's optimistic `version`
@@ -57,25 +64,47 @@ export const DEFAULT_P2P_OPERATIONS_POLICY: Readonly<P2POperationsPolicy> = {
     coopTransport: DEFAULT_COOP_TRANSPORT
 };
 
-/** False when the module's fields of the document are malformed (the document then fails closed). */
-export function P2PPolicyFieldsValid(record: any): boolean {
-    const rollout = record?.rewardRollout;
-    const rolloutValid = rollout === undefined || (rollout != undefined &&
+/** [2026-10-30] The rollout field alone: absent, or a complete and valid rollout. */
+function RewardRolloutFieldValid(rollout: any): boolean {
+    return rollout === undefined || (rollout != undefined &&
         Number.isSafeInteger(rollout.version) && rollout.version >= 0 &&
         typeof rollout.tier0ShadowEnabled === "boolean" &&
         typeof rollout.tier1GrantsEnabled === "boolean");
+}
+
+/** False when the module's fields of the document are malformed (the document then fails closed). */
+export function P2PPolicyFieldsValid(record: any): boolean {
+    const rolloutValid = RewardRolloutFieldValid(record?.rewardRollout);
     const stopValid = record?.p2pEmergencyStop === undefined || typeof record.p2pEmergencyStop === "boolean";
     const transportValid = record?.coopTransport === undefined || IsCoopTransport(record.coopTransport);
     return rolloutValid && stopValid && transportValid;
 }
 
-export function NormalizeP2POperationsPolicyRecord(record: any, now = Date.now()): {
+/**
+ * [2026-10-30] `warnings` collects the module's own fallbacks (and the shared ones, see NormalizeOperationsPolicyRecord). The record is
+ * never written back.
+ */
+export function NormalizeP2POperationsPolicyRecord(record: any, now = Date.now(), warnings?: SettingWarning[]): {
     policy: P2POperationsPolicy;
     malformed: boolean;
 } {
-    const normalized = NormalizeOperationsPolicyRecord(record, now, P2PPolicyFieldsValid(record));
+    const normalized = NormalizeOperationsPolicyRecord(record, now, P2PPolicyFieldsValid(record), warnings);
     const rollout = record?.rewardRollout;
     const stopValid = record?.p2pEmergencyStop === undefined || typeof record.p2pEmergencyStop === "boolean";
+    if (record != undefined) {
+        if (!stopValid) {
+            NoteSettingWarning(warnings, { field: "p2pEmergencyStop", problem: "not true or false",
+                usingInstead: "on (player-hosted hunts stopped)" });
+        }
+        if (!RewardRolloutFieldValid(rollout)) {
+            NoteSettingWarning(warnings, { field: "rewardRollout", problem: "not a valid rollout",
+                usingInstead: "the default rollout (Tier 1 grants off)" });
+        }
+        if (record.coopTransport !== undefined && !IsCoopTransport(record.coopTransport)) {
+            NoteSettingWarning(warnings, { field: "coopTransport", problem: `unknown value ${ShownValue(record.coopTransport)}`,
+                usingInstead: "ICE" });
+        }
+    }
     return {
         malformed: normalized.malformed,
         policy: {
@@ -110,14 +139,25 @@ export function UseP2POperationsPolicyForTest(policy: Partial<P2POperationsPolic
 
 /** The shared policy plus the module's fields, from one read of the document. */
 export async function GetP2POperationsPolicy(session?: ClientSession): Promise<P2POperationsPolicy> {
-    if (TestPolicy != undefined) return { ...DEFAULT_P2P_OPERATIONS_POLICY, ...TestPolicy } as P2POperationsPolicy;
+    return (await GetP2POperationsPolicyReading(session)).policy;
+}
+
+/**
+ * [2026-10-30] The same policy with the settings the server used as a fallback (for the manager's Overview). Tests answer no warnings.
+ */
+export async function GetP2POperationsPolicyReading(session?: ClientSession): Promise<{
+    policy: P2POperationsPolicy;
+    settingWarnings: SettingWarning[];
+}> {
+    if (TestPolicy != undefined) return { policy: { ...DEFAULT_P2P_OPERATIONS_POLICY, ...TestPolicy } as P2POperationsPolicy, settingWarnings: [] };
     const record = await ReadOperationsPolicyRecord(session);
+    const settingWarnings: SettingWarning[] = [];
     // A missing document normalizes to the defaults (no stop, Tier 1 grants off, ICE transport).
-    const { p2pEmergencyStop, rewardRollout, coopTransport } = NormalizeP2POperationsPolicyRecord(record).policy;
-    const policy: P2POperationsPolicy = { ...ResolveOperationsPolicy(record, session), p2pEmergencyStop, rewardRollout,
+    const { p2pEmergencyStop, rewardRollout, coopTransport } = NormalizeP2POperationsPolicyRecord(record, Date.now(), settingWarnings).policy;
+    const policy: P2POperationsPolicy = { ...ResolveOperationsPolicy(record, session, settingWarnings), p2pEmergencyStop, rewardRollout,
         coopTransport };
     SetMetric("mysticparadox_reward_rollout_enabled", policy.rewardRollout?.tier1GrantsEnabled ? 1 : 0);
-    return policy;
+    return { policy, settingWarnings };
 }
 
 /**

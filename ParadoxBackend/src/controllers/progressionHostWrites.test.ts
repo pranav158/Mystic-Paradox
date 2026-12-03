@@ -313,17 +313,11 @@ test("dedicated parity: the authoritative server for a player is the gameserver 
     assert.equal(await IsAuthoritativeServerFor(Host, "member", "REFORGE"), false);
 });
 
-test("dedicated parity: only the ceiling and the full track can only-log, and only when the host policy does not refuse", () => {
-    const Observe = { refuses: () => false, noteWouldRefuse: () => undefined };
-    const Enforce = { refuses: () => true, noteWouldRefuse: () => undefined };
+test("dedicated parity: only the ceiling and the full track only-log; the reforge rules always refuse (one rule set, 2026-10-17)", () => {
     const Over = CheckHostXpGrant("ExperienceTrack_Weapon_Axe", 1001)!;
     const Full = { reason: "track_full" as const, progressionId: "ExperienceTrack_PlayerLevel", amount: 98, limit: 141020, stored: 141020 };
-    assert.equal(HostLimitOnlyLogs(Over, Observe), true);
-    assert.equal(HostLimitOnlyLogs(Full, Observe), true);
-    assert.equal(HostLimitOnlyLogs(Over, Enforce), false);
-    assert.equal(HostLimitOnlyLogs(Full, Enforce), false);
-    assert.equal(HostLimitOnlyLogs(CheckHostXpGrant("PrestigeTrack_Weapon_Axe", 2)!, Observe), false, "a prestige grant that is not +1 always refuses");
-    assert.equal(HostLimitOnlyLogs(CheckHostXpGrant("MasteryTrack_PlayerLevel", 1)!, Observe), false, "a mastery grant always refuses");
-    // Without the module the defaults are strict.
-    assert.equal(HostLimitOnlyLogs(Over), false);
+    assert.equal(HostLimitOnlyLogs(Over), true);
+    assert.equal(HostLimitOnlyLogs(Full), true);
+    assert.equal(HostLimitOnlyLogs(CheckHostXpGrant("PrestigeTrack_Weapon_Axe", 2)!), false, "a prestige grant that is not +1 always refuses");
+    assert.equal(HostLimitOnlyLogs(CheckHostXpGrant("MasteryTrack_PlayerLevel", 1)!), false, "a mastery grant always refuses");
 });

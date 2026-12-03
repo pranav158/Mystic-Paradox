@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { JwtPayload } from "jsonwebtoken";
-import { P2PHostCapabilityRecord, P2PHuntSessionRecord } from "../persistence";
+import { P2PHostCapabilityRecord, P2PHuntParticipantRecord, P2PHuntSessionRecord } from "../persistence";
 import {
     ActiveHostRuntimeContext,
     BuildPlayerHostRuntimeAuthData,
@@ -17,7 +17,8 @@ import { IsRuntimeRosterTarget } from "../../security/runtimeRoster";
 const HOST_ACCOUNT_ID = "host-account";
 const REMOTE_ACCOUNT_ID = "remote-account";
 
-function runtimeContext(remoteAdmissionState: "PENDING" | "ISSUED" | "ADMITTED" | "LOST" = "ADMITTED"): ActiveHostRuntimeContext {
+function runtimeContext(remoteAdmissionState: "PENDING" | "ISSUED" | "ADMITTED" | "LOST" = "ADMITTED",
+    remoteOverrides: Partial<P2PHuntParticipantRecord> = {}): ActiveHostRuntimeContext {
     const capability: P2PHostCapabilityRecord = {
         capabilityId: "capability-1",
         secretDigest: "a".repeat(64),
@@ -58,7 +59,8 @@ function runtimeContext(remoteAdmissionState: "PENDING" | "ISSUED" | "ADMITTED" 
                 steamId: "76561198000000002",
                 candidateId: "candidate-remote",
                 reconnectEpoch: 0,
-                admissionState: remoteAdmissionState
+                admissionState: remoteAdmissionState,
+                ...remoteOverrides
             }
         ],
         createdAt: new Date(0).toISOString(),
@@ -128,6 +130,13 @@ test("request identity resolver recognizes player-data route and body contracts 
         }),
         undefined
     );
+    // [2026-10-22] The hub server's guild create names its player as leader_account_id.
+    assert.equal(
+        ResolvePlayerHostRuntimeRequestIdentity({ path: "/guild", body: { leader_account_id: REMOTE_ACCOUNT_ID, name: "Ember", nameplate: "EMB" } }),
+        REMOTE_ACCOUNT_ID
+    );
+    assert.equal(ResolvePlayerHostRuntimeRequestIdentity({ path: "/guild/validate", body: { leader_account_id: REMOTE_ACCOUNT_ID } }), REMOTE_ACCOUNT_ID);
+    assert.equal(ResolvePlayerHostRuntimeRequestIdentity({ path: "/guild/player", body: { leader_account_id: REMOTE_ACCOUNT_ID } }), undefined);
     assert.equal(
         ResolvePlayerHostRuntimeRequestIdentity({
             params: { characterId: REMOTE_ACCOUNT_ID },
@@ -213,7 +222,7 @@ test("only a live, validated host capability gets its own request-budget bucket 
     assert.equal(await ResolveHostRateLimitBucket(GenerateHostCapabilitySecret().secret, failing), undefined);
 });
 
-test("a drained hunt's server keeps its runtime capability; a suspect or completed hunt's does not (2026-10-15)", async () => {
+test("a drained or suspect hunt's server keeps its runtime capability; a completed hunt's does not (2026-10-15, 2026-10-17)", async () => {
     const context = runtimeContext();
     const { secret, digest } = GenerateHostCapabilitySecret();
     const resolve = (state: P2PHuntSessionRecord["state"]) => ResolveActiveHostRuntimeContext(secret, {
@@ -223,6 +232,29 @@ test("a drained hunt's server keeps its runtime capability; a suspect or complet
     }, Date.now());
     assert.ok(await resolve("DRAINING"), "the drained server keeps serving the players still in it");
     assert.ok(await resolve("RUNNING"));
-    assert.equal(await resolve("SUSPECT"), undefined, "a suspect hunt keeps no runtime: only a drain does");
+    // [2026-10-17] A missed lease is not the server stopping: its players' saves kept coming and were lost (16 Oct, three hunts).
+    assert.ok(await resolve("SUSPECT"), "a suspect hunt keeps its runtime, as a hub does");
     assert.equal(await resolve("COMPLETED"), undefined);
+});
+
+// [2026-10-30] The runtime gate serves a hunt member whose link dropped for the departure grace, judged by the clock it is given: a member
+// dropped 30 s ago is served, one dropped 61 s ago is not; a member never admitted, and a member removed by a realm kick or ban, is never served.
+test("a hunt member whose link dropped is served by the runtime gate for a minute from the drop (2026-10-30)", () => {
+    const now = Date.parse("2026-10-30T12:00:00.000Z");
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    const gate = (overrides: Partial<P2PHuntParticipantRecord>, byRoute = false) => BuildPlayerHostRuntimeAuthData(
+        runtimeContext("LOST", overrides), byRoute ? undefined : { userId: REMOTE_ACCOUNT_ID },
+        byRoute ? { requestedUserId: REMOTE_ACCOUNT_ID } : undefined, now);
+    assert.equal(gate({ disconnectedAt: ago(30_000) })?.userId, REMOTE_ACCOUNT_ID, "dropped 30 s ago, by its Bearer identity");
+    assert.equal(gate({ disconnectedAt: ago(30_000) }, true)?.userId, REMOTE_ACCOUNT_ID, "dropped 30 s ago, by its route identity");
+    assert.equal(gate({ disconnectedAt: ago(60_000) })?.userId, REMOTE_ACCOUNT_ID, "a minute exactly is still served");
+    assert.equal(gate({ disconnectedAt: ago(61_000) }), undefined, "dropped 61 s ago");
+    assert.equal(gate({ disconnectedAt: undefined }), undefined, "no drop time: not served");
+    assert.equal(gate({ disconnectedAt: ago(30_000), removedAt: ago(30_000) }), undefined, "removed by a realm kick: refused within the grace");
+    // The same row in ISSUED (a reconnect still waiting for its admission) and PENDING: never admitted in this connection, refused.
+    const reconnecting = BuildPlayerHostRuntimeAuthData(runtimeContext("ISSUED", { disconnectedAt: ago(30_000) }),
+        { userId: REMOTE_ACCOUNT_ID }, undefined, now);
+    assert.equal(reconnecting, undefined, "ISSUED: not admitted");
+    assert.equal(BuildPlayerHostRuntimeAuthData(runtimeContext("PENDING", { disconnectedAt: ago(30_000) }),
+        { userId: REMOTE_ACCOUNT_ID }, undefined, now), undefined, "PENDING: not admitted");
 });

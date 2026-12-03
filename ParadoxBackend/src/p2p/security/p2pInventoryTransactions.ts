@@ -1,6 +1,6 @@
 import { P2PHuntSessionRecord } from "../persistence";
 import { PlayerHostRuntimeAuthData } from "./hostCapabilities";
-import { HubPresenceView, IsHubRuntimeAccount, IsRealmHubSession } from "./hubAuthorization";
+import { HubPresenceView, HuntRosterRowServed, IsHubRuntimeAccount, IsRealmHubSession, SessionServesPlayerSaves } from "./hubAuthorization";
 
 export interface P2PInventoryTransactionBody {
     accountId?: unknown;
@@ -24,26 +24,30 @@ export interface P2PInventoryTransactionBody {
  * is not compared with a frozen one - the caller's ownership check (the character belongs to the account) stays. `presence`
  * is the hub's present accounts and is read only for a hub (without it only the host passes). Which items a hub transaction
  * may carry is hostGrantPolicy.ts's call, as for a hunt.
+ * [2026-10-30] A hunt's member whose link dropped is served for the departure grace (HuntRosterRowServed), so its loot of the hunt's end
+ * still saves; `nowMs` is the clock that grace is judged by (default: now).
  */
 export function P2PInventoryTransactionDenialReason(
     auth: PlayerHostRuntimeAuthData | undefined,
     hunt: P2PHuntSessionRecord | undefined,
     body: P2PInventoryTransactionBody,
-    presence?: HubPresenceView
+    presence?: HubPresenceView,
+    nowMs: number = Date.now()
 ): string | undefined {
     if (auth?.IsPlayerHostRuntime !== true || auth.IsGameserver !== false ||
         typeof auth.userId !== "string" || typeof auth.p2pSessionId !== "string" ||
         !Number.isSafeInteger(auth.p2pGeneration)) return "PLAYER_HOST_AUTH_REQUIRED";
     // [2026-10-15] A drained hunt's server still serves its players until it ends: their loot saves as in the running hunt.
+    // [2026-10-17] So does a server whose lease was missed (SUSPECT after RUNNING), as the other host writes already did.
     if (hunt == undefined || hunt.sessionId !== auth.p2pSessionId ||
-        hunt.generation !== auth.p2pGeneration || (hunt.state !== "RUNNING" && hunt.state !== "DRAINING")) return "HUNT_NOT_RUNNING";
+        hunt.generation !== auth.p2pGeneration || !SessionServesPlayerSaves(hunt)) return "HUNT_NOT_RUNNING";
     if (IsRealmHubSession(hunt)) {
         if (!IsHubRuntimeAccount(hunt.hostAccountId, presence?.presentAccountIds ?? [], auth.userId)) return "PARTICIPANT_NOT_ADMITTED";
         if (body.accountId != undefined && body.accountId !== auth.userId) return "ACCOUNT_MISMATCH";
         return undefined;
     }
     const participant = hunt.roster.find((entry) => entry.accountId === auth.userId);
-    if (participant == undefined || participant.admissionState !== "ADMITTED") return "PARTICIPANT_NOT_ADMITTED";
+    if (participant == undefined || !HuntRosterRowServed(participant, nowMs)) return "PARTICIPANT_NOT_ADMITTED";
     if (body.accountId != undefined && body.accountId !== auth.userId) return "ACCOUNT_MISMATCH";
     const frozenCharacterId = hunt.frozenLoadouts?.find((entry) => entry.accountId === auth.userId)?.characterId;
     if (typeof body.characterId !== "string" || frozenCharacterId == undefined ||

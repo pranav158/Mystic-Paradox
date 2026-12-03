@@ -34,6 +34,7 @@ const HuntEvidence = Lazy(() => require("./config/huntEvidence") as typeof impor
 const RealmHubPolicy = Lazy(() => require("./realm/realmHubPolicy") as typeof import("./realm/realmHubPolicy"));
 const RealmsPort = Lazy(() => require("./realm/realmsPort") as typeof import("./realm/realmsPort"));
 const RealmHubLifecycle = Lazy(() => require("./controllers/realmHubLifecycle") as typeof import("./controllers/realmHubLifecycle"));
+const OperatorKick = Lazy(() => require("./controllers/operatorKick") as typeof import("./controllers/operatorKick"));
 const HostRouteCensus = Lazy(() => require("./observability/hostRouteCensus") as typeof import("./observability/hostRouteCensus"));
 const AccountDeletionSteps = Lazy(() => require("./persistence/mongo/accountDeletionSteps") as typeof import("./persistence/mongo/accountDeletionSteps"));
 const HuntManifest = Lazy(() => require("./huntManifest/localHuntManifest") as typeof import("./huntManifest/localHuntManifest"));
@@ -102,8 +103,8 @@ export function CreateP2PExtension(): P2PExtension {
                 ...IcePolicy().P2PIceSummary(IcePolicy().ReadP2PIceConfig()),
                 // [2026-10-13 realms S1] MYSTICPARADOX_REALMS_HOSTING: realm hubs on players' PCs (needs the ICE switches above).
                 realmHostingEnabled: RealmHubPolicy().IsRealmHostingEnabled(),
-                // [2026-10-16] MYSTICPARADOX_HOST_POLICY: observe (default) lets host grant classes, the draft token cap and write kinds through.
-                hostPolicy: HostPolicyMode().ResolveHostPolicyMode().mode,
+                // [2026-10-17] The host policy is monitor only (one rule set; MYSTICPARADOX_HOST_POLICY is no longer read).
+                hostPolicy: "monitor",
                 // [2026-10-17] MYSTICPARADOX_HUNT_EVIDENCE: hosted hunts send Hunt Guard evidence (off by default at tier 0).
                 huntEvidence: HuntEvidence().HuntEvidenceEnabled()
             }),
@@ -117,8 +118,9 @@ export function CreateP2PExtension(): P2PExtension {
                 // [2026-10-14] Loud when hunts run without relay-only traffic (players could see each other's IP address).
                 const RelayWarning = Policy().RelayOnlyWarning(process.env);
                 if (RelayWarning !== undefined) logger.warn(`[P2P] ${RelayWarning}`);
-                // [2026-10-16] One line: whether host policy refusals refuse (enforce) or are only logged (observe, the default).
+                // [2026-10-17] One line: the host policy is monitor only; its would-be refusals are also kept for the per-host report.
                 HostPolicyMode().LogHostPolicyMode();
+                (require("./observability/hostPolicyEvents") as typeof import("./observability/hostPolicyEvents")).UseHostPolicyEventSink("mongo");
                 // [2026-10-17] One line: whether hosted hunts send Hunt Guard evidence (config/huntEvidence.ts).
                 HuntEvidence().LogHuntEvidence();
                 const { RegisterMetricsSection } = require("../observability/metrics") as typeof import("../observability/metrics");
@@ -158,6 +160,8 @@ export function CreateP2PExtension(): P2PExtension {
             },
             mountRoutes: (app) => {
                 app.use("/", (require("./routes/p2pAdmin") as typeof import("./routes/p2pAdmin")).p2pAdminRouter);
+                // The operator's view of realm hosts and their commands (admins only).
+                app.use("/", (require("./routes/realmHostAdmin") as typeof import("./routes/realmHostAdmin")).realmHostAdminRouter);
                 app.use("/", (require("./routes/p2pLauncher") as typeof import("./routes/p2pLauncher")).p2pLauncherRouter);
                 // [2026-10-13 realms S1] The realm host's hub routes (start, stop, the host's peer list).
                 app.use("/", (require("./routes/realmHosting") as typeof import("./routes/realmHosting")).realmHostingRouter);
@@ -177,11 +181,11 @@ export function CreateP2PExtension(): P2PExtension {
         },
         hostWrites: {
             authorize: (req, kind, targetUserId, options) => HostWrites().AuthorizeHostWrite(req, kind, targetUserId, options),
-            record: (req, write) => HostWrites().RecordHostWrite(req, write)
+            record: (req, write) => HostWrites().RecordHostWrite(req, write),
+            session: (req) => HostWrites().HostSessionFactsOf(req)
         },
         // [2026-10-17] The host policy for the core's own host limits (the XP ceilings, a full player-level track).
         hostPolicy: {
-            refuses: () => HostPolicyMode().HostPolicyRefuses(),
             noteWouldRefuse: (what, detail) => HostPolicyMode().NoteHostPolicyWouldRefuse(what, detail)
         },
         matchmaking: {
@@ -191,9 +195,11 @@ export function CreateP2PExtension(): P2PExtension {
             restoreCandidate: (playerId) => Matchmaking().RestoreP2PCandidate(playerId),
             candidateStatus: (playerId, current) => Matchmaking().P2PCandidateStatus(playerId, current),
             partyInstance: (partyId) => Matchmaking().P2PPartyInstance(partyId),
+            partyHuntRoster: (partyId) => Matchmaking().P2PPartyHuntRoster(partyId),
             routeHunt: (context) => Matchmaking().RouteP2PHunt(context),
             cancelCandidate: (playerId, current) => Matchmaking().P2PCancelCandidate(playerId, current),
-            partyMemberLeft: (accountId) => Matchmaking().P2PPartyMemberLeft(accountId)
+            partyMemberLeft: (accountId) => Matchmaking().P2PPartyMemberLeft(accountId),
+            partyRestartIdle: (accountId) => Matchmaking().PartyRestartIdle(accountId)
         },
         launcher: {
             policyFields: () => ({
@@ -207,6 +213,10 @@ export function CreateP2PExtension(): P2PExtension {
         operations: {
             policyFieldsValid: (record) => OperationsPolicy().P2PPolicyFieldsValid(record),
             overview: () => AdminOperations().P2POperationsOverview()
+        },
+        // [2026-10-25] An operator's kick (and the kick of a ban or a disable): out of every realm hub and hunt now.
+        moderation: {
+            kickAccount: (input) => OperatorKick().KickAccount(input)
         },
         // [2026-10-14] The manager preflight's P2P gates (config/p2pReleaseGates.ts): env policy, durable stop, Tier 1 grants.
         releaseGates: () => ReleaseGates().CollectP2PReleaseGates(process.env)

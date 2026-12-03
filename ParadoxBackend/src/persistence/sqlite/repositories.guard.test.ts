@@ -106,6 +106,12 @@ test("listSessions: newest first by creation, filtered by status and minimum ris
     assert.deepEqual(Risky.records.map((record) => record.guardSessionId), ["new", "mid"]);
     const None = await repos.launcherGuard.listSessions({ status: "REVOKED" }, 0, 10);
     assert.deepEqual(None, { records: [], total: 0 });
+    // [2026-11-02] One account's sessions only.
+    await repos.launcherGuard.create(Guard("other", { createdAt: "2026-10-13T11:40:00.000Z", accountId: "acc-2" }));
+    const Own = await repos.launcherGuard.listSessions({ accountId: "acc-1" }, 0, 10);
+    assert.deepEqual([Own.total, Own.records.map((record) => record.guardSessionId)], [3, ["new", "mid", "old"]]);
+    assert.deepEqual((await repos.launcherGuard.listSessions({ accountId: "acc-2" }, 0, 10)).records.map((record) => record.guardSessionId), ["other"]);
+    assert.equal((await repos.launcherGuard.listSessions({ accountId: "acc-3" }, 0, 10)).total, 0);
 });
 
 test("findings: one row per file name and hash; sessionCount counts the sightings new to a session; accounts are exact", async () => {

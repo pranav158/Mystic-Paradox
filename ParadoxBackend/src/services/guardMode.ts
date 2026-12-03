@@ -8,10 +8,11 @@
 
 import { logger } from "../logger";
 
-// [2026-10-14] MYSTICPARADOX_GUARD_MODE=observe|enforce. observe (the default, and blank) lets no Guard verdict refuse anything: hosting,
-// host selection, hub start, admission or play. Each refusal that the enforce rule would have made is logged once per Guard session as
-// [GuardObserve] would refuse ... . enforce keeps the refusals as they were: the operations policy (GUARD_ENFORCEMENT, ENFORCE by default)
-// or P2P_LAUNCHER_GUARD_REQUIRED=true. An unrecognised value is enforce, with a startup warning (the stricter, earlier behaviour).
+// [2026-10-14] MYSTICPARADOX_GUARD_MODE=observe|enforce, first as the switch for every Guard verdict. [2026-10-30] It no longer decides
+// any Guard refusal. Since the Launcher Guard rules (services/guardRules.ts, 25 Oct), only a reason the Guard page sets to block-hosting
+// refuses hosting (a host or a realm hub start); every other Guard verdict is scored and shown, never refused. The variable still feeds
+// the release gate (guard_mode: an unrecognised value fails it) and the startup line below. An unrecognised value is enforce, with a
+// startup warning (the stricter reading, kept for that gate).
 
 export const GUARD_MODE_ENV = "MYSTICPARADOX_GUARD_MODE";
 
@@ -40,19 +41,25 @@ export function ResolveGuardMode(environment: NodeJS.ProcessEnv = process.env): 
 }
 
 /**
- * The refusal rule the backend enforced before the switch: the operations policy's ENFORCE, or P2P_LAUNCHER_GUARD_REQUIRED=true.
- * It is the rule the observe log measures against; it refuses only when GuardVerdictRefuses also holds.
+ * The refusal rule the backend enforced before the Guard rules: the operations policy's ENFORCE, or P2P_LAUNCHER_GUARD_REQUIRED=true.
+ * [2026-10-30] No production path asks this any more (the Guard rules decide hosting); it stays with its tests.
  */
 export function GuardRuleRequires(operationsEnforcement: GuardOperationsEnforcement, environment: NodeJS.ProcessEnv = process.env): boolean {
     return operationsEnforcement === "ENFORCE" || environment.P2P_LAUNCHER_GUARD_REQUIRED === "true";
 }
 
-/** Whether a Guard verdict may refuse now: enforce mode, and the rule (GuardRuleRequires) asks for it. */
+/**
+ * Whether a Guard verdict may refuse now: enforce mode, and the rule (GuardRuleRequires) asks for it.
+ * [2026-10-30] Not called by production code (see GuardRuleRequires).
+ */
 export function GuardVerdictRefuses(operationsEnforcement: GuardOperationsEnforcement, environment: NodeJS.ProcessEnv = process.env): boolean {
     return ResolveGuardMode(environment).mode === "enforce" && GuardRuleRequires(operationsEnforcement, environment);
 }
 
-/** The default of the host eligibility helpers' guardRequired argument (no operations policy in scope): enforce and the env switch. */
+/**
+ * The default of the host eligibility helpers' guardRequired argument (no operations policy in scope): enforce and the env switch.
+ * [2026-10-30] Not called by production code: the host and realm hub starts pass guardRequired true with the presence's verdict.
+ */
 export function GuardRequiredByEnvironment(environment: NodeJS.ProcessEnv = process.env): boolean {
     return ResolveGuardMode(environment).mode === "enforce" && environment.P2P_LAUNCHER_GUARD_REQUIRED === "true";
 }
@@ -73,6 +80,7 @@ const NOTED_LIMIT = 10_000;
 /**
  * Logs one would-be refusal, once per Guard session and kind (an account with no session is keyed by its account id). Returns
  * whether it logged. Bounded: the set is cleared when it grows past NOTED_LIMIT, so a long run logs a session again at worst.
+ * [2026-10-30] No production path calls this any more: a Guard reason that is not set to block-hosting is only scored and shown.
  */
 export function NoteGuardWouldRefuse(input: GuardWouldRefuse, sink: { warn(message: string): void } = logger): boolean {
     const Key = `${input.what}|${input.guardSessionId ?? input.accountId}`;
@@ -88,14 +96,13 @@ export function ResetGuardWouldRefuseNotesForTest(): void {
     NotedWouldRefuse.clear();
 }
 
-/** One startup line with the active mode (plus a warning when the value was unrecognised). */
+/**
+ * One startup line with the mode (plus a warning when the value was unrecognised). [2026-10-30] The mode does not decide refusals: only
+ * the Guard rules set to block-hosting (the Guard page) refuse hosting, and every other Guard verdict is only scored or logged.
+ */
 export function LogGuardModePolicy(policy: GuardModePolicy,
     sink: { info(message: string): void; warn(message: string): void } = logger): void {
     if (policy.refusal !== undefined) sink.warn(`[Startup] WARNING: ${policy.refusal}`);
-    if (policy.mode === "observe") {
-        sink.info(`[Startup] ${GUARD_MODE_ENV}${policy.isDefault ? " not set (default observe)" : "=observe"}: Guard verdicts refuse nothing; ` +
-            "would-be refusals are logged as [GuardObserve]");
-    } else {
-        sink.info(`[Startup] ${GUARD_MODE_ENV}=enforce: Guard verdicts refuse as before (GUARD_ENFORCEMENT and P2P_LAUNCHER_GUARD_REQUIRED)`);
-    }
+    sink.info(`[Startup] ${GUARD_MODE_ENV}${policy.isDefault ? " not set (default observe)" : `=${policy.mode}`}: this does not decide Guard ` +
+        "refusals. Only the Guard rules set to block-hosting (the Guard page) refuse hosting; every other Guard verdict is only scored or logged.");
 }

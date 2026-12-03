@@ -4,6 +4,9 @@ import { logger } from "../../logger";
 import { EconomyMonitorSettings } from "../../diagnostics/economyLedgerMonitor";
 import { P2PHuntSessionRecord, P2PRepositoryProvider, UseP2PPersistenceForTest } from "../persistence";
 import { InMemoryP2PHuntRepository } from "../persistence/memory/InMemoryP2PHuntRepository";
+import { UseActivityStoreForTest, WaitForActivityWrites } from "../../activity/activityMonitor";
+import { ReadActivitySettings, UseActivitySettingsForTest } from "../../activity/activityRules";
+import type { ActivityRepository } from "../../persistence/contracts/ActivityRepository";
 import { EndP2PHuntSession } from "../controllers/p2pHostLifecycle";
 import {
     AggregateHuntXp,
@@ -14,6 +17,7 @@ import {
     HuntXpSource,
     HuntXpSummary,
     MonitorHuntXp,
+    RecordHuntEndActivity,
     ScheduleHuntXpMonitor,
     UseHuntXpMonitorForTest,
     XpFamilyOf,
@@ -232,3 +236,52 @@ test("the end of a hunt schedules its report after the end is committed (EndP2PH
     assert.equal(Written.find((Summary) => Summary.member === ALICE)?.weapon, 98);
     assert.ok(Ended.info.some((Line) => Line.startsWith(`[XpMon] hunt=${SESSION} `) && Line.includes(`member=${ALICE} `)));
 });
+
+// [2026-10-30]
+test("a hunt's end gives each player their own minutes (their connections, until back to town); a hub's end counts as hosting only", async () => {
+    const Hunts: Record<string, any>[] = [];
+    const Daily = new Map<string, Record<string, number>>();
+    UseActivitySettingsForTest(ReadActivitySettings({}));
+    UseActivityStoreForTest({
+        insertHuntIfAbsent: async (record: Record<string, any>) => { Hunts.push(record); return true; },
+        addToDaily: async (key: { userId: string; day: string }, increments: Record<string, number>) => {
+            const Row = Daily.get(key.userId) ?? {};
+            for (const [Field, Amount] of Object.entries(increments)) Row[Field] = (Row[Field] ?? 0) + Amount;
+            Daily.set(key.userId, Row);
+            return Row;
+        },
+        upsertSession: async () => {},
+    } as unknown as ActivityRepository);
+    try {
+        const Hunt = HuntRecord({ terminalAt: iso(T0 + 60 * 60_000),
+            roster: [{ accountId: ALICE, admissionState: "ADMITTED", returnedToHubAt: iso(T0 + 40 * 60_000) },
+                { accountId: BOB, admissionState: "ADMITTED" }] as any });
+        UseHuntXpMonitorForTest({ source: { ...Source(Hunt, [], iso(T0)), listAdmissions: async () => [
+            { accountId: ALICE, admittedAt: iso(T0 + 5 * 60_000), disconnectedAt: iso(T0 + 50 * 60_000) }] } });
+        await RecordHuntEndActivity(SESSION, new Date(T0 + 60 * 60_000));
+        const Rows = new Map(Hunts.filter((Row) => Row.role === "participant").map((Row) => [Row.userId, Row]));
+        assert.equal(Rows.get(ALICE)?.presenceMinutes, 35, "admitted at 5 min, back to town at 40");
+        assert.equal(Rows.get(BOB)?.presenceMinutes, undefined, "no connection measured: the hunt's length stands");
+        await WaitForActivityWrites();
+        assert.equal(Daily.get(ALICE)?.huntMinutes, 35);
+        assert.equal(Daily.get(HOST)?.hostingMinutes, 60, "the host's hunt time is hosting, not playtime");
+        assert.equal(Daily.get(HOST)?.huntMinutes, undefined);
+
+        Hunts.length = 0;
+        UseHuntXpMonitorForTest({ source: { ...Source(HuntRecord({ sessionId: "hub-1", sessionKind: "REALM_HUB", hubKind: "RAMSGATE", roster: [],
+            terminalAt: iso(T0 + 120 * 60_000) } as any), [], iso(T0)), listAdmissions: async () => [
+            { accountId: ALICE, admittedAt: iso(T0) }, { accountId: BOB, admittedAt: iso(T0) }, { accountId: ALICE, admittedAt: iso(T0 + 60_000) },
+            { accountId: HOST, admittedAt: iso(T0) }] } });
+        await RecordHuntEndActivity("hub-1", new Date(T0 + 120 * 60_000));
+        await RecordHuntEndActivity("hub-1", new Date(T0 + 121 * 60_000));
+        await WaitForActivityWrites();
+        assert.equal(Hunts.length, 0, "a hub writes no hunt row");
+        assert.equal(Daily.get(HOST)?.hubHostingMinutes, 120, "counted once");
+        assert.equal(Daily.get(HOST)?.hubPlayersServed, 2, "the host's own game is not a player served");
+        assert.equal(Daily.get(HOST)?.hubsHosted, 1);
+    } finally {
+        UseActivityStoreForTest(undefined);
+        UseActivitySettingsForTest(undefined);
+    }
+});
+

@@ -25,16 +25,20 @@ import { AssertEmailVerificationConfig, EmailVerificationRequired, LogEmailVerif
 import { StartUnverifiedRegistrationSweeper } from "./controllers/launcherEmail";
 // [2026-10-15] The automatic purge of the uploaded launcher logs (90 days after their last upload; MYSTICPARADOX_LOG_RETENTION=off).
 import { LOG_STORAGE_ROOT } from "./routes/launcherLogs";
+import { LoadRuntimeChannelChoices } from "./services/runtimeChannelChoice";
 import { StartUploadedLogRetention, UploadedLogRetentionJob } from "./services/launcherLogRetention";
 import { LogGuardModePolicy, ResolveGuardMode } from "./services/guardMode";
 import { initRealtime, shutdownRealtime } from "./realtime";
 import { logger } from "./logger";
 import { partyOutboxDispatcher } from "./realtime/PartyOutboxDispatcher";
+import { StartTestChannelGrants } from "./services/testChannelGrants";
 import { AssertRuntimeSafety } from "./config/runtimeSafety";
 import { ReadMetagameServiceRole } from "./config/serviceRole";
 import { SetServiceReadiness } from "./observability/serviceReadiness";
 import { GetP2PExtension } from "./extensions/p2p";
 import { ResolveListenerPlan } from "./config/listenerPlan";
+import { LogServerInstance } from "./config/serverInstance";
+import { StartTrialsTitleAwardsJob } from "./trials/trialsTitleAwardsJob";
 
 const PORT = process.env.PORT?.trim() || "3000";
 
@@ -102,6 +106,8 @@ async function Main(): Promise<void> {
     if (moduleSummary != undefined) logger.info(moduleSummary, "[Startup] Optional module policy");
     // [2026-10-14] One line with the active registration approval mode (every provider), plus warnings for an unrecognised value or the replaced switch.
     LogRegistrationApprovalPolicy(ResolveRegistrationApproval(process.env));
+    // [2026-10-19] Main server or the test server (config/serverInstance.ts).
+    LogServerInstance();
     // [2026-10-14] One line with the Guard mode (observe by default: Guard verdicts refuse nothing).
     LogGuardModePolicy(ResolveGuardMode(process.env));
     // [2026-10-15] One line: whether the admin API and the manager preflight are served (config/adminApi.ts).
@@ -127,11 +133,17 @@ async function Main(): Promise<void> {
     LogEmailVerificationPolicy(ResolveEmailVerification(process.env));
     await GetPersistenceLifecycle().start();
     if (EmailVerificationRequired(process.env)) StartUnverifiedRegistrationSweeper();
+    // [2026-10-17] The test-channel accounts' channel switch choices, before anything reads a channel (services/runtimeChannelChoice.ts).
+    logger.info(`[RuntimeChannel] test-channel choices loaded: ${await LoadRuntimeChannelChoices()} chose a channel`);
 
     await DrainAndRegisterAPIKeys();
     await DrainAndRegisterUserAPIKeys();
 
     partyOutboxDispatcher.start();
+    // [2026-10-21] The accounts the dashboard put on the test channel, read into the channel checks now and every minute.
+    StartTestChannelGrants();
+    // [2026-10-30] Each ended Trials week pays its solo boards' titles (trials/trialsTitleAwards.ts).
+    StartTrialsTitleAwardsJob();
     GetP2PExtension().server.start(serviceRole);
     // [2026-10-15] One pass about a minute after start, then every six hours. Each pass logs counts only.
     UploadedLogRetention = StartUploadedLogRetention({ root: LOG_STORAGE_ROOT, log: (line) => logger.info(line) });

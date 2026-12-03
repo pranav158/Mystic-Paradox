@@ -13,6 +13,7 @@ import { Router } from "express";
 import { logger } from "../logger";
 import { HasParadoxBackendAuth } from "../middleware/HasParadoxBackendAuth";
 import { CreateCharacterForUid, GetCharactersForUid, GetCharacterWithUid, UpdateCharacterForUid } from "../controllers/character";
+import { IsHostRuntimeAuth } from "../controllers/progression";
 import express from "express";
 
 export const characterRouter = Router();
@@ -304,14 +305,18 @@ characterRouter.post("/character", HasParadoxBackendAuth, async (req: any, res) 
         return;
     }
 
-    logger.info(`Updating characterId ${CharacterIdToUpdate} for userId ${UserId} with updateVersion ${UpdateVersion} (IsGameserver=${req.AuthData.IsGameserver === true ? "Y" : "N"})`);
+    logger.info(`Updating characterId ${CharacterIdToUpdate} for userId ${UserId} with updateVersion ${UpdateVersion} (IsGameserver=${req.AuthData.IsGameserver === true ? "Y" : "N"}${IsHostRuntimeAuth(req.AuthData) ? " realmHost=Y" : ""})`);
 
+    // [2026-11-01] A realm server (a player-hosted hub or hunt) saves with the player's own token, so it was treated as a client and
+    // its stale saves were refused 409. The game then re-read the character and dropped its change: a finished quest stayed open and
+    // could be turned in again ("Scrutiny on the Bounty", "Time to Slay"). Its saves force through like a dedicated server's.
+    const ServerAuthoritative = req.AuthData.IsGameserver === true || IsHostRuntimeAuth(req.AuthData);
     const DidSucceed = await UpdateCharacterForUid(
         CharacterIdToUpdate,
         UserId,
         DataToUpdateWith,
         UpdateVersion,
-        req.AuthData.IsGameserver === true   // [move4 Fix B] server-authoritative writes force-through on version conflict
+        ServerAuthoritative   // [move4 Fix B] server-authoritative writes force-through on version conflict
     );
 
     if(!DidSucceed){

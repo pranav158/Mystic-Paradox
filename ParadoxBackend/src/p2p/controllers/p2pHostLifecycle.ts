@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import {
     ArtifactHashesMatch,
     HostIneligibilityReason,
+    P2PRuntimeChannelForAccount,
     ReadP2PArtifactPolicy,
+    ReadP2PArtifactSources,
     ReadP2PHostEligibilityPolicy,
     ReadP2PHuntDrainCapMs,
     ScoreHost
@@ -27,11 +29,14 @@ import { DeriveIcePeerId, ParseIcePeerReport } from "../security/transportPeerId
 import { LauncherGuardRole, LauncherGuardSessionRecord } from "../../persistence/contracts/LauncherGuardRepository";
 import { FenceP2PEmergencyStop, GetP2POperationsPolicy } from "../services/p2pOperationsPolicy";
 import { DecideRealmCapacity, IsRealmHub, RealmLowMemoryNote } from "../realm/realmHubRules";
-import { IsRealmHostingEnabled, ReadRealmHubPolicy, RealmHostIneligibilityReason } from "../realm/realmHubPolicy";
+import { IsRealmHostingEnabled, ReadRealmHubPolicy, RealmHostCpuNote, RealmHostIneligibilityReason } from "../realm/realmHubPolicy";
+import { DecideLifetimeRenewal, HuntMaxLifetimeMs, LifetimeRenewal } from "./sessionLifetime";
 import { GetRealmsPort } from "../realm/realmsPort";
 import { EndRealmHub, TickRealmHub } from "./realmHubLifecycle";
 import { ScheduleHuntXpMonitor } from "../observability/huntXpMonitor";
-import { GuardRuleRequires, GuardVerdictRefuses, GuardWouldRefuse, NoteGuardWouldRefuse } from "../../services/guardMode";
+
+/** How old the last heartbeat of a Guard report may be for it to count as current. */
+const GUARD_REPORT_FRESH_MS = 45_000;
 
 const DEPLOYSERVER_MATCHMAKING_PATH = "/api/matchmaker/handle-matchmaking-for-player";
 export const P2P_LIFECYCLE_STATES: P2PHuntState[] = [
@@ -155,6 +160,8 @@ export async function ConfirmsRealmHost(accountId: string): Promise<boolean> {
  * before the first host verdict, second live ICE hunt) recovered a healthy, just-started hunt as LAUNCHER_GUARD_UNHEALTHY.
  * Within this window after the hunt was created, a host role that is merely not verified yet - the client verified -
  * rejects the report (GUARD_REQUIRED) but does not recover the hunt; the next report decides.
+ * [2026-10-30] UNUSED: nothing calls HostGuardStillStarting in production (only its test). Kept with its test; the grace
+ * window is not applied to any report now.
  */
 export const HOST_GUARD_START_GRACE_MS = 90_000;
 
@@ -168,50 +175,6 @@ export function HostGuardStillStarting(
     const createdAt = Date.parse(hunt.createdAt);
     return unverified.length > 0 && unverified.every((role) => role === "host") &&
         Number.isFinite(createdAt) && now - createdAt >= 0 && now - createdAt < HOST_GUARD_START_GRACE_MS;
-}
-
-/**
- * [2026-10-14] The stored verdict of one Guard session for the observe log. A failed read is logged and gives no detail: the log never
- * fails the request it describes.
- */
-async function StoredGuardSession(guardSessionId: string | undefined): Promise<LauncherGuardSessionRecord | undefined> {
-    if (guardSessionId == undefined) return undefined;
-    try {
-        return await GetP2PRepositories().launcherGuard.find(guardSessionId);
-    } catch (error) {
-        logger.warn(`[GuardObserve] could not read Guard session ${guardSessionId}: ${error instanceof Error ? error.message : String(error)}`);
-        return undefined;
-    }
-}
-
-/**
- * [2026-10-14] The detail of a would-be Guard refusal for the observe log: the account's first Guard session that is not healthy
- * (else the first one reported), with its stored verdict and reason codes. No session reported: status NONE.
- */
-async function GuardSessionDetail(what: string, accountId: string, sessions: GuardPresence[],
-    healthySessionIds: ReadonlySet<string>): Promise<GuardWouldRefuse> {
-    const Chosen = sessions.find((entry) => !healthySessionIds.has(entry.guardSessionId)) ?? sessions[0];
-    const Stored = await StoredGuardSession(Chosen?.guardSessionId);
-    return {
-        what, accountId,
-        guardSessionId: Chosen?.guardSessionId,
-        status: Stored?.status,
-        riskScore: Stored?.riskScore,
-        reasons: Stored?.reasons ?? []
-    };
-}
-
-/** The same for a host candidate or a realm host, from its presence record (the Guard session it verified, when it has one). */
-async function PresenceGuardDetail(what: string,
-    presence: { accountId: string; guardSessionId?: string; guardRiskScore?: number }): Promise<GuardWouldRefuse> {
-    const Stored = await StoredGuardSession(presence.guardSessionId);
-    return {
-        what, accountId: presence.accountId,
-        guardSessionId: presence.guardSessionId,
-        status: Stored?.status,
-        riskScore: Stored?.riskScore ?? presence.guardRiskScore,
-        reasons: Stored?.reasons ?? []
-    };
 }
 
 export function ParseArtifacts(value: unknown): P2PArtifactHashes | undefined {
@@ -233,9 +196,11 @@ export function ParseArtifacts(value: unknown): P2PArtifactHashes | undefined {
 // no co-op roles in the Guard manifest yet, no pin) the host is simply unverified - the presence report used to fail
 // with an internal error instead. Logged at most once a minute.
 let LastArtifactPolicyWarningAt = 0;
-function HostArtifactsVerified(artifacts: P2PArtifactHashes): boolean {
+function HostArtifactsVerified(artifacts: P2PArtifactHashes, accountId: string): boolean {
     try {
-        return ArtifactHashesMatch(artifacts, ReadP2PArtifactPolicy());
+        // [2026-10-17] Against the host account's channel: an operator's test account hosts with the test channel's files.
+        const channel = P2PRuntimeChannelForAccount(accountId);
+        return ArtifactHashesMatch(artifacts, ReadP2PArtifactPolicy(process.env, ReadP2PArtifactSources(process.env, Date.now(), channel)));
     } catch (error) {
         if (Date.now() - LastArtifactPolicyWarningAt > 60_000) {
             LastArtifactPolicyWarningAt = Date.now();
@@ -275,7 +240,7 @@ export async function SubmitHostPresence(accountId: string, body: any) {
     const expiresAt = new Date(observedEpoch + hostPolicy.presenceMaximumAgeMs).toISOString();
     const current = await GetP2PRepositories().p2pHunts.listHostPresences([accountId], "1970-01-01T00:00:00.000Z");
     const revision = (current[0]?.revision ?? 0) + 1;
-    const artifactsVerified = HostArtifactsVerified(artifacts);
+    const artifactsVerified = HostArtifactsVerified(artifacts, accountId);
     const operationsPolicy = await GetP2POperationsPolicy();
     // [2026-10-13] With the ICE transport the reported id is only the module instance; the transport link (and so the
     // roster and the admission tickets) carries the account-derived peer id instead of a SteamID.
@@ -290,30 +255,17 @@ export async function SubmitHostPresence(accountId: string, body: any) {
     const realmHostSessions = IntegerIn(body?.realmHostSessions, 0, 8) ?? 0;
     const realmHostOnly = realmHostSessions > 0 && await ConfirmsRealmHost(accountId);
     const guardRequiredRoles = ParseGuardRequiredRoles(body, guardSessions, { realmHostOnly });
-    const guardChecks = await Promise.all(guardSessions.map(async (entry) => ({
-        entry,
-        guard: await GetP2PRepositories().launcherGuard.findHealthyForAccount(
-            accountId, entry.guardSessionId, entry.role, new Date().toISOString())
-    })));
-    const healthyGuards = guardChecks.filter((item) => item.guard != undefined)
-        .map((item) => item.guard!);
+    // Launcher Guard is observe-only here: its reports are kept with the presence and never make a PC ineligible to host.
+    const nowMs = Date.now();
+    const reported = await Promise.all(guardSessions.map(async (entry) => {
+        const record = await GetP2PRepositories().launcherGuard.find(entry.guardSessionId);
+        return record != undefined && record.accountId === accountId && record.role === entry.role ? record : undefined;
+    }));
+    const reportedByRole = new Map(reported.filter((record) => record != undefined).map((record) => [record!.role, record!]));
+    const guardVerified = true;
+    const healthyGuards = [...reportedByRole.values()].filter((record) => record.status === "HEALTHY" && record.lastHeartbeatAt !== undefined &&
+        nowMs - Date.parse(record.lastHeartbeatAt) <= GUARD_REPORT_FRESH_MS);
     const healthyByRole = new Map(healthyGuards.map((entry) => [entry.role, entry]));
-    const guardVerified = guardRequiredRoles.length > 0 && guardRequiredRoles.every((role) => healthyByRole.has(role));
-    // [2026-10-14] MYSTICPARADOX_GUARD_MODE: in observe (the default) the verdict refuses nothing; the refusal it would make is logged.
-    if (GuardRuleRequires(operationsPolicy.guardEnforcement) && guardRequiredRoles.length > 0 && !guardVerified) {
-        if (!GuardVerdictRefuses(operationsPolicy.guardEnforcement)) {
-            NoteGuardWouldRefuse(await GuardSessionDetail("hosting", accountId, guardSessions,
-                new Set(healthyGuards.map((entry) => entry.guardSessionId))));
-        } else {
-            const active = await GetP2PRepositories().p2pHunts.findActiveHuntForAccount(accountId);
-            if (active != undefined && active.hostAccountId === accountId &&
-                ["STARTING", "HOST_READY", "ADMITTING", "RUNNING", "SUSPECT"].includes(active.state) &&
-                !HostGuardStillStarting(active, guardRequiredRoles, new Set(healthyByRole.keys()))) {
-                await PrepareRecovery(active.sessionId, active.generation, "LAUNCHER_GUARD_UNHEALTHY", false);
-            }
-            throw new LauncherApiError("GUARD_REQUIRED", "A current healthy Launcher Guard session is required to host.");
-        }
-    }
     // The launcher must ask the backend to approve its exact artifact hashes before executing the
     // Steam bridge. A verified preflight is policy evaluation only: persisting its intentionally
     // false Steam fields would create a periodic NO_ELIGIBLE_HOST race while steam-doctor runs.
@@ -401,9 +353,7 @@ interface RankedHost {
 export async function RankHosts(hunt: P2PHuntSessionRecord): Promise<RankedHost[]> {
     const policy = ReadP2PHostEligibilityPolicy();
     const operationsPolicy = await GetP2POperationsPolicy();
-    // [2026-10-14] Observe mode (MYSTICPARADOX_GUARD_MODE): no candidate is excluded for its Guard; the exclusion is logged.
-    const guardRequired = GuardVerdictRefuses(operationsPolicy.guardEnforcement);
-    const guardRule = GuardRuleRequires(operationsPolicy.guardEnforcement);
+    void operationsPolicy;
     const observedAfter = new Date(Date.now() - policy.presenceMaximumAgeMs).toISOString();
     const presences = await GetP2PRepositories().p2pHunts.listHostPresences(
         hunt.roster.map((entry) => entry.accountId),
@@ -420,11 +370,7 @@ export async function RankHosts(hunt: P2PHuntSessionRecord): Promise<RankedHost[
             GetP2PRepositories().p2pHunts.findHostReliability(participant.accountId),
             GetP2PRepositories().p2pHunts.countActiveHostSessions(participant.accountId)
         ]);
-        const reason = HostIneligibilityReason(presence, reliability, activeHostSessions, policy, guardRequired);
-        if (!guardRequired && guardRule &&
-            HostIneligibilityReason(presence, reliability, activeHostSessions, policy, true) === "HOST_GUARD_UNVERIFIED") {
-            NoteGuardWouldRefuse(await PresenceGuardDetail("host candidate", { ...presence, accountId: participant.accountId }));
-        }
+        const reason = HostIneligibilityReason(presence, reliability, activeHostSessions, policy, true);
         if (reason != undefined) {
             logger.info(`[P2P] host candidate ${participant.accountId} ineligible reason=${reason}`);
             continue;
@@ -455,9 +401,6 @@ export async function RankRealmHost(hunt: P2PHuntSessionRecord, nowMs = Date.now
     if ((hunt.triedHostAccountIds ?? []).includes(host)) return { ranked: [] };
     const hostPolicy = ReadP2PHostEligibilityPolicy();
     const realmPolicy = ReadRealmHubPolicy();
-    const operationsPolicy = await GetP2POperationsPolicy();
-    const guardRequired = GuardVerdictRefuses(operationsPolicy.guardEnforcement);
-    const guardRule = GuardRuleRequires(operationsPolicy.guardEnforcement);
     const repos = GetP2PRepositories();
     const [presence] = await repos.p2pHunts.listHostPresences([host], new Date(nowMs - hostPolicy.presenceMaximumAgeMs).toISOString());
     if (presence == undefined) {
@@ -466,15 +409,13 @@ export async function RankRealmHost(hunt: P2PHuntSessionRecord, nowMs = Date.now
     }
     // The memory floors are the capacity's (below: a short host is REALM_FULL, not an ineligible host), so eligibility gets none.
     const reason = RealmHostIneligibilityReason(presence, hostPolicy,
-        { minimumFreeMemoryMiB: 0, minimumCommitHeadroomMiB: 0 }, guardRequired, nowMs);
-    if (!guardRequired && guardRule && RealmHostIneligibilityReason(presence, hostPolicy,
-        { minimumFreeMemoryMiB: 0, minimumCommitHeadroomMiB: 0 }, true, nowMs) === "HOST_GUARD_UNVERIFIED") {
-        NoteGuardWouldRefuse(await PresenceGuardDetail("realm host", presence));
-    }
+        { minimumFreeMemoryMiB: 0, minimumCommitHeadroomMiB: 0 }, true, nowMs);
     if (reason != undefined) {
         logger.info(`[P2P] realm host ${host} for realm ${realmId} ineligible reason=${reason}`);
         return { ranked: [] };
     }
+    const cpuNote = RealmHostCpuNote(presence, hostPolicy);
+    if (cpuNote != undefined) logger.warn(`[RealmCapacity] realm ${realmId} hunt ${hunt.sessionId} starts on a host at ${cpuNote}`);
     // This hunt is itself one of the realm's live sessions (HOST_SELECTING counts), so it is not a server the host already runs.
     const otherServers = Math.max(0, await repos.p2pHunts.countActiveRealmServers(realmId) - 1);
     const capacity = DecideRealmCapacity({
@@ -1535,9 +1476,13 @@ export async function RenewHostLease(capability: P2PHostCapabilityRecord, body: 
         throw new LauncherApiError("P2P_TICKET_INVALID", "The host heartbeat is malformed.");
     }
     // [2026-10-13 realms S1] Only a realm hub may report more than a hunt's four admitted peers.
+    // [2026-11-09 open hunts] And a realm hunt that takes players while it runs, up to its seats (controllers/openHunts.ts).
     if (IntegerIn(body?.admittedPeerCount, 0, HUNT_ADMITTED_PEER_LIMIT) == undefined) {
         const session = await GetP2PRepositories().p2pHunts.findHunt(capability.sessionId);
-        if (!IsRealmHub(session)) throw new LauncherApiError("P2P_TICKET_INVALID", "The host heartbeat is malformed.");
+        const lateJoinSeats = session?.lateJoin != undefined ? Math.min(HUB_ADMITTED_PEER_LIMIT, session.lateJoin.maxPlayers) : undefined;
+        if (!IsRealmHub(session) && (lateJoinSeats == undefined || body.admittedPeerCount > lateJoinSeats)) {
+            throw new LauncherApiError("P2P_TICKET_INVALID", "The host heartbeat is malformed.");
+        }
     }
     if (!body.bridgeAlive || !body.serverReady) {
         // [2026-10-11 B1] A host whose server exits after the hunt was completed or left (its empty-hunt reap) is not
@@ -1570,6 +1515,8 @@ export async function RenewHostLease(capability: P2PHostCapabilityRecord, body: 
     }
     const now = new Date();
     const leaseExpiresAt = new Date(now.getTime() + ReadP2PHostEligibilityPolicy().leaseLifetimeMs).toISOString();
+    // [2026-10-17] The session's and the capability's ends follow the lease (controllers/sessionLifetime.ts).
+    let renewal: LifetimeRenewal | undefined;
     const hunt = await WithP2PTransaction(async (repos, mongoSession) => {
         if (!await FenceP2PEmergencyStop(mongoSession)) {
             throw new LauncherApiError("P2P_EMERGENCY_STOP", "Player-hosted hunt operations are temporarily stopped.");
@@ -1586,9 +1533,26 @@ export async function RenewHostLease(capability: P2PHostCapabilityRecord, body: 
             leaseExpiresAt
         }, mongoSession);
         if (renewed == undefined) throw new LauncherApiError("P2P_GENERATION_FENCED", "The hunt generation no longer accepts heartbeats.");
+        renewal = DecideLifetimeRenewal({
+            isHub: IsRealmHub(renewed), createdAt: renewed.createdAt, sessionExpiresAt: renewed.expiresAt,
+            capabilityExpiresAt: capability.expiresAt, nowMs: now.getTime(),
+            hubCapabilityTtlMs: ReadRealmHubPolicy().capabilityTtlMs, huntMaxLifetimeMs: HuntMaxLifetimeMs()
+        });
+        if (renewal?.sessionExpiresAt !== undefined) {
+            await repos.p2pHunts.extendSessionExpiry(renewed.sessionId, renewed.generation, renewal.sessionExpiresAt, mongoSession);
+        }
+        if (renewal?.capabilityExpiresAt !== undefined) {
+            await repos.p2pHunts.extendHostCapabilityExpiry(capability.capabilityId, renewal.capabilityExpiresAt, mongoSession);
+        }
         return renewed;
     });
-    return { renewed: true, sessionId: hunt.sessionId, generation: hunt.generation, leaseExpiresAt, state: hunt.state };
+    if (renewal !== undefined) {
+        logger.info(`[P2PLifetime] session=${hunt.sessionId} generation=${hunt.generation} kind=${IsRealmHub(hunt) ? "hub" : "hunt"}` +
+            ` renewed with its lease: session until ${renewal.sessionExpiresAt ?? hunt.expiresAt}, server capability until` +
+            ` ${renewal.capabilityExpiresAt ?? capability.expiresAt}`);
+    }
+    return { renewed: true, sessionId: hunt.sessionId, generation: hunt.generation, leaseExpiresAt, state: hunt.state,
+        capabilityExpiresAt: renewal?.capabilityExpiresAt ?? capability.expiresAt };
 }
 
 export async function RecordParticipantObservation(accountId: string, sessionId: string, body: any) {

@@ -43,6 +43,15 @@ import { ACTIVE_SEASON_LENGTH_MS, ActiveSeasonWindowMs } from "./seasonWindow";
  *
  * A player-host runtime's saves go through MergeHostBountyState instead (same merge, plus the limits of "Host saves"
  * below); dedicated-server saves never touch that code.
+ *
+ * Deletes ([2026-10-17], POST /bounty/delete/:userId, body { bounty_ids: [...] }): the game claims a drafted bounty by
+ * deleting it (UBountyComponent::ServerClaimBounty_Implementation takes DeleteBountiesEndpoint when the component's
+ * delete_claimed_bounties is set - the default, which the base bounty config leaves in place - and
+ * OnClaimBountyComplete pays the rewards on any 2xx answer). While that request changed nothing, a claimed bounty stayed
+ * stored complete and unclaimed and was paid again on every later load. A delete now marks the named instances deleted
+ * (`deletedAt`): they are never served again, a later save of the same instance keeps the mark, a full-list save keeps a
+ * marked entry for BOUNTY_DELETE_RETENTION_MS (so a stale server cannot drop it and then re-add it unclaimed), and only a
+ * newer draft of the same bounty id replaces it.
  */
 
 export const BOUNTY_SEASON_START_DATE = "2020-08-23T00:00:00.000Z";
@@ -176,27 +185,39 @@ export function MergeBountyInstance(stored: Record<string, any>, incoming: Recor
 
 // The claim metadata (claimedAt, rewardCredit) belongs to one drafted instance: it is kept while the instance is the
 // same and dropped when a new draft replaces it. claimedAt is set the first time the backend sees the instance claimed.
+// [2026-10-17] So does the delete mark (deletedAt): a save of a deleted instance keeps it deleted.
 function WithClaimMetadata(entry: StoredBounty, previous: StoredBounty | undefined, now: string): StoredBounty {
     const Same = previous !== undefined && SameInstance(previous.bounty, entry.bounty);
     const Next: StoredBounty = { group: entry.group, bounty: entry.bounty };
     if (Same && previous!.claimedAt) Next.claimedAt = previous!.claimedAt;
     else if (entry.bounty.claimed === true && !(Same && previous!.bounty.claimed === true)) Next.claimedAt = now;
     if (Same && previous!.rewardCredit) Next.rewardCredit = previous!.rewardCredit;
+    if (Same && previous!.deletedAt) Next.deletedAt = previous!.deletedAt;
     return Next;
+}
+
+/** [2026-10-17] True when `incoming` is a different instance of a deleted entry's bounty drafted no later than the deleted one:
+ *  a stale server's older copy, which must not bring the bounty back. A newer draft (or a stamp that does not parse) may. */
+function IsOlderCopyOfDeleted(existing: StoredBounty, incoming: Record<string, any>): boolean {
+    if (!existing.deletedAt || SameInstance(existing.bounty, incoming)) return false;
+    const DeletedStampMs = BountyStampMs(existing.bounty);
+    const IncomingStampMs = BountyStampMs(incoming);
+    return Number.isFinite(DeletedStampMs) && Number.isFinite(IncomingStampMs) && IncomingStampMs <= DeletedStampMs;
 }
 
 function Upsert(list: StoredBounty[], incoming: Record<string, any>, group: Exclude<BountyGroup, "unassigned">, now: string): StoredBounty[] {
     const Index = list.findIndex((Entry) => Entry.bounty.bounty_id === incoming.bounty_id);
     if (Index < 0) return [...list, WithClaimMetadata({ group, bounty: incoming }, undefined, now)];
     const Existing = list[Index];
+    if (IsOlderCopyOfDeleted(Existing, incoming)) return list;
     const Next = SameInstance(Existing.bounty, incoming) ? MergeBountyInstance(Existing.bounty, incoming) : incoming;
     const Copy = list.slice();
     Copy[Index] = WithClaimMetadata({ group: Existing.group === "unassigned" ? group : Existing.group, bounty: Next }, Existing, now);
     return Copy;
 }
 
-// `isKept` (host saves only) ranks the entries a host must not lose after everything else, so a flood of new entries
-// cannot push them out (see "Host saves"); without it the order is exactly the original one.
+// `isKept` ranks the entries a save must not lose after everything else, so a flood of new entries cannot push them out:
+// recently deleted entries for every writer, and a host's protected weekly claims (see "Host saves").
 function Cap(list: StoredBounty[], isKept?: (entry: StoredBounty) => boolean): StoredBounty[] {
     if (list.length <= MAX_STORED_BOUNTIES) return list;
     // Drop the oldest claimed bounties first, then the oldest of the rest.
@@ -240,16 +261,26 @@ function ApplyBountySave(
     // A dedicated save names what it carries; a host save names what the host sent (the plan may have ignored some of it).
     const SentIds: ReadonlySet<string> = host?.sentIds ?? new Set(bounties.map((Bounty) => Bounty.bounty_id as string));
     const SentCount = host?.sentCount ?? bounties.length;
+    const ParsedNow = Date.parse(now);
+    const NowMs = Number.isFinite(ParsedNow) ? ParsedNow : Date.now();
 
     if (draftKeys.length === 1) {
         const { key, group } = draftKeys[0];
         DraftData[group] = body[key] as Record<string, unknown>;
         let Removed = 0;
+        // [2026-10-17] A base draft save names only the bounty just drafted (the 1.14.7 game sends the pick, not its whole list), so
+        // it removes no live bounty: as a replace it dropped every other active base bounty, and the player found only the last pick
+        // after the next load (live since 10 Oct). A claimed base bounty leaves through POST /bounty/delete; a base save only clears
+        // deleted entries whose retention time is over. Daily and weekly keep replacing.
+        const RemovesUnnamed = group !== "base";
         if (SentCount > 0) {
             const Before = List.length;
             List = List.filter((Entry) => {
                 const EntryGroup = Entry.group === "unassigned" ? InferBountyGroup(String(Entry.bounty.bounty_id)) : Entry.group;
                 if (EntryGroup !== group || SentIds.has(Entry.bounty.bounty_id)) return true;
+                if (!RemovesUnnamed) return !Entry.deletedAt || IsRetainedDeletedBounty(Entry, NowMs);
+                // [2026-10-17] The game's list never names a bounty it deleted; the mark stays, or a stale save could re-add it unclaimed.
+                if (IsRetainedDeletedBounty(Entry, NowMs)) return true;
                 if (host !== undefined && IsProtectedClaimedWeekly(Entry, host.nowMs)) {
                     // A claimed weekly instance the host's list leaves out stays: dropping it would let a later save add it back unclaimed.
                     host.adjustments.keptClaimedWeekly++;
@@ -262,7 +293,7 @@ function ApplyBountySave(
             // A host's entry is filed by its id (a Challenge_Daily_* id sent under the weekly key must not become a fundable weekly claim).
             for (const Bounty of bounties) List = Upsert(List, Bounty, host ? InferBountyGroup(String(Bounty.bounty_id)) : group, now);
         }
-        Summary = { mode: "replace", group, incoming: SentCount, removed: Removed };
+        Summary = { mode: RemovesUnnamed ? "replace" : "upsert", group, incoming: SentCount, removed: Removed };
     }
     else {
         for (const Key of draftKeys) DraftData[Key.group] = body[Key.key] as Record<string, unknown>;
@@ -274,7 +305,8 @@ function ApplyBountySave(
     return {
         record: {
             userId,
-            bounties: Cap(List, host ? (Entry) => IsProtectedClaimedWeekly(Entry, host.nowMs) : undefined),
+            // [2026-10-17] Recently deleted entries are dropped last too, for every writer.
+            bounties: Cap(List, (Entry) => IsRetainedDeletedBounty(Entry, NowMs) || (host !== undefined && IsProtectedClaimedWeekly(Entry, host.nowMs))),
             draftData: DraftData,
             // The once-a-day daily reward key belongs to the account, not to a save: every save keeps it.
             ...(previous?.dailyRewardCreditedOn !== undefined ? { dailyRewardCreditedOn: previous.dailyRewardCreditedOn } : {}),
@@ -303,7 +335,8 @@ export function BountyStatePayload(record: BountyStateRecord | undefined): Recor
     return {
         season_start_date: BOUNTY_SEASON_START_DATE,
         season_end_date: BOUNTY_SEASON_END_DATE,
-        bounties: (record?.bounties ?? []).map((Entry) => Entry.bounty),
+        // [2026-10-17] A deleted instance (a claimed drafted bounty) is not served: its slot is free and it cannot be claimed again.
+        bounties: (record?.bounties ?? []).filter((Entry) => !Entry.deletedAt).map((Entry) => Entry.bounty),
         draft_data: record?.draftData?.base ?? DefaultDraftData(),
         draft_data_daily: record?.draftData?.daily ?? DefaultDraftData(),
         draft_data_weekly: record?.draftData?.weekly ?? DefaultDraftData(),
@@ -347,15 +380,87 @@ export function HostBountyWriteSummary(summary: BountyMergeSummary, record: Boun
     };
 }
 
-/** Counts per group, for the [DraftMon] lines. `credited` = claims that already funded their reward. */
+/** Counts per group, for the [DraftMon] lines. `credited` = claims that already funded their reward; `deleted` = stored
+ *  entries the game deleted (counted in their group too, never served). */
 export function BountyGroupCounts(record: BountyStateRecord | undefined): Record<string, number> {
-    const Counts: Record<string, number> = { base: 0, daily: 0, weekly: 0, unassigned: 0, claimed: 0, credited: 0 };
+    const Counts: Record<string, number> = { base: 0, daily: 0, weekly: 0, unassigned: 0, claimed: 0, credited: 0, deleted: 0 };
     for (const Entry of record?.bounties ?? []) {
         Counts[Entry.group] = (Counts[Entry.group] ?? 0) + 1;
         if (Entry.bounty.claimed === true) Counts.claimed++;
         if (Entry.rewardCredit) Counts.credited++;
+        if (Entry.deletedAt) Counts.deleted++;
     }
     return Counts;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// [2026-10-17] Deletes (POST /bounty/delete/:userId; see the module comment). The request is the game's DeleteBountiesEndpoint:
+// a claim of a drafted bounty, and the reset the game runs while it initialises the player's bounties. Its body is one
+// string list, `bounty_ids` (the only key the 1.14.7 request struct writes). The route always answers 200, as the game
+// expects, whatever this changes.
+
+/** How long a deleted entry is kept through full-list saves and the list cap; a later save of the same instance keeps the
+ *  mark for as long as the entry is stored. A stale copy lives only as long as a server session, far less than this. */
+export const BOUNTY_DELETE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** A deleted entry that full-list saves and the list cap must keep. */
+export function IsRetainedDeletedBounty(entry: StoredBounty, nowMs: number): boolean {
+    if (!entry.deletedAt) return false;
+    const DeletedMs = Date.parse(entry.deletedAt);
+    return !Number.isFinite(DeletedMs) || nowMs - DeletedMs < BOUNTY_DELETE_RETENTION_MS;
+}
+
+/** The ids a delete names, de-duplicated and bounded like a save's. `recognized` is false when the body carries no
+ *  `bounty_ids` list at all (nothing is changed then either; the route logs it). */
+export function BountyDeleteIds(body: unknown): { ids: string[]; recognized: boolean } {
+    if (!IsPlainObject(body) || !Array.isArray(body.bounty_ids)) return { ids: [], recognized: false };
+    const Ids = new Set<string>();
+    for (const Id of body.bounty_ids) {
+        if (typeof Id === "string" && Id.length > 0 && Id.length <= MAX_BOUNTY_ID_LENGTH) Ids.add(Id);
+        if (Ids.size >= MAX_BOUNTIES_PER_SAVE) break;
+    }
+    return { ids: [...Ids], recognized: true };
+}
+
+export interface BountyDeleteResult {
+    /** The new record, or undefined when nothing changed (every id unknown or already deleted). */
+    record: BountyStateRecord | undefined;
+    deleted: string[];
+    alreadyDeleted: string[];
+    unknown: string[];
+}
+
+/** Pure. Marks every stored entry of the named ids deleted at `now`; an entry already marked keeps its first time. */
+export function ApplyBountyDelete(previous: BountyStateRecord | undefined, ids: readonly string[], now: string = new Date().toISOString()): BountyDeleteResult {
+    const Wanted = new Set(ids);
+    const Deleted = new Set<string>();
+    const Already = new Set<string>();
+    const Bounties = (previous?.bounties ?? []).map((Entry) => {
+        const Id = String(Entry.bounty.bounty_id);
+        if (!Wanted.has(Id)) return Entry;
+        if (Entry.deletedAt) {
+            Already.add(Id);
+            return Entry;
+        }
+        Deleted.add(Id);
+        return { ...Entry, deletedAt: now };
+    });
+    const Unknown = ids.filter((Id) => !Deleted.has(Id) && !Already.has(Id));
+    const Result = { deleted: [...Deleted], alreadyDeleted: [...Already].filter((Id) => !Deleted.has(Id)), unknown: Unknown };
+    if (previous === undefined || Deleted.size === 0) return { record: undefined, ...Result };
+    return { record: { ...previous, bounties: Bounties, updateVersion: previous.updateVersion + 1, updatedAt: now }, ...Result };
+}
+
+/** What a host's accepted delete tags for behaviour analysis (hostWrites.record); ids are capped like a save's. */
+export function HostBountyDeleteSummary(result: BountyDeleteResult): Record<string, unknown> {
+    return {
+        mode: "delete",
+        deletedCount: result.deleted.length,
+        deleted: result.deleted.slice(0, MAX_RECORDED_BOUNTY_IDS),
+        alreadyDeletedCount: result.alreadyDeleted.length,
+        unknownCount: result.unknown.length,
+        ...(result.record ? { version: result.record.updateVersion } : {}),
+    };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -365,10 +470,11 @@ export function BountyGroupCounts(record: BountyStateRecord | undefined): Record
 // Coins grant of up to MAX_CHALLENGE_REWARD_PER_CLAIM (FindFundableSeasonClaim). The 13 Oct research of the real data shows
 // what a host can legitimately send, so a host save is held to exactly that and nothing more:
 //   - Weekly season challenges (ids with Challenge_Season) are a FIXED SCHEDULE: never drafted by the player, claimed by the
-//     game itself. Per hunt-pass window there are 11 weeks x 10 = 110 instances with ids
-//     `<season>_<week>_<n>_Challenge_Season_<name>-season<season>-<week-1>`, and every instance's drafted_timestamp is
-//     window start + 7 days x (week-1) (seasonWindow.ts). A claimed instance gets a new stamp only when the window rolls;
-//     there is no reroll. Three loopholes follow from storing whatever a host says: (1) re-stamping a claimed instance makes
+//     game itself. Per hunt-pass window there are 13 weeks x 10 = 130 instances (11 until 22 Oct, see WEEKLY_CHALLENGE_WEEKS) with ids
+//     `<season>_<week>_<n>_Challenge_Season_<name>-season<season>-<week-1>`, and every instance's drafted_timestamp falls in
+//     its week's seven days, from window start + 7 days x (week-1) (seasonWindow.ts; [2026-10-30] the game may stamp it at any
+//     moment of that week). A claimed instance gets a new stamp only when the window rolls; there is no reroll inside it.
+//     Three loopholes follow from storing whatever a host says: (1) re-stamping a claimed instance makes
 //     it a "new" one, claimed and paid again; (2) a save that leaves a claimed instance out drops it (a replace-mode list, or
 //     the stored-list cap evicting claimed entries first) and a later save adds it back unclaimed; (3) any invented id
 //     containing Challenge_Season is accepted and fundable (also one filed under another group's draft key).
@@ -379,9 +485,13 @@ export function BountyGroupCounts(record: BountyStateRecord | undefined): Record
 // save otherwise proceeds with a 200, and the counts go into the host-write tag (HostBountyWriteSummary).
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-export const WEEKLY_CHALLENGE_WEEKS = 11;
+const WEEK_MS = 7 * DAY_MS;
+// [2026-10-22] 13, not 11: a season can have 13 weeks. With 11, week 12 and 13 challenges were refused by ParseWeeklyBountyId as
+// no weekly id, so a completed challenge was never stored as claimed and its Seasonal Coins grant had nothing to fund it (409
+// "0 banked" from the prestige gate). Week 13 is stamped at the window's end, the schedule's own formula (WeeklyScheduleStampMs).
+export const WEEKLY_CHALLENGE_WEEKS = 13;
 export const WEEKLY_CHALLENGES_PER_WEEK = 10;
-/** The most weekly instances one hunt-pass window holds (11 weeks x 10): a host cannot make an account hold more. */
+/** The most weekly instances one hunt-pass window holds (13 weeks x 10): a host cannot make an account hold more. */
 export const WEEKLY_INSTANCES_PER_WINDOW = WEEKLY_CHALLENGE_WEEKS * WEEKLY_CHALLENGES_PER_WEEK;
 /** A server that fetched the pass window before it rolled keeps stamping the previous window's schedule for a while, so
  *  that schedule is still accepted for this long after a roll. */
@@ -400,6 +510,9 @@ export interface HostBountyAdjustments {
     clampedProgress: number;
     keptClaimedWeeklyIds: string[];
     ignoredWeeklyIds: string[];
+    /** [2026-10-22] Why each sampled ignored entry was refused, with the stamp it carried (`<id>: <reason> stamp=<stamp>`);
+     *  present only when an entry was ignored. Logged with the save (routes/system.ts). */
+    ignoredWeeklyNotes?: string[];
 }
 
 function NewAdjustments(): HostBountyAdjustments {
@@ -418,8 +531,9 @@ export interface WeeklyBountyId {
     slot: number;
 }
 
-/** The weekly id shape: `<season>_<week>_<n>_Challenge_Season_<name>-season<season>-<week-1>`, week 1..11, n 1..10 (the 110
- *  instances of a window), the trailing index equal to week-1, numbers written canonically (no leading zeros). */
+/** The weekly id shape: `<season>_<week>_<n>_Challenge_Season_<name>-season<season>-<week-1>`, week 1..13, n 1..10 (the 130
+ *  instances of a window, [2026-10-30] see WEEKLY_CHALLENGE_WEEKS), the trailing index equal to week-1, numbers written
+ *  canonically (no leading zeros). */
 export function ParseWeeklyBountyId(bountyId: string): WeeklyBountyId | undefined {
     const Match = WEEKLY_ID_PATTERN.exec(bountyId);
     if (Match === null) return undefined;
@@ -433,11 +547,12 @@ export function ParseWeeklyBountyId(bountyId: string): WeeklyBountyId | undefine
 
 /** The drafted_timestamp the schedule gives week `week` of the window that starts at `windowStartMs`. */
 export function WeeklyScheduleStampMs(windowStartMs: number, week: number): number {
-    return windowStartMs + (week - 1) * 7 * DAY_MS;
+    return windowStartMs + (week - 1) * WEEK_MS;
 }
 
-/** The stamps a host may give week `week` at `nowMs`: the current window's schedule, and the previous window's for
- *  WEEKLY_PREVIOUS_WINDOW_GRACE_MS after a roll. */
+/** The schedule stamps that start the spans a host may give week `week` at `nowMs`: the current window's, and the previous
+ *  window's for WEEKLY_PREVIOUS_WINDOW_GRACE_MS after a roll. A stamp is accepted when it falls inside seven days from one of
+ *  them (IsAcceptedWeeklyStampMs). */
 export function AcceptedWeeklyStampsMs(week: number, nowMs: number): number[] {
     const { startMs } = ActiveSeasonWindowMs(nowMs);
     const Stamps = [WeeklyScheduleStampMs(startMs, week)];
@@ -445,21 +560,37 @@ export function AcceptedWeeklyStampsMs(week: number, nowMs: number): number[] {
     return Stamps;
 }
 
+/** [2026-10-30] True when `stampMs` is inside an accepted span of week `week` at `nowMs`: from the span's schedule stamp for
+ *  seven days, the end exclusive. The game does not always stamp an instance on the schedule's own instant (it can stamp it
+ *  at any moment of its week), so the whole week is accepted, not only its first instant. Never true for a non-finite stamp. */
+export function IsAcceptedWeeklyStampMs(week: number, stampMs: number, nowMs: number): boolean {
+    return AcceptedWeeklyStampsMs(week, nowMs).some((SpanStartMs) => stampMs >= SpanStartMs && stampMs < SpanStartMs + WEEK_MS);
+}
+
+/** [2026-10-22] The start of the window whose schedule an instance belongs to: its stamp less (week-1) weeks. Week 13 is stamped
+ *  at the window's end (the next window's start), so the stamp's own window would count it against the next window's cap.
+ *  [2026-10-30] Any stamp inside the week's span gives the same window: less (week-1) weeks it lies inside the window's first
+ *  week, which the window arithmetic maps back to that window's start (also for week 13 and the previous window's grace). */
+function WeeklyWindowKeyMs(id: string, stampMs: number): number {
+    const Parsed = ParseWeeklyBountyId(id);
+    return ActiveSeasonWindowMs(Parsed ? stampMs - (Parsed.week - 1) * WEEK_MS : stampMs).startMs;
+}
+
 function BountyStampMs(bounty: Record<string, any>): number {
     const Stamp = bounty.drafted_timestamp;
     return typeof Stamp === "string" ? Date.parse(Stamp) : Number.NaN;
 }
 
-/** A stored, claimed weekly instance whose stamp is one a host may still send: dropping it (an omitted entry, the list cap)
- *  would let a host add it back unclaimed and claim it again. Older claimed instances are not protected - no accepted stamp
- *  can bring them back, so losing them changes nothing a host can use. */
+/** A stored, claimed weekly instance whose stamp is one a host may still send (inside an accepted week span): dropping it (an
+ *  omitted entry, the list cap) would let a host add it back unclaimed and claim it again. Older claimed instances are not
+ *  protected - no accepted stamp can bring them back, so losing them changes nothing a host can use. */
 export function IsProtectedClaimedWeekly(entry: StoredBounty, nowMs: number): boolean {
     if (entry.bounty.claimed !== true) return false;
     const Id = String(entry.bounty.bounty_id);
     if (InferBountyGroup(Id) !== "weekly") return false;
     const Parsed = ParseWeeklyBountyId(Id);
     if (Parsed === undefined) return false;
-    return AcceptedWeeklyStampsMs(Parsed.week, nowMs).includes(BountyStampMs(entry.bounty));
+    return IsAcceptedWeeklyStampMs(Parsed.week, BountyStampMs(entry.bounty), nowMs);
 }
 
 /** Clamps every objective progress above MAX_HOST_OBJECTIVE_PROGRESS (read the way the merge reads it: Number(progress)).
@@ -484,13 +615,18 @@ interface WeeklyState {
 /**
  * Pure. The sanitised bounty list a host's save is merged from, and what was changed. Per weekly entry (an id with
  * Challenge_Season), judged in order against the stored instances as earlier entries of the same save left them:
- *   - the id must be a ParseWeeklyBountyId id and the stamp an AcceptedWeeklyStampsMs stamp, else it is not stored;
+ *   - the id must be a ParseWeeklyBountyId id and the stamp inside an accepted week span (IsAcceptedWeeklyStampMs), else
+ *     it is not stored;
  *   - an entry for an instance that is stored with the same stamp (compared as instants: the stored notation is kept) is
  *     the same instance and merges monotonically as always;
  *   - an entry whose stamp differs from the stored one is a replacement, allowed only forward (a later stamp: the window
- *     rolled), never back - an older schedule stamp over a newer instance would bring a claimed instance back from the
- *     previous window;
- *   - a new id, or a move into another window, is refused once the window already holds WEEKLY_INSTANCES_PER_WINDOW.
+ *     rolled, or the instance moved to a later stamp inside its week), never back - an older stamp over a newer instance
+ *     would bring a claimed instance back from the previous window;
+ *   - [2026-10-30] a stored CLAIMED instance takes no other stamp in its own window: a re-stamp inside the week (claimed or
+ *     not) would replace it with a copy that can be claimed again, so the stored instance stays. A new window's instance
+ *     may still replace it (the roll); an instance whose stored stamp cannot be read is treated as the same window;
+ *   - a new id, or a move into another window, is refused once the window already holds WEEKLY_INSTANCES_PER_WINDOW. A
+ *     re-stamp inside the window takes no extra slot: the id is counted once, under its window.
  * A refused entry that targets a stored CLAIMED instance counts as keptClaimedWeekly, any other as ignoredWeekly; neither
  * is merged, so the stored instance stays as it was. Objective progress above MAX_HOST_OBJECTIVE_PROGRESS is clamped in
  * every bounty, daily and base ones included.
@@ -502,11 +638,11 @@ export function PlanHostBountySave(
 ): { bounties: Record<string, any>[]; adjustments: HostBountyAdjustments } {
     const Adjustments = NewAdjustments();
     const Weekly = new Map<string, WeeklyState>();
-    const Windows = new Map<number, Set<string>>();   // window start -> the weekly ids whose stamp lies in it
+    const Windows = new Map<number, Set<string>>();   // window start -> the weekly ids of that window's schedule
     const Place = (id: string, stampMs: number): void => {
         for (const Ids of Windows.values()) Ids.delete(id);
         if (!Number.isFinite(stampMs)) return;
-        const Key = ActiveSeasonWindowMs(stampMs).startMs;
+        const Key = WeeklyWindowKeyMs(id, stampMs);
         const Ids = Windows.get(Key) ?? new Set<string>();
         Ids.add(id);
         Windows.set(Key, Ids);
@@ -530,7 +666,7 @@ export function PlanHostBountySave(
         }
 
         const Stored = Weekly.get(Id);
-        const Refuse = (): void => {
+        const Refuse = (reason: string): void => {
             if (Stored?.claimed === true) {
                 Adjustments.keptClaimedWeekly++;
                 NoteAdjustedId(Adjustments.keptClaimedWeeklyIds, Id);
@@ -538,12 +674,17 @@ export function PlanHostBountySave(
             else {
                 Adjustments.ignoredWeekly++;
                 NoteAdjustedId(Adjustments.ignoredWeeklyIds, Id);
+                NoteAdjustedId(Adjustments.ignoredWeeklyNotes ??= [], `${Id}: ${reason} stamp=${String(Bounty.drafted_timestamp)}`);
             }
         };
         const Parsed = ParseWeeklyBountyId(Id);
         const StampMs = BountyStampMs(Bounty);
-        if (Parsed === undefined || !AcceptedWeeklyStampsMs(Parsed.week, nowMs).includes(StampMs)) {
-            Refuse();
+        if (Parsed === undefined) {
+            Refuse("not a weekly id");
+            continue;
+        }
+        if (!IsAcceptedWeeklyStampMs(Parsed.week, StampMs, nowMs)) {
+            Refuse("off-schedule stamp");
             continue;
         }
         if (Stored !== undefined && Stored.stampMs === StampMs) {
@@ -553,12 +694,19 @@ export function PlanHostBountySave(
             continue;
         }
         if (Stored !== undefined && Number.isFinite(Stored.stampMs) && StampMs < Stored.stampMs) {
-            Refuse();
+            Refuse("older than the stored stamp");
             continue;
         }
-        const InWindow = Windows.get(ActiveSeasonWindowMs(StampMs).startMs);
+        // [2026-10-30] Inside its own window a stored claimed instance is final: another stamp of the same id (inside the week)
+        // would replace it, and the copy could be claimed again. Only the roll to a new window replaces it.
+        if (Stored !== undefined && Stored.claimed === true
+            && (!Number.isFinite(Stored.stampMs) || WeeklyWindowKeyMs(Id, Stored.stampMs) === WeeklyWindowKeyMs(Id, StampMs))) {
+            Refuse("re-stamp of a claimed instance");
+            continue;
+        }
+        const InWindow = Windows.get(WeeklyWindowKeyMs(Id, StampMs));
         if (InWindow?.has(Id) !== true && (InWindow?.size ?? 0) >= WEEKLY_INSTANCES_PER_WINDOW) {
-            Refuse();
+            Refuse("window full");
             continue;
         }
         Place(Id, StampMs);

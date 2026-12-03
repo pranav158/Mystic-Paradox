@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
 import { ReadP2PIceConfig } from "../config/p2pIcePolicy";
-import { RelayTtlSeconds } from "../controllers/p2pIce";
+import { RelayTtlForAccount, RelayTtlSeconds } from "../controllers/p2pIce";
 import {
     FetchLike,
     HourlyCounter,
@@ -164,4 +164,18 @@ test("limits: hourly counter, month window and credential lifetime", () => {
     assert.equal(RelayTtlSeconds("2026-10-13T09:00:00.000Z", NOW.getTime(), 10_800), 4_200);
     assert.equal(RelayTtlSeconds("2026-10-13T20:00:00.000Z", NOW.getTime(), 10_800), 10_800);
     assert.equal(RelayTtlSeconds("2026-10-13T07:00:00.000Z", NOW.getTime(), 10_800), 300);
+});
+
+// [2026-10-17] The relay refresh test aid: listed accounts get short credentials (1300-3600 s, default 1500); everyone else is unchanged.
+test("short relay credentials only for the accounts named in P2P_RELAY_SHORT_TTL_ACCOUNTS", () => {
+    const config = ReadP2PIceConfig({ P2P_RELAY_SHORT_TTL_ACCOUNTS: " acct-a , bad id!, acct-b,", P2P_RELAY_SHORT_TTL_SECONDS: "1800" } as any);
+    assert.deepEqual(config.shortTtlAccounts, ["acct-a", "acct-b"]);
+    assert.equal(config.shortTtlSeconds, 1800);
+    assert.equal(RelayTtlForAccount(86_400, "acct-a", config), 1800);
+    assert.equal(RelayTtlForAccount(900, "acct-a", config), 900, "never longer than the session's own");
+    assert.equal(RelayTtlForAccount(86_400, "acct-c", config), 86_400);
+    const defaults = ReadP2PIceConfig({ P2P_RELAY_SHORT_TTL_SECONDS: "60" } as any);
+    assert.deepEqual(defaults.shortTtlAccounts, []);
+    assert.equal(defaults.shortTtlSeconds, 1500, "out of bounds: the default");
+    assert.equal(RelayTtlForAccount(86_400, "acct-a", defaults), 86_400);
 });

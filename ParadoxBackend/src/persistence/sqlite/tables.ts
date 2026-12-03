@@ -28,11 +28,26 @@ export const Tables = {
     progressionObjectiveEvents: new DocTable("progressionObjectiveEvents"),
     progressionTransactions: new DocTable("progressionTransactions"),
     escalationProgress: new DocTable("escalationProgress"),
+    gauntletProgress: new DocTable("gauntletProgress"),
+    trialsRuns: new DocTable("trialsRuns"),
     bountyStates: new DocTable("bountyStates"),
     cooldownStates: new DocTable("cooldownStates"),
+    trackedObjectives: new DocTable("trackedObjectives"),
+    slayerLinks: new DocTable("slayerLinks"),
+    weaponTrackers: new DocTable("weaponTrackers"),
+    testChannelAccounts: new DocTable("testChannelAccounts"),
+    creatorProgram: new DocTable("creatorProgram"),
+    creatorKits: new DocTable("creatorKits"),
+    creators: new DocTable("creators"),
+    creatorCodes: new DocTable("creatorCodes"),
+    creatorSupports: new DocTable("creatorSupports"),
+    creatorSupporters: new DocTable("creatorSupporters"),
+    creatorClaims: new DocTable("creatorClaims"),
+    packDeliveries: new DocTable("packDeliveries"),
     economyDaily: new DocTable("economyDaily"),
     playerActivityDaily: new DocTable("playerActivityDaily"),
     activityHunts: new DocTable("activityHunts"),
+    activitySessions: new DocTable("activitySessions"),
     slayersPathUnlocks: new DocTable("slayersPathUnlocks"),
     activityFlags: new DocTable("activityFlags"),
     inventoryTransactions: new DocTable("inventoryTransactions"),
@@ -53,7 +68,10 @@ export const Tables = {
     parties: new DocTable("parties"),
     partyMemberships: new DocTable("partyMemberships"),
     partyInvites: new DocTable("partyInvites"),
-    partyOutbox: new DocTable("partyOutbox")
+    partyOutbox: new DocTable("partyOutbox"),
+    guilds: new DocTable("guilds"),
+    guildMemberships: new DocTable("guildMemberships"),
+    guildInvites: new DocTable("guildInvites")
 } as const;
 
 /** `<field> IS NULL` in the "null or missing" sense of a MongoDB `{ field: null }` filter. */

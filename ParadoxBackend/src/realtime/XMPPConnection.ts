@@ -13,8 +13,9 @@ import type { WebSocket } from "ws";
 
 import { logger } from "../logger";
 import { recordAuthFailure, recordAuthSuccess } from "./authThrottle";
+import { HandlePetCommand } from "../services/pets";
 import { directChatService } from "./DirectChatService";
-import { onResourceAvailable, onResourceUnavailable } from "./PresenceService";
+import { onPresenceUpdate, onResourceAvailable, onResourceUnavailable } from "./PresenceService";
 import { roomService } from "./RoomService";
 import { sessionRegistry } from "./SessionRegistry";
 import { summarizeFrame } from "./XMPPProtocol";
@@ -158,9 +159,13 @@ export class XMPPConnection {
 
         if (action.presence && this.accountId && this.resource) {
             if (action.presence.available) {
+                const self = { status: action.presence.status, show: action.presence.show };
                 if (!this.presenceAvailable) {
                     this.presenceAvailable = true;
-                    await onResourceAvailable(this.accountId, this.resource);
+                    await onResourceAvailable(this.accountId, this.resource, self);
+                } else {
+                    // [2026-10-21] A later presence of this resource: friends get it only when it changed (an activity change).
+                    await onPresenceUpdate(this.accountId, this.resource, self);
                 }
             } else if (this.presenceAvailable) {
                 this.presenceAvailable = false;
@@ -176,7 +181,13 @@ export class XMPPConnection {
             } else if (action.room.kind === "leave") {
                 roomService.leaveRoom(this, action.room.to);
             } else {
-                roomService.groupMessage(this, action.room.to, action.room.stanzaId, action.room.body);
+                // [2026-10-28] !pet: its answer is posted in the player's name in place of the command line.
+                const Answer = this.accountId ? await HandlePetCommand(this.accountId, action.room.body) : undefined;
+                if (Answer !== undefined) {
+                    if (Answer !== "") roomService.groupMessage(this, action.room.to, action.room.stanzaId, Answer);
+                } else {
+                    roomService.groupMessage(this, action.room.to, action.room.stanzaId, action.room.body);
+                }
             }
         }
 
@@ -191,8 +202,11 @@ export class XMPPConnection {
             }
         }
 
-        logger.info(`[XMPP] conn=${this.connId} ${action.note}`
-            + (action.send.length > 0 ? ` (sent ${action.send.length}, state=${this.state})` : ""));
+        // [2026-11-03] Keepalive pings are debug: one per connection every few seconds.
+        const XmppNote = `[XMPP] conn=${this.connId} ${action.note}`
+            + (action.send.length > 0 ? ` (sent ${action.send.length}, state=${this.state})` : "");
+        if (action.note === "ping -> pong") logger.debug(XmppNote);
+        else logger.info(XmppNote);
 
         if (action.close) {
             this.close(action.close.code, action.close.reason);

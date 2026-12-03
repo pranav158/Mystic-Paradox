@@ -25,7 +25,7 @@ import {
 } from "../realm/realmHubRules";
 import { GetRealmsPort, RealmsPort } from "../realm/realmsPort";
 import { IssueAdmissionTicket } from "../security/admissionTickets";
-import { DeriveIcePairKey, IsIceActiveState } from "../security/iceSessionRules";
+import { ActiveJoiners, DeriveIcePairKey, IsIceActiveState } from "../security/iceSessionRules";
 import { LauncherApiError } from "../security/p2pErrors";
 import { GetP2POperationsPolicy } from "../services/p2pOperationsPolicy";
 import { HourlyCounter } from "../services/relayCredentials";
@@ -193,6 +193,8 @@ export interface HubPeerListEntry {
  * The peers a hub's host should hold a transport link with: every member that is expected (PENDING, TICKETED) or connected
  * (ADMITTED), the host itself excluded, at most 64, each with the key of its host-member pair. Stateless and mints no relay
  * credential: the launcher diffs the list against its links (adds the new, removes the missing). Only the hub's host may ask.
+ * [2026-11-09 open hunts] A realm hunt that takes players while it runs (`lateJoin`, controllers/openHunts.ts) is served the same way from
+ * its roster: every joiner still in the hunt (the ICE joiners, IcePeersFor's list), so its host adds a late joiner without a restart.
  */
 export async function ListHubPeers(accountId: string, sessionId: string, body: unknown) {
     if (!ReadP2PPolicy().enabled) throw new LauncherApiError("P2P_DISABLED", "Player-hosted hunts are disabled.");
@@ -207,6 +209,9 @@ export async function ListHubPeers(accountId: string, sessionId: string, body: u
     if (secret == undefined) throw new LauncherApiError("P2P_ICE_UNAVAILABLE", "The co-op transport is not configured on this server.");
     const repos = GetP2PRepositories();
     const hub = await repos.p2pHunts.findHunt(sessionId);
+    if (hub != undefined && !IsRealmHub(hub) && hub.lateJoin != undefined && hub.realmId != undefined) {
+        return ListLateJoinHuntPeers(accountId, hub, generation, secret);
+    }
     if (hub == undefined || !IsRealmHub(hub)) throw new LauncherApiError("P2P_SESSION_NOT_FOUND", "Hub session not found.");
     if (hub.hostAccountId !== accountId) throw new LauncherApiError("P2P_NOT_ROSTERED", "Only the hub's host may list its peers.");
     if (hub.generation !== generation) throw new LauncherApiError("P2P_GENERATION_FENCED", "This request belongs to a stale hub generation.");
@@ -223,4 +228,29 @@ export async function ListHubPeers(accountId: string, sessionId: string, body: u
     }));
     IncrementMetric("mysticparadox_p2p_realm_hub_peer_lists_total", 1);
     return { generation: hub.generation, peers };
+}
+
+/** A roster entry's admission as a peer-list state (an entry waiting for its ticket, or lost and rejoining, is still expected). */
+function RosterPeerState(state: P2PHuntSessionRecord["roster"][number]["admissionState"]): HubPeerListEntry["state"] {
+    return state === "ADMITTED" ? "ADMITTED" : state === "ISSUED" ? "TICKETED" : "PENDING";
+}
+
+/** [2026-11-09 open hunts] ListHubPeers for a realm hunt that takes players while it runs: the joiners of its roster. */
+function ListLateJoinHuntPeers(accountId: string, hunt: P2PHuntSessionRecord, generation: number, secret: string) {
+    if (hunt.hostAccountId !== accountId) throw new LauncherApiError("P2P_NOT_ROSTERED", "Only the hunt's host may list its peers.");
+    if (hunt.generation !== generation) throw new LauncherApiError("P2P_GENERATION_FENCED", "This request belongs to a stale hunt generation.");
+    if (!IsIceActiveState(hunt.state)) throw new LauncherApiError("P2P_SESSION_NOT_READY", "The hunt is not running.");
+    if (!peerListCounter.allow(`${hunt.sessionId}:${hunt.generation}`, PEER_LISTS_PER_HOUR, Date.now())) {
+        throw new LauncherApiError("P2P_SIGNAL_LIMIT", "Too many peer list requests for this hunt.");
+    }
+    const joiners = new Set(ActiveJoiners(hunt));
+    const peers: HubPeerListEntry[] = hunt.roster.filter((entry) => joiners.has(entry.accountId)).slice(0, MAXIMUM_PEER_LIST)
+        .map((entry) => ({
+            accountId: entry.accountId,
+            peerId: entry.steamId,
+            transportKey: DeriveIcePairKey(secret, hunt.sessionId, hunt.generation, hunt.hostAccountId, entry.accountId),
+            state: RosterPeerState(entry.admissionState)
+        }));
+    IncrementMetric("mysticparadox_p2p_late_join_hunt_peer_lists_total", 1);
+    return { generation: hunt.generation, peers };
 }

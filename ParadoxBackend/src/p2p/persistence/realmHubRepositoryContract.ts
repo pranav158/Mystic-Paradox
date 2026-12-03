@@ -82,10 +82,20 @@ export function RunRealmHubRepositoryContract(label: string, harness: () => Prom
 
         await repo.markAdmitted({ sessionId: HUB, generation: 1, accountId: "a", admissionId: "adm-1", admittedAt: at(96_000), now: at(96_000), route: "relay" });
         await repo.markRouteReady({ sessionId: HUB, generation: 1, accountId: "a", localBridgePort: 55001, readyAt: at(97_000), now: at(97_000) });
-        const reentry = await repo.requestEntry(Entry("a", { candidateId: "cand-a-3", now: at(100_000), expiresAt: at(190_000) }));
+        // [2026-10-18] Admitted with its route up in this generation: kept exactly as it is (no new candidate, port or epoch).
+        const kept = await repo.requestEntry(Entry("a", { candidateId: "cand-a-3", now: at(100_000), expiresAt: at(190_000) }));
+        assert.equal(kept.outcome, "KEPT");
+        assert.equal(kept.record.state, "ADMITTED");
+        assert.equal(kept.record.candidateId, "cand-a-2", "the working entry keeps its candidate");
+        assert.equal(kept.record.localBridgePort, 55001, "and its port");
+        assert.equal(kept.record.entryEpoch, 2);
+        assert.deepEqual(await repo.findPresence(HUB, "a"), kept.record, "nothing was written");
+        // The same row asked for by another generation of the hub starts over.
+        const reentry = await repo.requestEntry(Entry("a", { generation: 2, candidateId: "cand-a-3", now: at(100_000), expiresAt: at(190_000) }));
         assert.equal(reentry.outcome, "REENTERED");
         assert.equal(reentry.record.entryEpoch, 3);
         assert.equal(reentry.record.state, "PENDING");
+        assert.equal(reentry.record.generation, 2);
         for (const field of ["admissionId", "admittedAt", "route", "localBridgePort", "localBridgeReadyAt", "ticketedAt", "lostAt", "leftAt", "purgeAt"]) {
             assert.equal(field in reentry.record, false, `${field} is cleared by a new entry`);
         }
@@ -361,6 +371,22 @@ export function RunRealmHubRepositoryContract(label: string, harness: () => Prom
             { placed: false, reason: "FULL", live: 3, maxPeers: 3 }, "still full for a newcomer");
         assert.equal((await repo.requestEntries(Batch(["a", "b"], 1, { now: at(2_000) }))).placed, true,
             "members already present are placed even when maxPeers is lower than the hub holds");
+    });
+
+    // [2026-10-18] The end of a co-op hunt: the leader's request admitted the member, then the member's own game asks again.
+    Case("a member admitted with its route up who asks again is kept on that route, even in a full hub", async (repo) => {
+        await repo.admitHost({ sessionId: HUB, generation: 1, realmId: REALM, accountId: "host", peerId: "peer-host", localBridgePort: 55000, now: at(0) });
+        assert.equal((await repo.requestEntries(Batch(["a"], 2))).placed, true, "host and a: full");
+        await repo.markAdmitted({ sessionId: HUB, generation: 1, accountId: "a", admissionId: "adm-a", admittedAt: at(1_000), now: at(1_000), route: "relay" });
+        await repo.markRouteReady({ sessionId: HUB, generation: 1, accountId: "a", localBridgePort: 50169, readyAt: at(1_500), now: at(1_500) });
+        const again = await repo.requestEntries(Batch(["a"], 2, { now: at(20_000), expiresAt: at(110_000), entries: [{ accountId: "a", peerId: "peer-a", candidateId: "cand-a-2" }] }));
+        assert.ok(again.placed, "a member already present is never refused");
+        const entry = again.placed ? again.entries[0]! : undefined;
+        assert.equal(entry?.outcome, "KEPT");
+        assert.equal(entry?.record.candidateId, "cand-a-1");
+        assert.equal(entry?.record.localBridgePort, 50169);
+        assert.equal((await repo.findPresence(HUB, "a"))!.state, "ADMITTED");
+        assert.equal(await repo.countByState(HUB, 1, ["ADMITTED"]), 2, "no seat taken, no row restarted");
     });
 
     Case("an expired waiting entry takes no seat, so its seat is free again", async (repo) => {

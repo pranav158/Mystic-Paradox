@@ -56,6 +56,24 @@ export class MongoP2PHuntRepository implements P2PHuntRepository {
         return doc == undefined ? undefined : ({ ...doc, sessionId: String(doc._id) } as unknown as P2PHuntSessionRecord);
     }
 
+    async findLiveHuntJoinedByParty(partyId: string, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined> {
+        const db = await GetMongoDb();
+        // [2026-11-09 evening] Live sessions only (the partial activePartyKey index), then the one the party joined last.
+        const seat = { joinedPartyId: partyId, returnedToHubAt: { $exists: false }, removedAt: { $exists: false }, joinFailedAt: { $exists: false } };
+        const docs = await db.collection(P2PCollections.P2PHuntSessions).find({
+            activePartyKey: { $type: "string" },
+            sessionKind: { $ne: "REALM_HUB" },
+            roster: { $elemMatch: seat }
+        }, { session }).limit(10).toArray();
+        const joinedAt = (doc: any): string => (doc.roster as Array<{ joinedPartyId?: string; joinedAt?: string; returnedToHubAt?: string;
+            removedAt?: string; joinFailedAt?: string }>)
+            .filter((entry) => entry.joinedPartyId === partyId && entry.returnedToHubAt == undefined && entry.removedAt == undefined
+                && entry.joinFailedAt == undefined)
+            .reduce((latest, entry) => (entry.joinedAt ?? "") > latest ? entry.joinedAt ?? "" : latest, "");
+        const doc = docs.sort((a, b) => joinedAt(b).localeCompare(joinedAt(a)))[0];
+        return doc == undefined ? undefined : ({ ...doc, sessionId: String(doc._id) } as unknown as P2PHuntSessionRecord);
+    }
+
     async createHunt(record: P2PHuntSessionRecord, session?: ClientSession): Promise<void> {
         const db = await GetMongoDb();
         const { sessionId, ...document } = record;
@@ -261,6 +279,25 @@ export class MongoP2PHuntRepository implements P2PHuntRepository {
         return result.modifiedCount === 1;
     }
 
+    async extendSessionExpiry(sessionId: string, generation: number, expiresAt: string, session?: ClientSession): Promise<void> {
+        const db = await GetMongoDb();
+        // ISO-8601 strings: the string comparison orders them.
+        await db.collection(P2PCollections.P2PHuntSessions).updateOne(
+            { _id: sessionId as any, generation, expiresAt: { $lt: expiresAt } },
+            { $set: { expiresAt } },
+            { session }
+        );
+    }
+
+    async extendHostCapabilityExpiry(capabilityId: string, expiresAt: string, session?: ClientSession): Promise<void> {
+        const db = await GetMongoDb();
+        await db.collection(P2PCollections.P2PHostCapabilities).updateOne(
+            { _id: capabilityId as any, revokedAt: { $exists: false }, expiresAt: { $lt: expiresAt } },
+            { $set: { expiresAt } },
+            { session }
+        );
+    }
+
     async revokeGeneration(sessionId: string, generation: number, revokedAt: string, session?: ClientSession): Promise<void> {
         const db = await GetMongoDb();
         await db.collection(P2PCollections.P2PHostCapabilities).updateMany(
@@ -411,6 +448,46 @@ export class MongoP2PHuntRepository implements P2PHuntRepository {
                     "roster.$.rejoinDeadline": input.rejoinDeadline
                 }
             },
+            { returnDocument: "after", session }
+        );
+        return doc == undefined ? undefined : ({ ...doc, sessionId: String(doc._id) } as unknown as P2PHuntSessionRecord);
+    }
+
+    async markParticipantRemoved(input: {
+        sessionId: string;
+        generation: number;
+        accountId: string;
+        removedAt: string;
+    }, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined> {
+        const db = await GetMongoDb();
+        const doc = await db.collection(P2PCollections.P2PHuntSessions).findOneAndUpdate(
+            {
+                _id: input.sessionId as any,
+                generation: input.generation,
+                roster: { $elemMatch: { accountId: input.accountId, removedAt: { $exists: false } } }
+            },
+            { $set: { "roster.$.removedAt": input.removedAt } },
+            { returnDocument: "after", session }
+        );
+        return doc == undefined ? undefined : ({ ...doc, sessionId: String(doc._id) } as unknown as P2PHuntSessionRecord);
+    }
+
+    async markParticipantJoinFailed(input: {
+        sessionId: string;
+        generation: number;
+        accountId: string;
+        failedAt: string;
+        reason: string;
+    }, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined> {
+        const db = await GetMongoDb();
+        const doc = await db.collection(P2PCollections.P2PHuntSessions).findOneAndUpdate(
+            {
+                _id: input.sessionId as any,
+                generation: input.generation,
+                state: { $in: ["HOST_READY", "ADMITTING", "RUNNING"] },
+                roster: { $elemMatch: { accountId: input.accountId, admissionState: { $in: ["PENDING", "ISSUED"] } } }
+            },
+            { $set: { "roster.$.joinFailedAt": input.failedAt, "roster.$.joinFailureReason": input.reason } },
             { returnDocument: "after", session }
         );
         return doc == undefined ? undefined : ({ ...doc, sessionId: String(doc._id) } as unknown as P2PHuntSessionRecord);

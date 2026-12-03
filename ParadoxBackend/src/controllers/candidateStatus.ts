@@ -76,7 +76,8 @@ export async function CandidateStatusAnswerFor(
         };
     }
     if (!MatchmakingResult.Ready) {
-        logger.info(`MM not ready yet!`);
+        // [2026-11-01] Who asked and about which search: without them a member whose game stopped asking could not be told apart.
+        logger.debug(`MM not ready yet! user=${UserId} candidate=${MatchmakingResult.CandidateId} session=${MatchmakingResult.GameSessionId}`);
         return {
             status: 200,
             body: {

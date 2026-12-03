@@ -19,6 +19,7 @@ import {
 import { Conn, SqliteDatabase } from "../database";
 import { Doc, Placeholders } from "../docTable";
 import { IsNullOrMissing, IsPresent, Tables } from "../tables";
+import { RemoveAccountFromGuilds } from "./SqliteGuildRepository";
 
 // [2026-10-14] The account leaves every Guard module finding that lists it, and the count follows (the MongoDB plan's pipeline update).
 function RemoveAccountFromGuardFindings(c: Conn, userId: string): number {
@@ -138,6 +139,8 @@ export class SqliteAdminRepository implements AdminRepository {
             Remove(Tables.discordOAuthTransactions, "userId = ?", [userId]);
             Remove(Tables.userApiKeys, UserOwned, [userId, userId]);
             Remove(Tables.friendships, "ownerId = ? OR otherId = ?", [userId, userId]);
+            // [2026-10-21] The account leaves its guild (a new leader when it led) and its guild invites go, as in the MongoDB plan.
+            DeletedCounts[Tables.guilds.name] = RemoveAccountFromGuilds(c, userId, new Date().toISOString());
             // [2026-10-14] Guard sessions (the MongoDB plan deletes them too) and the account's place in the module findings.
             Remove(Tables.launcherGuardSessions, "accountId = ?", [userId]);
             DeletedCounts[Tables.guardFindings.name] = RemoveAccountFromGuardFindings(c, userId);
@@ -156,7 +159,16 @@ export class SqliteAdminRepository implements AdminRepository {
             Remove(Tables.economyDaily, "userId = ?", [userId]);
             Remove(Tables.playerActivityDaily, "userId = ?", [userId]);
             Remove(Tables.activityHunts, "userId = ?", [userId]);
+            Remove(Tables.activitySessions, "userId = ?", [userId]);
             Remove(Tables.slayersPathUnlocks, "userId = ?", [userId]);
+            // [2026-10-23] The account's places in won trials (the MongoDB plan deletes them too).
+            Remove(Tables.trialsRuns, "userId = ?", [userId]);
+            // [2026-10-24] Support a Creator, as the MongoDB plan: the account's support, supporter rows and reward claims; a creator
+            // linked to the account stays, without the link.
+            Remove(Tables.creatorSupports, UserOwned, [userId, userId]);
+            Remove(Tables.creatorSupporters, "userId = ?", [userId]);
+            Remove(Tables.creatorClaims, "recipientUserId = ? OR supporterUserId = ?", [userId, userId]);
+            for (const Row of Tables.creators.rows(c, "userId = ?", [userId])) Tables.creators.patch(c, Row, {}, ["userId"]);
             Remove(Tables.activityFlags, "userId = ?", [userId]);
             Remove(Tables.characters, "userId = ?", [userId]);
 

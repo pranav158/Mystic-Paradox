@@ -21,9 +21,11 @@ import { EventEmitter } from "node:events";
  * consumers are wired yet — that happens post-capture per the plan's order (§23).
  */
 export interface RealtimeEventMap {
-    "friend.invited": { ownerId: string; otherId: string };
-    "friend.accepted": { ownerId: string; otherId: string };
-    "friend.removed": { ownerId: string; otherId: string };
+    // [2026-10-21] Published by routes/friends.ts. invited: ownerId asked otherId; accepted: ownerId
+    // accepted otherId's request; removed: ownerId removed otherId (or rejected / withdrew a request: the reason says which).
+    "friend.invited": { ownerId: string; otherId: string; created?: string };
+    "friend.accepted": { ownerId: string; otherId: string; created?: string };
+    "friend.removed": { ownerId: string; otherId: string; reason?: "REJECTED" | "DELETED" | "ABORTED" };
     "friend.blocked": { ownerId: string; otherId: string };
     "party.invited": { partyId: string; inviterId: string; inviteeId: string };
     "party.joined": { partyId: string; accountId: string };

@@ -12,7 +12,7 @@ import { HUB_CAPABILITY_SCOPES } from "../realm/hubManifests";
 import { IsRealmHub } from "../realm/realmHubRules";
 import { IsRealmHostingEnabled, ReadRealmHubPolicy } from "../realm/realmHubPolicy";
 import { IssueAdmissionTicket } from "../security/admissionTickets";
-import { ReadP2PArtifactPolicy } from "../config/p2pHostPolicy";
+import { P2PRuntimeChannelForAccount, ReadP2PArtifactPolicy, ReadP2PArtifactSources } from "../config/p2pHostPolicy";
 import { ReadP2PHostEligibilityPolicy } from "../config/p2pHostPolicy";
 import { logger } from "../../logger";
 import { CoopTransport, FenceP2PEmergencyStop } from "../services/p2pOperationsPolicy";
@@ -77,7 +77,9 @@ function Common(hunt: P2PHuntSessionRecord, bridgeInstanceId: string) {
         bridgeInstanceId,
         metadataNonce: hunt.metadataNonce,
         forceRelay: ReadP2PPolicy().forceSdr,
-        artifacts: WireArtifacts(ReadP2PArtifactPolicy()),
+        // [2026-10-17] The files of the host's channel (the test channel for an operator's test account).
+        artifacts: WireArtifacts(ReadP2PArtifactPolicy(process.env,
+            ReadP2PArtifactSources(process.env, Date.now(), P2PRuntimeChannelForAccount(hunt.hostAccountId)))),
         // False without the anti-cheat module: the launcher then opts no process into hunt evidence.
         // [2026-10-17] And false while MYSTICPARADOX_HUNT_EVIDENCE is off (the tier 0 default; config/huntEvidence.ts): the host's
         // transport posted each event on its packet thread and every hosted hunt lagged.
@@ -174,7 +176,11 @@ export async function CreateHostBootstrap(accountId: string, sessionId: string) 
         // [2026-10-14 realms S3] A realm host that does not play its realm hunt is no roster member: it has no admission ticket
         // (the host's own client never joins, so there is nothing to admit).
         const hostParticipates = hunt.hostParticipates !== false;
-        const hostTicket = hostParticipates ? IssueAdmissionTicket({
+        // [2026-11-09 open hunts] A public hunt the host does not play, on a launcher that keeps the host's loopback door open
+        // (controllers/openHunts.ts HostDoorReady): the host gets its ticket all the same, so its transport starts the local bridge
+        // (ticket consumed at start, nobody on the roster; ConsumeAdmissionTicket) and the host can come in later through it.
+        const hostDoor = !isHub && !hostParticipates && hunt.realmId != undefined && hunt.lateJoin?.open === true && hunt.lateJoin.hostDoor === true;
+        const hostTicket = hostParticipates || hostDoor ? IssueAdmissionTicket({
             accountId,
             joinerSteamId: hunt.hostSteamId,
             hostSteamId: hunt.hostSteamId,
@@ -209,16 +215,22 @@ export async function CreateHostBootstrap(accountId: string, sessionId: string) 
             // [2026-10-14 realms S3] The realm a realm session serves, and whether the host's own client plays it (a hub's client
             // always does; the launcher counts realm sessions and skips the host's ticket and route-ready when it does not).
             ...(hunt.realmId != undefined ? { realmId: hunt.realmId } : {}),
-            ...(hunt.realmId != undefined && !isHub ? { hostParticipates, hostLocalClient: hostParticipates } : {}),
+            ...(hunt.realmId != undefined && !isHub ? { hostParticipates, hostLocalClient: hostParticipates || hostDoor, ...(hostDoor ? { hostDoor: true } : {}) } : {}),
             backendUrl: BackendUrl(),
             serverUdpPort: hunt.serverUdpPort ?? serverUdpPort,
-            maximumPeers: isHub ? hunt.maxPeers ?? 1 : Math.min(4, hunt.roster.length),
+            // [2026-11-09 open hunts] A hunt that takes players while it runs: its seats minus the host's own (the launcher then runs a
+            // hub-style peer sync for it and gives its server that many slots; launchers older than that refuse more than 4 peers, so
+            // such hunts exist only for a host whose launcher reported a newer version, controllers/openHunts.ts HostTakesLateJoiners).
+            maximumPeers: isHub ? hunt.maxPeers ?? 1
+                : hunt.lateJoin != undefined ? Math.min(64, Math.max(1, hunt.lateJoin.maxPlayers - (hostParticipates ? 1 : 0)))
+                : Math.min(4, hunt.roster.length),
             // Dedicated launches use this resolved row as the server's HuntId argument.
             // Keep huntDefinitionId for player attribution and client matchmaking only.
             matchmakerHuntId: hunt.matchmakerHuntId,
             mapPath: hunt.mapPath,
             behemothPath: hunt.behemothPath,
             expectedPlayers: hunt.expectedPlayerString,
+            ...(!isHub && hunt.lateJoin != undefined ? { lateJoin: { maxPlayers: hunt.lateJoin.maxPlayers, open: hunt.lateJoin.open } } : {}),
             ...(isHub ? {
                 sessionKind: hunt.sessionKind,
                 hubKind: hunt.hubKind,
@@ -242,7 +254,11 @@ export async function CreateJoinBootstrap(accountId: string, sessionId: string) 
     return {
         ...Common(hunt, crypto.randomBytes(16).toString("hex")),
         ticket: issued.ticket,
-        lobbyId: hunt.lobbyId
+        lobbyId: hunt.lobbyId,
+        // [2026-10-18] What the member joins, as the host's bootstrap says it: without these a launcher took every realm hub join for
+        // a hunt join, so the next hub entry asked the working hub join to end along with the hunt's.
+        ...(hunt.realmId != undefined ? { realmId: hunt.realmId } : {}),
+        ...(IsRealmHub(hunt) ? { sessionKind: hunt.sessionKind, hubKind: hunt.hubKind, hubRoomId: hunt.hubRoomId } : {})
     };
 }
 
@@ -256,9 +272,11 @@ export async function MarkLocalRouteReady(accountId: string, sessionId: string, 
     const now = new Date();
     let hubOutcome = undefined as HubRouteReadyOutcome | undefined;
     let hubSessionId = undefined as string | undefined;
+    let standbyDoor = false;
     const hunt = await WithP2PTransaction(async (repos, mongoSession) => {
         hubOutcome = undefined;
         hubSessionId = undefined;
+        standbyDoor = false;
         if (!await FenceP2PEmergencyStop(mongoSession)) {
             throw new LauncherApiError("P2P_DISABLED", "Player-hosted hunts are currently stopped by operations policy.");
         }
@@ -279,6 +297,39 @@ export async function MarkLocalRouteReady(accountId: string, sessionId: string, 
                 accountId, generation: body.generation, localBridgePort: body.localPort, readyAt: now.toISOString()
             });
             return routedMember == undefined ? undefined : hub;
+        }
+        // [2026-11-09 open hunts] The host's loopback door on a public hunt it does not play (launcher 0.1.106+): its port is kept on the
+        // hunt and nothing else changes (the host is no roster member, nobody travels); JoinLateHunt seats the host through it later.
+        if (body?.standby === true) {
+            if (hub == undefined || hub.hostAccountId !== accountId || hub.generation !== body.generation
+                || hub.bridgeInstanceId !== body.bridgeInstanceId || hub.hostParticipates !== false || hub.lateJoin?.open !== true
+                || hub.lateJoin.hostDoor !== true) {
+                throw new LauncherApiError("P2P_TICKET_INVALID", "This hunt keeps no loopback door for its host.");
+            }
+            if (!["HOST_READY", "ADMITTING", "RUNNING"].includes(hub.state)) {
+                throw new LauncherApiError("P2P_SESSION_NOT_READY", "The hunt is not running.");
+            }
+            // [2026-11-09 evening] A host seated before its door opened (openHunts.ts HostDoorExpected) gets the door's route now: its game,
+            // waiting in its search, goes in at its next status read.
+            const waitingSeat = hub.roster.some((entry) => entry.accountId === accountId && entry.removedAt == undefined
+                && entry.returnedToHubAt == undefined && entry.localBridgePort !== body.localPort);
+            if (hub.hostLocalBridgePort === body.localPort && !waitingSeat) return hub;
+            standbyDoor = true;
+            const nowIso = now.toISOString();
+            return await repos.p2pHunts.compareAndSetHunt({
+                sessionId,
+                generation: hub.generation,
+                expectedStates: [hub.state],
+                expectedStateVersion: hub.stateVersion,
+                set: {
+                    hostLocalBridgePort: body.localPort,
+                    hostLocalBridgeReadyAt: nowIso,
+                    ...(waitingSeat ? { roster: hub.roster.map((entry) => entry.accountId === accountId && entry.removedAt == undefined
+                        && entry.returnedToHubAt == undefined
+                        ? { ...entry, localBridgeInstanceId: hub.bridgeInstanceId, localBridgePort: body.localPort, localBridgeReadyAt: nowIso }
+                        : entry) } : {})
+                }
+            }, mongoSession);
         }
         const routed = await repos.p2pHunts.markParticipantRouteReady({
             sessionId,
@@ -367,6 +418,10 @@ export async function MarkLocalRouteReady(accountId: string, sessionId: string, 
         else InvalidateHubPresence(hubSessionId);
     }
     if (hunt == undefined) throw new LauncherApiError("P2P_GENERATION_FENCED", "This local route belongs to a stale hunt generation.");
+    if (body?.standby === true) {
+        if (standbyDoor) logger.info(`[OpenHunts] host ${accountId} keeps its loopback door open on ${hunt.huntDefinitionId} ${sessionId} (port ${body.localPort})`);
+        return { ready: true, standby: true, sessionId, generation: hunt.generation, localHost: "127.0.0.1", localPort: body.localPort };
+    }
     logger.info({
         event: "p2p_local_route_ready",
         sessionId,
@@ -376,4 +431,25 @@ export async function MarkLocalRouteReady(accountId: string, sessionId: string, 
         localPort: body.localPort
     }, `P2P loopback route ready session=${sessionId} generation=${hunt.generation}`);
     return { ready: true, sessionId, generation: hunt.generation, localHost: "127.0.0.1", localPort: body.localPort };
+}
+
+/**
+ * [2026-11-01] A member's launcher gave up joining before its link was ready (launcher 0.1.100+, after its own retries). On a hunt the
+ * member's roster row is stamped, so its game is told the search is over (P2PCandidateStatus) instead of waiting for a hunt it cannot
+ * reach; a realm hub only logs it (its entry expires by itself). Best effort for the launcher: `recorded` false changes nothing.
+ */
+export async function MarkJoinFailed(accountId: string, sessionId: string, body: any) {
+    if (typeof body?.generation !== "number" || !Number.isInteger(body.generation) || body.generation < 1) {
+        throw new LauncherApiError("P2P_TICKET_INVALID", "The join failure report is malformed.");
+    }
+    const attempts = Number.isInteger(body?.attempts) && body.attempts >= 1 && body.attempts <= 20 ? body.attempts : 0;
+    const reason = typeof body?.reason === "string" ? body.reason.replace(/[^A-Za-z0-9_.:;()-]/g, "_").slice(0, 160) : "unknown";
+    const repos = GetP2PRepositories();
+    const hunt = await repos.p2pHunts.findHunt(sessionId);
+    const marked = hunt == undefined || IsRealmHub(hunt) ? undefined : await repos.p2pHunts.markParticipantJoinFailed({
+        sessionId, generation: body.generation, accountId, failedAt: new Date().toISOString(), reason
+    });
+    logger.warn(`[P2PJoin] join failed session=${sessionId} generation=${body.generation} account=${accountId} attempts=${attempts}`
+        + ` kind=${hunt == undefined ? "unknown" : IsRealmHub(hunt) ? "hub" : "hunt"} recorded=${marked != undefined ? "Y" : "N"} reason=${reason}`);
+    return { recorded: marked != undefined };
 }

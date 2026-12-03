@@ -190,7 +190,7 @@ test("a kick drops the member's presence in this realm only, and emits MEMBER_RE
 
     await service.kick("host-1", "friend-1");
     assert.equal(await service.presenceOf("friend-1"), undefined);
-    assert.deepEqual(events, [{ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-1", reason: "KICK" }]);
+    assert.deepEqual(events, [{ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-1", reason: "KICK", realmName: "open-house" }]);
 
     await service.kick("host-1", "friend-2");
     assert.equal((await service.presenceOf("friend-2"))?.realmId, other.realmId, "the other realm's presence is not touched");
@@ -223,9 +223,31 @@ test("a ban drops the presence and emits MEMBER_REMOVED / BAN, for a member and 
     assert.equal(await service.presenceOf("friend-1"), undefined);
     await service.ban("host-1", "friend-2");
     assert.deepEqual(events, [
-        { type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-1", reason: "BAN" },
-        { type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-2", reason: "BAN" }
+        { type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-1", reason: "BAN", realmName: "open-house", reasonText: "griefing" },
+        { type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-2", reason: "BAN", realmName: "open-house" }
     ]);
+});
+
+test("[2026-10-21] a kick passes the host's reason on, and a kicked player who hosts a running realm lands in it", async () => {
+    const { events, service, create } = SetupRealms();
+    const realm = await create("host-1", "open-house", { joinPolicy: "PUBLIC" });
+    const home = await create("friend-1", "friend-home");
+    await service.heartbeat("friend-1", {});
+    await service.setHosting(home.realmId, { hubState: "RUNNING", hubSessionId: "home-hub" });
+    await service.join("friend-1", { name: "open-house" });
+    await service.bindPresence("friend-1", realm.realmId);
+
+    await service.kick("host-1", "friend-1", "afk too long");
+    assert.equal((await service.presenceOf("friend-1"))?.realmId, home.realmId, "its next Ramsgate request lands in its own realm");
+    assert.deepEqual(events, [{ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: "friend-1", reason: "KICK", realmName: "open-house",
+        reasonText: "afk too long" }]);
+
+    // Its own realm not running: the presence goes, as before.
+    await service.setHosting(home.realmId, { hubState: "NONE", hubSessionId: null });
+    await service.join("friend-1", { name: "open-house" });
+    await service.bindPresence("friend-1", realm.realmId);
+    await service.ban("host-1", "friend-1");
+    assert.equal(await service.presenceOf("friend-1"), undefined);
 });
 
 test("a member who leaves drops their presence and emits MEMBER_REMOVED / LEAVE", async () => {

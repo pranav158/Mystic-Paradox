@@ -80,6 +80,14 @@ export function RelayTtlSeconds(huntExpiresAt: string, nowMs: number, maxTtlSeco
     return Math.min(maxTtlSeconds, Math.max(300, wanted));
 }
 
+/** [2026-10-17] The relay refresh test aid (P2P_RELAY_SHORT_TTL_ACCOUNTS): a listed account's credential lifetime, else `ttlSeconds`. */
+export function RelayTtlForAccount(ttlSeconds: number, accountId: string,
+    config: Pick<ReturnType<typeof ReadP2PIceConfig>, "shortTtlAccounts" | "shortTtlSeconds">): number {
+    return config.shortTtlAccounts?.includes(accountId) && config.shortTtlSeconds !== undefined
+        ? Math.min(ttlSeconds, config.shortTtlSeconds)
+        : ttlSeconds;
+}
+
 /** The credential-lifetime cap for this session: a realm hub's own (default 24 h), else the general one (default 3 h). */
 export function RelayTtlCapSeconds(hunt: Pick<P2PHuntSessionRecord, "sessionKind">,
     config: Pick<ReturnType<typeof ReadP2PIceConfig>, "maxCredentialTtlSeconds" | "realmHubCredentialTtlSeconds">): number {
@@ -105,7 +113,7 @@ export async function CreateIceTransportConfig(accountId: string, sessionId: str
         throw new LauncherApiError("P2P_RELAY_RATE_LIMITED", "Too many co-op transport requests; try again later.");
     }
 
-    const ttlSeconds = RelayTtlSeconds(hunt.expiresAt, now.getTime(), RelayTtlCapSeconds(hunt, config));
+    const ttlSeconds = RelayTtlForAccount(RelayTtlSeconds(hunt.expiresAt, now.getTime(), RelayTtlCapSeconds(hunt, config)), accountId, config);
     const grant = await IssueRelayGrant(config, accountId, ttlSeconds, { fetchImpl, usageCache, now });
     const peers = IcePeersFor(hunt, accountId, role, config.transportKeySecret, presence);
     const relayResult = grant.relay.allowed ? "ISSUED" : grant.relay.reason;

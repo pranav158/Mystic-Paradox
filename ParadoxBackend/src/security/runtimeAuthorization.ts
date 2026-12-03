@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { LauncherApiError } from "./launcherErrors";
+import { IsTestServer } from "../config/serverInstance";
 
 export const RUNTIME_CHANNELS = ["stable", "beta", "dev"] as const;
 export type RuntimeChannel = typeof RUNTIME_CHANNELS[number];
@@ -116,12 +117,84 @@ function ArtifactSetDigest(artifacts: RuntimeArtifactHash[]): string {
         .digest("hex");
 }
 
+/** [2026-10-17] Operator-named test accounts: comma-separated ids, at most this many are read. */
+export const TEST_CHANNEL_ACCOUNTS_ENV = "MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS";
+export const TEST_CHANNEL_ENV = "MYSTICPARADOX_TEST_CHANNEL";
+const TEST_CHANNEL_MAX_ACCOUNTS = 20;
+const TEST_CHANNEL_ACCOUNT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * [2026-10-17] The test channel: the accounts listed in MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS play on MYSTICPARADOX_TEST_CHANNEL
+ * (beta or dev; dev when unset or anything else) instead of stable. Their launcher policy names that channel, so their launcher
+ * installs its runtime and reads its Guard manifest; the game ticket requires it; its feed opens to them; and their presence as a
+ * realm host is checked against it. An operator can so try a new runtime, transport or launcher on the live server with their own
+ * accounts before it is published to stable for everyone. Empty or unset: every account plays stable.
+ */
+export function TestChannelAccounts(environment: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+    const ids = (environment[TEST_CHANNEL_ACCOUNTS_ENV] ?? "").split(",").map((value) => value.trim())
+        .filter((value) => TEST_CHANNEL_ACCOUNT_ID.test(value));
+    // [2026-10-21] Plus the accounts the dashboard put on the test channel (services/testChannelGrants.ts), e.g. staff.
+    return new Set([...ids.slice(0, TEST_CHANNEL_MAX_ACCOUNTS), ...GrantedTestChannel]);
+}
+
+/** Only the accounts listed in MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS (the dashboard cannot take them off). */
+export function EnvironmentTestChannelAccounts(environment: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+    return new Set((environment[TEST_CHANNEL_ACCOUNTS_ENV] ?? "").split(",").map((value) => value.trim())
+        .filter((value) => TEST_CHANNEL_ACCOUNT_ID.test(value)).slice(0, TEST_CHANNEL_MAX_ACCOUNTS));
+}
+
+const GRANTED_TEST_CHANNEL_MAX = 200;
+let GrantedTestChannel: ReadonlySet<string> = new Set();
+
+/** [2026-10-21] Replaces the dashboard's test channel accounts (read synchronously by every channel check). */
+export function SetGrantedTestChannelAccounts(userIds: Iterable<string>): void {
+    GrantedTestChannel = new Set([...userIds].filter((id) => TEST_CHANNEL_ACCOUNT_ID.test(id)).slice(0, GRANTED_TEST_CHANNEL_MAX));
+}
+
+/** The test channel's name: beta or dev (the default). Never stable, so a listed account is always moved off it. */
+export function TestRuntimeChannel(environment: NodeJS.ProcessEnv = process.env): RuntimeChannel {
+    return (environment[TEST_CHANNEL_ENV] ?? "").trim() === "beta" ? "beta" : "dev";
+}
+
+/**
+ * [2026-10-17] The launcher's channel switch: a listed account may choose stable instead of the test channel. The choices are kept
+ * here (synchronous readers: the policy, the game ticket, the feeds, realm hosting), loaded at start for the listed accounts and
+ * updated on every switch (services/runtimeChannelChoice.ts). Only a listed account's choice is ever read.
+ */
+const ChannelChoices = new Map<string, "stable" | "test">();
+
+export function RememberRuntimeChannelChoice(userId: string, choice: "stable" | "test" | undefined): void {
+    if (choice === undefined) ChannelChoices.delete(userId);
+    else ChannelChoices.set(userId, choice);
+}
+
+/**
+ * Whether the launcher may offer this account the channel switch: it is listed in MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS.
+ * [2026-10-19] Never on the test server (config/serverInstance.ts): every account plays the test channel there.
+ */
+export function RuntimeChannelSwitchable(userId: string | undefined, environment: NodeJS.ProcessEnv = process.env): boolean {
+    if (IsTestServer(environment)) return false;
+    return userId !== undefined && TestChannelAccounts(environment).has(userId);
+}
+
+/**
+ * The runtime channel of one account: for a listed account the test channel unless it chose stable; stable for everyone else.
+ * [2026-10-19] The test server puts every account on the test channel.
+ */
+export function RuntimeChannelForAccount(userId: string | undefined, environment: NodeJS.ProcessEnv = process.env): RuntimeChannel {
+    if (IsTestServer(environment)) return TestRuntimeChannel(environment);
+    if (!RuntimeChannelSwitchable(userId, environment)) return "stable";
+    return ChannelChoices.get(userId!) === "stable" ? "stable" : TestRuntimeChannel(environment);
+}
+
 /**
  * The channel returned by the current launcher policy for this account.
  * [2026-10-16, owner] Stable for every account: the tester role no longer moves a launcher to another channel (security/testerFeatures.ts).
+ * [2026-10-17] Except the operator's test accounts (RuntimeChannelForAccount).
  */
-export function ExpectedRuntimeChannel(_roles: readonly string[]): RuntimeChannel {
-    return "stable";
+export function ExpectedRuntimeChannel(_roles: readonly string[], userId?: string,
+    environment: NodeJS.ProcessEnv = process.env): RuntimeChannel {
+    return RuntimeChannelForAccount(userId, environment);
 }
 
 /**
@@ -129,8 +202,9 @@ export function ExpectedRuntimeChannel(_roles: readonly string[]): RuntimeChanne
  * launcher. This deliberately rejects an account claiming stable while actually retaining a
  * cached beta DLL once the runtime hash check below is also applied.
  */
-export function AssertRuntimeChannelMatchesAccount(requested: RuntimeChannel, roles: readonly string[]): void {
-    const Expected = ExpectedRuntimeChannel(roles);
+export function AssertRuntimeChannelMatchesAccount(requested: RuntimeChannel, roles: readonly string[], userId?: string,
+    environment: NodeJS.ProcessEnv = process.env): void {
+    const Expected = ExpectedRuntimeChannel(roles, userId, environment);
     if (requested === Expected) return;
 
     throw new LauncherApiError(

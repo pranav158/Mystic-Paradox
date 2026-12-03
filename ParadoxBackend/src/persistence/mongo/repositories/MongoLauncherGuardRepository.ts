@@ -105,6 +105,7 @@ export class MongoLauncherGuardRepository implements LauncherGuardRepository {
         const Query: Record<string, unknown> = {};
         if (filter.status !== undefined) Query.status = filter.status;
         if (filter.minRisk !== undefined) Query.riskScore = { $gte: filter.minRisk };
+        if (filter.accountId !== undefined) Query.accountId = filter.accountId;
         const [docs, total] = await Promise.all([
             // The history is read per session, so the list leaves it out.
             Collection.find(Query).project({ history: 0 }).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),

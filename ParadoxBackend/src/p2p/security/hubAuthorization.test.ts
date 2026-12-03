@@ -10,10 +10,14 @@ import {
     ResolveActiveHostRuntimeContext
 } from "./hostCapabilities";
 import {
+    DEPARTED_MEMBER_GRACE_MS,
+    HUB_DEPARTED_MEMBER_GRACE_MS,
     HubAllowsWriteKind,
+    HubPresenceRowServed,
     HubRuntimeRoster,
     HubWriteDenialReason,
     HuntAllowsWriteKind,
+    HuntRosterRowServed,
     IsHubRuntimeAccount,
     IsRamsgateHubSession,
     IsRealmHubSession
@@ -159,14 +163,16 @@ test("resolving a hub capability: serving states include SUSPECT, and the presen
     }
 });
 
-test("resolving a hunt capability is unchanged: no SUSPECT, no presence read", async () => {
+test("resolving a hunt capability: SUSPECT keeps the runtime (2026-10-17), and no presence is read", async () => {
     const fixture = Fixture();
     fixture.set({ hunt: { sessionKind: undefined, hubKind: undefined, state: "RUNNING" } });
     const running = await ResolveActiveHostRuntimeContext(fixture.raw, fixture.deps, NOW);
     assert.ok(running);
     assert.equal(running.presence, undefined);
     fixture.set({ hunt: { state: "SUSPECT" } });
-    assert.equal(await ResolveActiveHostRuntimeContext(fixture.raw, fixture.deps, NOW), undefined, "a hunt's runtime stops at SUSPECT");
+    const suspect = await ResolveActiveHostRuntimeContext(fixture.raw, fixture.deps, NOW);
+    assert.ok(suspect, "a hunt's runtime keeps serving through a missed lease");
+    assert.equal(suspect.presence, undefined);
     assert.equal(fixture.calls.listPresent, 0);
 });
 
@@ -329,4 +335,42 @@ test("the realm-hub and Ramsgate predicates read the session kind and the hub ki
     assert.equal(IsRamsgateHubSession({ sessionKind: "REALM_HUB", hubKind: "TRAINING" }), false);
     assert.equal(IsRamsgateHubSession({ sessionKind: undefined, hubKind: "RAMSGATE" }), false, "a hunt is never a hub");
     assert.equal(IsRamsgateHubSession(undefined), false);
+});
+
+// [2026-10-30] One departure grace for a hub's members and a hunt's members: the same constant, the same 60 seconds.
+test("a hub's and a hunt's departed members share one 60-second grace (2026-10-30)", () => {
+    assert.equal(DEPARTED_MEMBER_GRACE_MS, 60_000);
+    assert.equal(HUB_DEPARTED_MEMBER_GRACE_MS, DEPARTED_MEMBER_GRACE_MS, "the hub's name is the same constant");
+    const now = Date.parse("2026-10-30T12:00:00.000Z");
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    // The hub, unchanged: a LOST or LEFT member is served for the grace and no longer.
+    assert.equal(HubPresenceRowServed({ state: "LOST", lostAt: ago(DEPARTED_MEMBER_GRACE_MS) }, now), true);
+    assert.equal(HubPresenceRowServed({ state: "LOST", lostAt: ago(DEPARTED_MEMBER_GRACE_MS + 1) }, now), false);
+    assert.equal(HubPresenceRowServed({ state: "LEFT", leftAt: ago(DEPARTED_MEMBER_GRACE_MS + 1) }, now), false);
+    // The hunt: the same window, judged from the drop.
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: ago(DEPARTED_MEMBER_GRACE_MS) }, now), true);
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: ago(DEPARTED_MEMBER_GRACE_MS + 1) }, now), false);
+});
+
+// [2026-10-30] A hunt's roster row: an admitted member is served; a member whose link dropped is served for the grace from its drop;
+// a member never admitted is not; a member removed by a realm kick or ban is not, even within the grace.
+test("a hunt's roster row serves an admitted member, and a dropped one for the grace from its drop (2026-10-30)", () => {
+    const now = Date.parse("2026-10-30T12:00:00.000Z");
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    assert.equal(HuntRosterRowServed({ admissionState: "ADMITTED" }, now), true);
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: ago(1_000) }, now), true, "dropped a second ago");
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: ago(30_000) }, now), true, "dropped 30 s ago");
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: ago(61_000) }, now), false, "dropped 61 s ago");
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST" }, now), false, "no drop time: not served");
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: "not-a-date" }, now), false);
+});
+
+test("a hunt's member never admitted is not served, even with a recent drop time; a removed member is never served (2026-10-30)", () => {
+    const now = Date.parse("2026-10-30T12:00:00.000Z");
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    assert.equal(HuntRosterRowServed({ admissionState: "PENDING" }, now), false);
+    assert.equal(HuntRosterRowServed({ admissionState: "ISSUED", disconnectedAt: ago(30_000) }, now), false, "a reconnect still waiting for its admission");
+    assert.equal(HuntRosterRowServed({ admissionState: "LOST", disconnectedAt: ago(30_000), removedAt: ago(30_000) }, now), false,
+        "removed by a realm kick: refused within the grace too");
+    assert.equal(HuntRosterRowServed({ admissionState: "ADMITTED", removedAt: ago(1_000) }, now), false, "removal wins over admission");
 });

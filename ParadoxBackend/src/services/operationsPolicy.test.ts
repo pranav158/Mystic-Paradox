@@ -93,3 +93,13 @@ test("policy weakening detection covers Guard and diagnostics boundaries", () =>
         guardEnforcement: "ENFORCE", diagnosticsProfile: "PRODUCTION"
     }), []);
 });
+
+// [2026-11-01] When the beta ended: the kept first fresh start, else the fresh start.
+test("the beta's end is betaEndedAt, else the fresh start; none on a server that never had one", async () => {
+    const { BetaEndedAtMs } = await import("./operationsPolicy");
+    assert.equal(BetaEndedAtMs({ freshStartAt: "2026-10-31T19:33:32.000Z" }), Date.parse("2026-10-31T19:33:32.000Z"));
+    assert.equal(BetaEndedAtMs({ betaEndedAt: "2026-10-31T19:33:32.000Z", freshStartAt: "2026-12-01T00:00:00.000Z" }),
+        Date.parse("2026-10-31T19:33:32.000Z"), "a later fresh start does not move it");
+    assert.equal(BetaEndedAtMs({}), undefined);
+    assert.equal(BetaEndedAtMs({ freshStartAt: "not a date" }), undefined);
+});

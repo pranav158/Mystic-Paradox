@@ -32,6 +32,37 @@ export interface PlayerLogFile {
     size: number;
 }
 
+/**
+ * [2026-11-08] What an upload says about its session, read from its metadata.json and upload-manifest.json, so a reader can tell an
+ * earlier session sent today from the latest one. A field the upload did not carry is absent (launchers before 0.1.105 send no
+ * selection, note or server name).
+ */
+export interface PlayerLogSessionDetails {
+    /** The upload's short code (`XXXX-XXXX`), the one the launcher shows the player. */
+    reference: string;
+    /** When the session was played, and how it ended (metadata.json). */
+    playedAt?: string;
+    endedAt?: string;
+    exitCode?: number;
+    channel?: string;
+    serverName?: string;
+    realmName?: string;
+    launcherVersion?: string;
+    runtimeVersion?: string;
+    /** `play` (a Play session) or `host` (no Play session on that PC: the host's logs of the last day). */
+    uploadKind?: "play" | "host";
+    /** `latest` (the account's newest session on that PC when sent) or `older` (an earlier one the player chose). */
+    selection?: "latest" | "older";
+    /** How many of the account's sessions on that PC began after this one. */
+    newerSessions?: number;
+    /** The player's own words about the problem. */
+    note?: string;
+    /** How many times the player sent this session (each send replaces the files). */
+    sendCount?: number;
+    /** Whether the game was still running when the logs were sent. */
+    gameRunning?: boolean;
+}
+
 export interface PlayerLogSession {
     userId: string;
     launchSessionId: string;
@@ -40,6 +71,7 @@ export interface PlayerLogSession {
     /** The launcher's files that are present (other names are never listed). */
     files: PlayerLogFile[];
     totalBytes: number;
+    details: PlayerLogSessionDetails;
 }
 
 export interface PlayerLogPage {
@@ -90,6 +122,72 @@ function FilesOf(sessionDir: string): PlayerLogFile[] {
     return Files.sort((a, b) => CompareText(a.name, b.name));
 }
 
+/** The largest metadata.json or manifest the list reads for a session's details. */
+const DETAILS_FILE_MAX_BYTES = 1024 * 1024;
+const PLAYER_NOTE_MAX = 1000;
+
+/** A small JSON object file of a session folder, or undefined (missing, a link, too large, not an object). */
+function ReadJsonObject(file: string): Record<string, unknown> | undefined {
+    const Stat = LStatOrUndefined(file);
+    if (Stat === undefined || !Stat.isFile() || Stat.size > DETAILS_FILE_MAX_BYTES) return undefined;
+    try {
+        const Value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+        return Value !== null && typeof Value === "object" && !Array.isArray(Value) ? Value as Record<string, unknown> : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function TextField(value: unknown, max = 200): string | undefined {
+    if (typeof value !== "string") return undefined;
+    const Clean = value.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, "").trim();
+    return Clean === "" ? undefined : Clean.slice(0, max);
+}
+
+function TimeField(value: unknown): string | undefined {
+    const Text = TextField(value, 40);
+    return Text !== undefined && Number.isFinite(Date.parse(Text)) ? Text : undefined;
+}
+
+function CountField(value: unknown): number | undefined {
+    return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xFFFFFFFF ? value : undefined;
+}
+
+/** The launcher's short code for an upload id: its first 8 letters or digits, upper case, as `XXXX-XXXX` (log_upload.rs upload_reference). */
+export function UploadReferenceOf(launchSessionId: string): string {
+    const Compact = launchSessionId.replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toUpperCase();
+    return Compact.length <= 4 ? Compact : `${Compact.slice(0, 4)}-${Compact.slice(4)}`;
+}
+
+/** [2026-11-08] The session's details from the upload's own files (never trusted for anything but display). */
+export function DetailsOf(sessionDir: string, launchSessionId: string): PlayerLogSessionDetails {
+    const Metadata = ReadJsonObject(path.join(sessionDir, "metadata.json")) ?? {};
+    const Manifest = ReadJsonObject(path.join(sessionDir, "upload-manifest.json")) ?? {};
+    const Kind = TextField(Manifest.uploadKind) ?? TextField(Metadata.uploadKind);
+    const Selection = TextField(Manifest.selection);
+    const Details: PlayerLogSessionDetails = {
+        reference: UploadReferenceOf(launchSessionId),
+        playedAt: TimeField(Manifest.sessionStartedAt) ?? TimeField(Metadata.startedAt),
+        endedAt: TimeField(Manifest.sessionExitedAt) ?? TimeField(Metadata.exitedAt),
+        exitCode: CountField(Manifest.sessionExitCode) ?? CountField(Metadata.exitCode),
+        channel: TextField(Metadata.channel, 40),
+        serverName: TextField(Metadata.serverName, 80),
+        realmName: TextField(Metadata.realmName, 40),
+        launcherVersion: TextField(Manifest.launcherVersion, 40) ?? TextField(Metadata.launcherVersion, 40),
+        runtimeVersion: TextField(Metadata.runtimeVersion, 40),
+        uploadKind: Kind === "play" || Kind === "host" ? Kind : undefined,
+        selection: Selection === "latest" || Selection === "older" ? Selection : undefined,
+        newerSessions: CountField(Manifest.newerSessions),
+        note: typeof Manifest.playerNote === "string" ? Manifest.playerNote.trim().slice(0, PLAYER_NOTE_MAX) || undefined : undefined,
+        sendCount: CountField(Manifest.sendCount),
+        gameRunning: typeof Manifest.gameRunning === "boolean" ? Manifest.gameRunning : undefined,
+    };
+    for (const Key of Object.keys(Details) as (keyof PlayerLogSessionDetails)[]) {
+        if (Details[Key] === undefined) delete Details[Key];
+    }
+    return Details;
+}
+
 function SummaryOf(session: UploadedLogSession, uploadedMs: number): PlayerLogSession {
     const Files = FilesOf(session.dir);
     return {
@@ -98,6 +196,7 @@ function SummaryOf(session: UploadedLogSession, uploadedMs: number): PlayerLogSe
         uploadedAt: new Date(uploadedMs).toISOString(),
         files: Files,
         totalBytes: Files.reduce((sum, file) => sum + file.size, 0),
+        details: DetailsOf(session.dir, session.sessionId),
     };
 }
 
@@ -147,7 +246,7 @@ function LocateSession(root: string, userId: string, launchSessionId: string): {
 export function ReadPlayerLogFile(root: string, userId: string, launchSessionId: string, fileName: string): PlayerLogFileBytes | PlayerLogRefusal {
     if (!isSafeSegment(fileName)) return Refuse(400, "PLAYER_LOG_PATH", "The file name is not a valid file name.");
     if (!isAllowedLauncherLogFileName(fileName)) {
-        return Refuse(400, "PLAYER_LOG_NAME_REFUSED", "Only the launcher's log files can be read (metadata.json, launcher.log, runtime logs).");
+        return Refuse(400, "PLAYER_LOG_NAME_REFUSED", "Only the files a launcher uploads can be read (its logs, the game's logs and settings, the manifest).");
     }
     const Located = LocateSession(root, userId, launchSessionId);
     if (!Located.ok) return Located;
@@ -162,7 +261,8 @@ export function ReadPlayerLogFile(root: string, userId: string, launchSessionId:
         return Refuse(404, "PLAYER_LOG_NOT_FOUND", "No such file in that session.");
     }
     if (Bytes.length > PLAYER_LOG_FILE_MAX_BYTES) return Refuse(413, "PLAYER_LOG_TOO_LARGE", "That file is larger than the admin view serves.");
-    return { ok: true, name: fileName, contentType: fileName === "metadata.json" ? JSON_TYPE : TEXT_TYPE, bytes: Bytes };
+    // [2026-10-17] metadata.json and the upload's manifest are JSON; the logs and settings files are text.
+    return { ok: true, name: fileName, contentType: fileName.endsWith(".json") ? JSON_TYPE : TEXT_TYPE, bytes: Bytes };
 }
 
 /** Removes one uploaded session folder and returns what it held (for the audit record). The folder is never followed through a link. */

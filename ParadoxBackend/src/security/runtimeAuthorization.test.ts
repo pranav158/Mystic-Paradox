@@ -18,7 +18,12 @@ import {
     AssertRuntimeHashApproved,
     ExpectedRuntimeChannel,
     ParseRuntimeChannel,
-    RuntimeManifestPath
+    RememberRuntimeChannelChoice,
+    RuntimeChannelForAccount,
+    RuntimeChannelSwitchable,
+    RuntimeManifestPath,
+    TestChannelAccounts,
+    TestRuntimeChannel
 } from "./runtimeAuthorization";
 
 const HASH_A = "a".repeat(64);
@@ -77,6 +82,53 @@ test("[2026-10-16, owner] the tester role changes no channel: a tester is on sta
     assert.doesNotThrow(() => AssertRuntimeChannelMatchesAccount("stable", ["player", "tester"]));
     expectLauncherError(() => AssertRuntimeChannelMatchesAccount("beta", ["player", "tester"]), "AUTH_CHANNEL_MISMATCH");
     expectLauncherError(() => AssertRuntimeChannelMatchesAccount("dev", ["player", "tester"]), "AUTH_CHANNEL_MISMATCH");
+});
+
+// [2026-10-17] The test channel: listed accounts play on it, everyone else on stable; the list is read defensively.
+test("a listed test account gets the test channel (dev by default, beta when named); everyone else stays on stable", () => {
+    const env = { MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS: " acc-1 , acc_2,,bad id,acc-3/x" } as NodeJS.ProcessEnv;
+    assert.deepEqual([...TestChannelAccounts(env)], ["acc-1", "acc_2"], "only well-formed ids are read");
+    assert.equal(TestRuntimeChannel(env), "dev");
+    assert.equal(RuntimeChannelForAccount("acc-1", env), "dev");
+    assert.equal(RuntimeChannelForAccount("acc-9", env), "stable");
+    assert.equal(RuntimeChannelForAccount(undefined, env), "stable");
+    assert.equal(RuntimeChannelForAccount("acc-1", { ...env, MYSTICPARADOX_TEST_CHANNEL: "beta" }), "beta");
+    assert.equal(RuntimeChannelForAccount("acc-1", { ...env, MYSTICPARADOX_TEST_CHANNEL: "stable" }), "dev", "never stable");
+    assert.equal(RuntimeChannelForAccount("acc-1", {} as NodeJS.ProcessEnv), "stable", "unset: nobody is moved");
+    const many = Array.from({ length: 25 }, (_, index) => `acc-${index}`).join(",");
+    assert.equal(TestChannelAccounts({ MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS: many } as NodeJS.ProcessEnv).size, 20, "at most 20");
+});
+
+test("the ticket's channel check follows the account: a test account must ask for its test channel, others for stable", () => {
+    const env = { MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS: "acc-1" } as NodeJS.ProcessEnv;
+    assert.equal(ExpectedRuntimeChannel(["player"], "acc-1", env), "dev");
+    assert.doesNotThrow(() => AssertRuntimeChannelMatchesAccount("dev", ["player"], "acc-1", env));
+    expectLauncherError(() => AssertRuntimeChannelMatchesAccount("stable", ["player"], "acc-1", env), "AUTH_CHANNEL_MISMATCH");
+    expectLauncherError(() => AssertRuntimeChannelMatchesAccount("dev", ["player", "admin"], "acc-2", env), "AUTH_CHANNEL_MISMATCH");
+    assert.doesNotThrow(() => AssertRuntimeChannelMatchesAccount("stable", ["player"], "acc-2", env));
+});
+
+// [2026-10-17] The launcher's channel switch: a listed account that chose stable plays stable everywhere; nobody else can choose.
+test("a test account's stable choice moves it to stable for every reader; an unlisted account's choice is never read", () => {
+    const env = { MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS: "acc-1" } as NodeJS.ProcessEnv;
+    try {
+        assert.equal(RuntimeChannelSwitchable("acc-1", env), true);
+        assert.equal(RuntimeChannelSwitchable("acc-2", env), false);
+        RememberRuntimeChannelChoice("acc-1", "stable");
+        assert.equal(RuntimeChannelForAccount("acc-1", env), "stable");
+        assert.doesNotThrow(() => AssertRuntimeChannelMatchesAccount("stable", ["player"], "acc-1", env));
+        expectLauncherError(() => AssertRuntimeChannelMatchesAccount("dev", ["player"], "acc-1", env), "AUTH_CHANNEL_MISMATCH");
+        RememberRuntimeChannelChoice("acc-1", "test");
+        assert.equal(RuntimeChannelForAccount("acc-1", env), "dev");
+        assert.equal(RuntimeChannelForAccount("acc-1", { ...env, MYSTICPARADOX_TEST_CHANNEL: "beta" }), "beta");
+        RememberRuntimeChannelChoice("acc-2", "test");
+        assert.equal(RuntimeChannelForAccount("acc-2", env), "stable", "not listed: the stored choice does not count");
+        RememberRuntimeChannelChoice("acc-1", "stable");
+        assert.equal(RuntimeChannelForAccount("acc-1", {} as NodeJS.ProcessEnv), "stable", "taken off the list: stable");
+    } finally {
+        RememberRuntimeChannelChoice("acc-1", undefined);
+        RememberRuntimeChannelChoice("acc-2", undefined);
+    }
 });
 
 test("approved runtime hash is accepted from the channel manifest", () => {

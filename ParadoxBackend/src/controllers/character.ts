@@ -14,6 +14,7 @@ import { GetRepositories, GetUnitOfWork } from "../persistence";
 import { GetUsernameForUserId } from "./login";
 import { logger } from "../logger";
 import { SeedNewAccountAtomically } from "./starterManifest";
+import { RedeemLanternQuests } from "./lanternQuests";
 
 const TARGET_CHANGELIST = process.env.TARGET_CHANGELIST;
 
@@ -73,23 +74,28 @@ function IsJourneyNodeUnlocked(Node: any): boolean {
     return Node?.node_status === 1 || Node?.node_status === 2;
 }
 
-async function IsDojoUnlockedForUser(UserId: string): Promise<boolean> {
+// [2026-11-08] The player's Slayer's Path map, read once per character answer (the Dojo series and the lantern quests both
+// depend on it). An unreadable map counts as empty.
+async function ReadJourneyNodesForUser(UserId: string): Promise<Record<string, any>> {
     try {
         const Journey = await GetRepositories().playerJourney.findByUserId(UserId);
-        if(Journey == undefined) return false;
-
+        if(Journey == undefined) return {};
         const Nodes = JSON.parse(Journey.nodes || "{}");
-        if(IsJourneyNodeUnlocked(Nodes?.Dojo)) return true;
-
-        // Preserve compatibility with captures where the map key differs but node_id is authoritative.
-        return Object.values(Nodes ?? {}).some((Node: any) =>
-            Node?.node_id === "Dojo" && IsJourneyNodeUnlocked(Node)
-        );
+        return Nodes && typeof Nodes === "object" && !Array.isArray(Nodes) ? Nodes : {};
     }
     catch(err){
         logger.warn(`[dojo-reconcile] Unable to read Player Journey for userId ${UserId}: ${String(err)}`);
-        return false;
+        return {};
     }
+}
+
+function IsDojoUnlockedIn(Nodes: Record<string, any>): boolean {
+    if(IsJourneyNodeUnlocked(Nodes?.Dojo)) return true;
+
+    // Preserve compatibility with captures where the map key differs but node_id is authoritative.
+    return Object.values(Nodes ?? {}).some((Node: any) =>
+        Node?.node_id === "Dojo" && IsJourneyNodeUnlocked(Node)
+    );
 }
 
 function EnsureLegacyDojoSeries(CharacterDataToNormalize: string, DojoUnlocked: boolean){
@@ -373,13 +379,18 @@ export async function IsFreshOnboarding(userId: string): Promise<boolean> {
     return true;
 }
 
-function TransformDbCharacterToWireCharacter(DbCharacter: any, DojoUnlocked: boolean = false){
-    const Reconciled = EnsureLegacyDojoSeries(DbCharacter.data, DojoUnlocked);
+function TransformDbCharacterToWireCharacter(DbCharacter: any, JourneyNodes: Record<string, any> = {}){
+    const Reconciled = EnsureLegacyDojoSeries(DbCharacter.data, IsDojoUnlockedIn(JourneyNodes));
+    // [2026-11-08] A behemoth lantern whose node is unlocked also needs its legacy quest Redeemed to be crafted (lanternQuests.ts).
+    const Lanterns = RedeemLanternQuests(Reconciled.data, JourneyNodes);
+    if(Lanterns.redeemed.length > 0){
+        logger.info(`[LanternQuests] user=${DbCharacter.userId} character=${DbCharacter.characterId} shown Redeemed (node unlocked): ${Lanterns.redeemed.join(", ")}`);
+    }
     return {
         accountId: DbCharacter.userId,
         catalogDaoId: null,
         createdDate: DbCharacter.createdDate,
-        data: Reconciled.data,
+        data: Lanterns.data,
         id: DbCharacter.characterId,
         lastModifiedDate: DbCharacter.lastModifiedDate,
         name: DbCharacter.name,
@@ -398,9 +409,9 @@ export async function GetCharactersForUid(userId: string){
         CharactersFromDb = await GetRepositories().characters.findManyByUserId(userId);
     }
 
-    const DojoUnlocked = await IsDojoUnlockedForUser(userId);
+    const JourneyNodes = await ReadJourneyNodesForUser(userId);
     return CharactersFromDb.map((DbCharacter) =>
-        TransformDbCharacterToWireCharacter(DbCharacter, DojoUnlocked)
+        TransformDbCharacterToWireCharacter(DbCharacter, JourneyNodes)
     );
 }
 
@@ -455,6 +466,11 @@ export async function CreateCharacterForUid(userId: string, characterName: strin
 
         return Character;
     });
+
+    // [2026-10-27] The account's first character: the starter pack (when it is on, once per account) and any pack waiting for it
+    // (a fresh start's compensation, a staff grant) are given now, before the game reads this character's inventory. Never throws.
+    // Loaded on use (the pack module reads the admin controllers).
+    await (require("./adminPacks") as typeof import("./adminPacks")).GetPackDeliveries().onCharacterCreated(userId);
 
     return TransformDbCharacterToWireCharacter(NewCharacter);
 }
@@ -571,6 +587,5 @@ export async function GetCharacterWithUid(CharacterId: string, UserId: string){
         return undefined;
     }
 
-    const DojoUnlocked = await IsDojoUnlockedForUser(UserId);
-    return TransformDbCharacterToWireCharacter(Character, DojoUnlocked);
+    return TransformDbCharacterToWireCharacter(Character, await ReadJourneyNodesForUser(UserId));
 }

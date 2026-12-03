@@ -33,6 +33,15 @@
  * proven by evidence - real reports carry at most 9 new completions on 1.14.7 (49 in any report ever), per-objective
  * completed_count 0-2 and a largest value of 1,186,502; the 1,614 stored rows of the live database hold only
  * MasteryObjective_ (629 distinct ids, all matching the id grammar below) and AchievementObjective_ ids.
+ *
+ * [2026-10-26] A mastery card's XP bars are the exception to "each field only rises" (MasteryXpBarCheck): their value is the
+ * progress inside the current bar and their completed_count the bar's level. When a bar fills, the game
+ * (UMasteryCard::InternalGrantMasteryCardXP, FUN_141a153f0) adds a level, keeps the remainder as the value and pays the card's
+ * reward when the new level is above the one it loaded (a maxed card's prestige bar pays a CONTAINER_CORE_SILVER_CELLCORE).
+ * Merged field by field, the remainder was never stored (the bar stayed full) and the host count clamp sent level 11 back to 10,
+ * so every next fight paid again: 677 cores in 3.5 days on the live server, one account 166 over ~182 kills, each grant followed
+ * by "[HostWrite] limited ... _PrestigeXP count 11->10". A bar's state is now one pair ordered by level, then value, and its
+ * level is not clamped.
  */
 
 import { logger } from "../logger";
@@ -76,9 +85,19 @@ export function MasteryCardTrackFor(objectiveId: string): string | null | undefi
 
 export interface StoredObjectiveState { value: number; completedCount: number }
 
+/** [2026-10-26] The later of two states of a card XP bar: the higher level, or at the same level the higher value. */
+export function LaterXpBarState(stored: StoredObjectiveState | undefined, reported: StoredObjectiveState): StoredObjectiveState {
+    if (stored === undefined || reported.completedCount > stored.completedCount
+        || (reported.completedCount === stored.completedCount && reported.value > stored.value)) {
+        return { value: reported.value, completedCount: reported.completedCount };
+    }
+    return { value: stored.value, completedCount: stored.completedCount };
+}
+
 export interface MasteryPlan {
-    objectives: { objectiveId: string; value: number; completedCount: number }[];   // reported state, duplicates merged
-    merged: Map<string, StoredObjectiveState>;                                        // max(stored, reported), for the response
+    // Reported state, duplicates merged; `xpBar` marks a card XP bar, which the store merges by level, then value.
+    objectives: { objectiveId: string; value: number; completedCount: number; xpBar?: true }[];
+    merged: Map<string, StoredObjectiveState>;          // max(stored, reported) (an XP bar: the later state), for the response
     newlyCompleted: string[];
     credits: Record<string, number>;
     claimed: Record<string, number>;
@@ -100,7 +119,8 @@ export interface MasteryHostLimits {
     /** New completions credited per report. The extra ones are ignored: not stored, so a later report can still credit them. */
     maxNewlyCompleted: number;
     /** completed_count and value are CLAMPED, not dropped: the row still records that the objective was reached, and a
-     *  stored $max value above any real one could never be lowered by an honest report later. */
+     *  stored $max value above any real one could never be lowered by an honest report later. [2026-10-26] A card XP bar's
+     *  completed_count is its level, which grows with play, so it is not clamped (a clamped level makes the game pay again). */
     maxCompletedCount: number;
     maxValue: number;
     /** Whether a MasteryObjective_ / AchievementObjective_ id is a real objective: the id list of game-data/mastery_objectives.json
@@ -147,20 +167,61 @@ export function BuildMasteryObjectiveCheck(data: unknown): ((objectiveId: string
     return Known.size === 0 ? undefined : (objectiveId) => Known.has(objectiveId);
 }
 
+// [2026-10-26] The suffixes of the card XP-bar ids in game-data/mastery_objectives.json: 251 base bars end _XP, 250 prestige bars
+// _PrestigeXP and one _XP_Prestige (MasteryObjective_Weapon_DP_Trials_Exotic_XP_Prestige); no other objective ends so.
+const MASTERY_XP_BAR_ID_SUFFIX = /(?:_XP|_PrestigeXP|_XP_Prestige)$/;
+
+/** The grammar fallback for "is this a card XP bar": a mastery id of the known shape with an XP-bar suffix. */
+export function IsMasteryXpBarIdShape(objectiveId: string): boolean {
+    return objectiveId.startsWith("MasteryObjective_") && IsMasteryObjectiveIdShape(objectiveId) && MASTERY_XP_BAR_ID_SUFFIX.test(objectiveId);
+}
+
+/** Pure: the card XP-bar ids of the parsed game-data file (each card's baseXpObjectiveId and prestigeXpObjectiveId), undefined
+ *  when it names none. */
+export function BuildMasteryXpBarCheck(data: unknown): ((objectiveId: string) => boolean) | undefined {
+    const Cards = (data as { cards?: unknown } | null | undefined)?.cards;
+    if (!Array.isArray(Cards)) return undefined;
+    const Bars = new Set<string>();
+    for (const Card of Cards) {
+        for (const Id of [(Card as any)?.baseXpObjectiveId, (Card as any)?.prestigeXpObjectiveId]) {
+            if (typeof Id === "string" && Id.length > 0) Bars.add(Id);
+        }
+    }
+    return Bars.size === 0 ? undefined : (objectiveId) => Bars.has(objectiveId);
+}
+
+let MasteryDataRead = false;
+let MasteryData: unknown;
+
+// game-data/mastery_objectives.json, read once per process; undefined when it is missing or unreadable (one warning: a report
+// must not stop working over the file).
+function MasteryObjectivesData(): unknown {
+    if (MasteryDataRead) return MasteryData;
+    MasteryDataRead = true;
+    try {
+        MasteryData = tryLoadGameData("mastery_objectives.json");
+    } catch (error) {
+        logger.warn(`[MasteryMon] game-data/mastery_objectives.json is unreadable (${error instanceof Error ? error.message : String(error)}); mastery reports use the id grammar`);
+    }
+    return MasteryData;
+}
+
 let LoadedObjectiveCheck: ((objectiveId: string) => boolean) | undefined;
 
-// game-data/mastery_objectives.json when it loads (read once per process), else the id grammar. A file that exists but cannot
-// be read or holds no ids falls back too, with one warning: a host's report must not stop working over the file.
+// game-data/mastery_objectives.json when it loads, else the id grammar. A file that holds no ids falls back too.
 function KnownObjectiveCheck(): (objectiveId: string) => boolean {
     if (LoadedObjectiveCheck !== undefined) return LoadedObjectiveCheck;
-    let Check: ((objectiveId: string) => boolean) | undefined;
-    try {
-        Check = BuildMasteryObjectiveCheck(tryLoadGameData("mastery_objectives.json"));
-    } catch (error) {
-        logger.warn(`[MasteryMon] game-data/mastery_objectives.json is unreadable (${error instanceof Error ? error.message : String(error)}); host mastery reports use the id grammar`);
-    }
+    const Check = BuildMasteryObjectiveCheck(MasteryObjectivesData());
     logger.info(`[MasteryMon] host objective ids are checked against ${Check !== undefined ? "game-data/mastery_objectives.json" : "the id grammar (no game-data/mastery_objectives.json)"}`);
     return LoadedObjectiveCheck = Check ?? IsMasteryObjectiveIdShape;
+}
+
+let LoadedXpBarCheck: ((objectiveId: string) => boolean) | undefined;
+
+/** [2026-10-26] Whether an objective is a card XP bar: the cards of game-data/mastery_objectives.json, else the id suffix. */
+export function MasteryXpBarCheck(): (objectiveId: string) => boolean {
+    if (LoadedXpBarCheck !== undefined) return LoadedXpBarCheck;
+    return LoadedXpBarCheck = BuildMasteryXpBarCheck(MasteryObjectivesData()) ?? IsMasteryXpBarIdShape;
 }
 
 // A mastery track's rank-sum from the progression config (MasteryTrack_PlayerLevel 1111, _Behemoth 411, each weapon 115).
@@ -190,15 +251,22 @@ export function HostMasteryLimits(overrides: Partial<MasteryHostLimits> = {}): M
  * Pure: what this report changes, given the stored state of its objectives. The body is already validated.
  * With `limits` (a player-hosted server's report) rows with an unknown id are dropped, values and counts are clamped, at most
  * limits.maxNewlyCompleted new completions are applied and credit stops at the track's total; without them the plan is the
- * dedicated server's, exactly as it was.
+ * dedicated server's, exactly as it was. [2026-10-26] Card XP bars (`isXpBar`) merge by level, then value, host or dedicated.
  */
-export function PlanMasteryReport(body: any, stored: Map<string, StoredObjectiveState>, limits?: MasteryHostLimits): MasteryPlan {
+export function PlanMasteryReport(
+    body: any,
+    stored: Map<string, StoredObjectiveState>,
+    limits?: MasteryHostLimits,
+    isXpBar: (objectiveId: string) => boolean = MasteryXpBarCheck()
+): MasteryPlan {
     const Reported = new Map<string, StoredObjectiveState>();
+    const Bars = new Set<string>();
     const Ignored: MasteryPlan["ignored"] = [];
     const IgnoredIds = new Set<string>();
     const Clamped: string[] = [];
     for (const Objective of Array.isArray(body?.objectives) ? body.objectives : []) {
         const Id = String(Objective.objective_id);
+        const IsBar = isXpBar(Id);
         let Value = Math.floor(Number(Objective.value ?? 0));
         let Count = Math.floor(Number(Objective.completed_count ?? 0));
         if (limits !== undefined) {
@@ -214,12 +282,17 @@ export function PlanMasteryReport(body: any, stored: Map<string, StoredObjective
                 Clamped.push(`${Id} value ${Value}->${limits.maxValue}`);
                 Value = limits.maxValue;
             }
-            if (Count > limits.maxCompletedCount) {
+            if (Count > limits.maxCompletedCount && !IsBar) {
                 Clamped.push(`${Id} count ${Count}->${limits.maxCompletedCount}`);
                 Count = limits.maxCompletedCount;
             }
         }
         const Previous = Reported.get(Id);
+        if (IsBar) {
+            Bars.add(Id);
+            Reported.set(Id, LaterXpBarState(Previous, { value: Value, completedCount: Count }));
+            continue;
+        }
         Reported.set(Id, {
             value: Math.max(Previous?.value ?? 0, Value),
             completedCount: Math.max(Previous?.completedCount ?? 0, Count),
@@ -251,7 +324,7 @@ export function PlanMasteryReport(body: any, stored: Map<string, StoredObjective
             if (Before !== undefined) Merged.set(Id, { value: Before.value, completedCount: Before.completedCount });
             continue;
         }
-        Merged.set(Id, {
+        Merged.set(Id, Bars.has(Id) ? LaterXpBarState(Before, State) : {
             value: Math.max(Before?.value ?? 0, State.value),
             completedCount: Math.max(Before?.completedCount ?? 0, State.completedCount),
         });
@@ -285,7 +358,8 @@ export function PlanMasteryReport(body: any, stored: Map<string, StoredObjective
     }
 
     return {
-        objectives: [...Reported].filter(([Id]) => !Skipped.has(Id)).map(([objectiveId, State]) => ({ objectiveId, ...State })),
+        objectives: [...Reported].filter(([Id]) => !Skipped.has(Id))
+            .map(([objectiveId, State]) => ({ objectiveId, ...State, ...(Bars.has(objectiveId) ? { xpBar: true as const } : {}) })),
         merged: Merged,
         newlyCompleted: NewlyCompleted,
         credits: Credits,
@@ -313,7 +387,8 @@ function TrackRow(userId: string, progressionId: string, Row: ProgressionTrackRe
 /**
  * Applies a game server's report and returns the response payload the game parses (handler 0x140E70990):
  * { progress_tracks: [track rows], objectives: [GET /progression/objectives element rows] }. The objectives in the
- * response overwrite the server's cache, so they carry max(stored, reported) and never less than was reported.
+ * response overwrite the server's cache, so they carry max(stored, reported) and never less than was reported (a card XP
+ * bar: the later of the two states, so a bar that just paid its reward is not handed back full).
  */
 export async function ApplyMasteryReport(
     userId: string,

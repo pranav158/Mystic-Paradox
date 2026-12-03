@@ -6,7 +6,9 @@ import { HasLauncherAuth } from "../middleware/HasLauncherAuth";
 import { GetRepositories } from "../persistence";
 import { LauncherApiError, SendLauncherError } from "../security/launcherErrors";
 import { IsRateLimited } from "../security/rateLimit";
+import { RuntimeChannelForAccount } from "../security/runtimeAuthorization";
 import { GetP2PExtension } from "../extensions/p2p";
+import { GameFilesEnvelope } from "../config/gameFiles";
 
 // Release files are deliberately outside the source tree in production. Set
 // LAUNCHER_UPDATE_ROOT to the directory populated by the release scripts.
@@ -317,6 +319,25 @@ export function ReadPublishedGuardArtifacts(channel: string, platform = "windows
     } catch { return undefined; }
 }
 
+/**
+ * [2026-10-22] The download links of a served runtime manifest, on this server's own public address (UPDATE_PUBLIC_BASE_URL). The
+ * stored links name the host that published them (the main server), and the launcher downloads only from the host it reads the
+ * feed from, so the test server's launchers were refused every runtime file ("Extra file URL is not an approved HTTPS endpoint").
+ * The links are not signed (each file's own signature is), so they are rebuilt here from the route, as the publish wrote them.
+ */
+export function WithPublicRuntimeUrls(manifest: any, target: string, channel: string, platform: string, publicBaseUrl = UPDATE_PUBLIC_BASE_URL): any {
+    if (!manifest || typeof manifest !== "object") return manifest;
+    const base = `${publicBaseUrl}/launcher/v1/runtime/${encodeURIComponent(target)}/${encodeURIComponent(channel)}/${platform}`;
+    return {
+        ...manifest,
+        ...(typeof manifest.url === "string" ? { url: `${base}/download` } : {}),
+        ...(Array.isArray(manifest.extraFiles) ? {
+            extraFiles: manifest.extraFiles.map((extra: any) => extra && typeof extra.name === "string" && typeof extra.url === "string"
+                ? { ...extra, url: `${base}/extra/${encodeURIComponent(extra.name)}` } : extra),
+        } : {}),
+    };
+}
+
 function serveRuntimeManifest(target: string, channel: string, platform: string, res: Response): void {
     try {
         // Global kill-switch: when runtime serving is disabled, report "no update"
@@ -332,13 +353,54 @@ function serveRuntimeManifest(target: string, channel: string, platform: string,
             return;
         }
         res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-        res.json(manifest);
+        res.json(WithPublicRuntimeUrls(manifest, target, channel, platform));
     } catch {
         res.sendStatus(400);
     }
 }
 
-function serveRuntimeDownload(target: string, channel: string, platform: string, res: Response): void {
+/**
+ * [2026-11-01] One `Range: bytes=<start>-[<end>]` request header against a file of `size` bytes: the bytes to send, "unsatisfiable"
+ * for a start at or past the end, or undefined for no header or anything else (several ranges, a suffix range), which gets the
+ * whole file.
+ */
+export function ParseByteRange(header: string | undefined, size: number): { start: number; end: number } | "unsatisfiable" | undefined {
+    const match = /^bytes=(\d+)-(\d*)$/.exec((header ?? "").trim());
+    if (!match) return undefined;
+    const start = Number(match[1]);
+    const end = match[2] === "" ? size - 1 : Math.min(Number(match[2]), size - 1);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return undefined;
+    if (start >= size) return "unsatisfiable";
+    return end < start ? undefined : { start, end };
+}
+
+/**
+ * [2026-11-01] A feed file, whole or from a byte range. A launcher resumes a download that stopped (a slow link, or the player closed
+ * it) with `Range: bytes=<what it has>-` and gets 206 with the rest.
+ */
+export function SendFeedFile(req: Request, res: Response, artifact: string): void {
+    const size = fs.statSync(artifact).size;
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    const range = ParseByteRange(req.header("range"), size);
+    if (range === "unsatisfiable") {
+        res.setHeader("Content-Range", `bytes */${size}`);
+        res.status(416).end();
+        return;
+    }
+    if (range) {
+        res.status(206);
+        res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
+        res.setHeader("Content-Length", range.end - range.start + 1);
+        fs.createReadStream(artifact, { start: range.start, end: range.end }).pipe(res);
+        return;
+    }
+    res.setHeader("Content-Length", size);
+    fs.createReadStream(artifact).pipe(res);
+}
+
+function serveRuntimeDownload(target: string, channel: string, platform: string, req: Request, res: Response): void {
     try {
         const safeTarget = segment(target, "target");
         const safeChannel = segment(channel, "channel");
@@ -355,10 +417,7 @@ function serveRuntimeDownload(target: string, channel: string, platform: string,
             res.sendStatus(404);
             return;
         }
-        res.setHeader("Content-Type", "application/octet-stream");
-        res.setHeader("Content-Length", fs.statSync(artifact).size);
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        fs.createReadStream(artifact).pipe(res);
+        SendFeedFile(req, res, artifact);
     } catch {
         res.sendStatus(400);
     }
@@ -382,9 +441,10 @@ async function isNonStableChannelAllowed(req: Request, res: Response): Promise<b
     if (!authorized) return false; // HasLauncherAuth already sent the error response.
 
     // [2026-10-16, owner] The tester role no longer opens a non-stable feed (security/testerFeatures.ts); only an admin account may.
+    // [2026-10-17] And a test account its own test channel (RuntimeChannelForAccount).
     const AuthData = (req as any).LauncherAuthData;
     const Account = await GetRepositories().launcherAccounts.findByUserId(AuthData.userId);
-    if (!Account || !Account.roles.includes("admin")) {
+    if (!Account || (!Account.roles.includes("admin") && RuntimeChannelForAccount(Account.userId) !== channel)) {
         SendLauncherError(res, new LauncherApiError("AUTH_CHANNEL_MISMATCH", "Your account currently requires the stable runtime channel."));
         return false;
     }
@@ -407,19 +467,29 @@ launcherUpdatesRouter.get("/launcher/v1/runtime/:target/:channel/:platform/downl
     if (rejectIfRateLimited(req, res, "update-download")) return;
     if (!RUNTIME_TARGETS.has(req.params.target)) { res.sendStatus(400); return; }
     if (!(await isNonStableChannelAllowed(req, res))) return;
-    serveRuntimeDownload(req.params.target, req.params.channel, req.params.platform, res);
+    serveRuntimeDownload(req.params.target, req.params.channel, req.params.platform, req, res);
 });
 
 launcherUpdatesRouter.get("/launcher/v1/runtime/:channel/:platform/download", async (req, res) => {
     if (rejectIfRateLimited(req, res, "update-download")) return;
     if (!(await isNonStableChannelAllowed(req, res))) return;
-    serveRuntimeDownload("client", req.params.channel, req.params.platform, res);
+    serveRuntimeDownload("client", req.params.channel, req.params.platform, req, res);
 });
 
 // Complete runtime-set attestation manifest. The publisher signs the raw JSON payload offline
 // and uploads only this envelope; the Metagame server never has access to a release private key.
 // The sequence is strictly increasing per channel/platform and every accepted version is kept
 // immutable so clients can retain an anti-rollback floor.
+// [2026-10-20] The signed list of a clean game install (config/gameFiles.ts). Unauthenticated like the runtime feed; the launcher
+// verifies the signature with its Guard keys.
+launcherUpdatesRouter.get("/launcher/v1/game-files/:platform", (req, res) => {
+    if (rejectIfRateLimited(req, res, "update-download")) return;
+    const Envelope = GameFilesEnvelope(String(req.params.platform));
+    if (!Envelope) { res.sendStatus(404); return; }
+    res.setHeader("Cache-Control", "no-cache");
+    res.json(Envelope);
+});
+
 launcherUpdatesRouter.get("/launcher/v1/guard-manifests/:channel/:platform", async (req, res) => {
     if (!(await isNonStableChannelAllowed(req, res))) return;
     try {
@@ -623,10 +693,7 @@ launcherUpdatesRouter.get("/launcher/v1/runtime/:target/:channel/:platform/extra
         if (!version || !known) { res.sendStatus(404); return; }
         const artifact = path.join(UPDATE_ROOT, "runtime", target, channel, platform, version, filename);
         if (!fs.existsSync(artifact)) { res.sendStatus(404); return; }
-        res.setHeader("Content-Type", "application/octet-stream");
-        res.setHeader("Content-Length", fs.statSync(artifact).size);
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        fs.createReadStream(artifact).pipe(res);
+        SendFeedFile(req, res, artifact);
     } catch { res.sendStatus(400); }
 });
 
@@ -669,6 +736,29 @@ export function LauncherUpdateUrlPrefixes(env: NodeJS.ProcessEnv = process.env, 
         .map((prefix) => prefix.trim())
         .filter((prefix) => prefix.startsWith("https://") && prefix.endsWith("/") && !/[?#]/.test(prefix));
     return [`${publicBaseUrl}/launcher/v1/updates/`, ...configured];
+}
+
+/**
+ * [2026-10-27] Every runtime version the feed holds for one platform: its version, channel and DLL SHA-256 (each version folder's
+ * manifest.json, client target), so a host's reported runtime hash can be named. Unreadable folders are skipped.
+ */
+export function ListPublishedRuntimeVersions(platform = "windows-x86_64"): Array<{ version: string; channel: string; sha256: string }> {
+    const out: Array<{ version: string; channel: string; sha256: string }> = [];
+    const root = path.join(UPDATE_ROOT, "runtime", "client");
+    let channels: string[] = [];
+    try { channels = fs.readdirSync(root); } catch { return out; }
+    for (const channel of channels) {
+        let versions: string[] = [];
+        try { versions = fs.readdirSync(path.join(root, channel, platform)); } catch { continue; }
+        for (const folder of versions) {
+            if (!/^\d+\.\d+\.\d+$/.test(folder)) continue;
+            try {
+                const manifest = readJson(path.join(root, channel, platform, folder, "manifest.json"));
+                if (typeof manifest?.sha256 === "string") out.push({ version: folder, channel, sha256: manifest.sha256.toLowerCase() });
+            } catch { /* skipped */ }
+        }
+    }
+    return out;
 }
 
 /** [2026-10-15] The launcher version this server offers (launcher/<target>/<arch>/latest.json), or undefined without one. */

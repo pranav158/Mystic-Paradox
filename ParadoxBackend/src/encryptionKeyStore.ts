@@ -21,7 +21,31 @@ export interface IssuedEncryptionKey {
     at: number;
     /** [2026-10-11] The account /key/generate was called by (AuthData.userId), when known. */
     accountId?: string;
+    /** [2026-10-28] When a game server first collected this key (/key/consume): the player's game reached that server. */
+    consumedAt?: number;
+    /** [2026-10-29] The candidate the key was issued for (set by issue()). */
+    candidateId?: string;
+    /** [2026-10-29] When the candidate's key was first issued, while no server has collected it (a re-issue keeps it). */
+    firstIssuedAt?: number;
 }
+
+/** [2026-10-28] When a candidate's key was issued to the player's game and, if it was, collected by a game server. */
+export interface CandidateKeyUse {
+    issuedAt: number;
+    consumedAt?: number;
+}
+
+/** [2026-10-29] A game's arrival on a server: the server collected the key of this candidate (/key/consume). */
+export interface KeyArrival {
+    candidateId: string;
+    at: number;
+}
+
+/**
+ * [2026-10-29] How long arrivals are remembered: longer than the keys (30 min), as a hub entry can stay kept while its player spends
+ * an hour in another hub, and the question "did the game leave this entry for another server" outlives the key.
+ */
+export const kKeyArrivalMemoryMs = 24 * 60 * 60 * 1000;
 
 export type EncryptionKeyMatch = "candidateId" | "token" | "most-recent";
 
@@ -60,11 +84,22 @@ export class EncryptionKeyStore {
     private readonly byCandidate = new Map<string, IssuedEncryptionKey>();
     private readonly byToken = new Map<string, IssuedEncryptionKey>();
     private mostRecent: IssuedEncryptionKey | null = null;
+    /** [2026-10-29] Candidate -> the last arrival through it, and account -> its newest arrival (insertion order = age). */
+    private readonly arrivalByCandidate = new Map<string, KeyArrival & { accountId: string }>();
+    private readonly arrivalByAccount = new Map<string, KeyArrival>();
 
-    constructor(private readonly ttlMs: number = kEncryptionKeyTtlMs) {}
+    constructor(private readonly ttlMs: number = kEncryptionKeyTtlMs, private readonly arrivalMemoryMs: number = kKeyArrivalMemoryMs) {}
 
     issue(CandidateId: string, Issued: IssuedEncryptionKey): void {
-        if (CandidateId.length > 0) this.byCandidate.set(CandidateId, Issued);
+        if (CandidateId.length > 0) {
+            // [2026-10-29] A re-issue for the same candidate (the game asked again) keeps when it was first handed out unused.
+            const Previous = this.byCandidate.get(CandidateId);
+            if (Previous != undefined && Previous.consumedAt === undefined && Issued.at - Previous.at <= this.ttlMs) {
+                Issued.firstIssuedAt = Previous.firstIssuedAt ?? Previous.at;
+            }
+            Issued.candidateId = CandidateId;
+            this.byCandidate.set(CandidateId, Issued);
+        }
         const TokenKey = NormalizeEncryptionKeyToken(Issued.token);
         if (TokenKey.length > 0) this.byToken.set(TokenKey, Issued);
         this.mostRecent = Issued;
@@ -104,4 +139,58 @@ export class EncryptionKeyStore {
         }
         return { issued: null, matchedBy: "none", unknownToken: TokenKey.length > 0 };
     }
+
+    /**
+     * A consume handed this key to a game server (the first time is kept). [2026-10-29] Every consume is also the player's game arriving
+     * on that server through the key's candidate: it is remembered for the candidate and as the account's newest arrival.
+     */
+    markConsumed(Issued: IssuedEncryptionKey, Now: number): void {
+        if (Issued.consumedAt === undefined) Issued.consumedAt = Now;
+        if (Issued.candidateId == undefined || Issued.accountId == undefined) return;
+        this.pruneArrivals(Now);
+        this.arrivalByCandidate.delete(Issued.candidateId);
+        this.arrivalByCandidate.set(Issued.candidateId, { candidateId: Issued.candidateId, at: Now, accountId: Issued.accountId });
+        this.arrivalByAccount.delete(Issued.accountId);
+        this.arrivalByAccount.set(Issued.accountId, { candidateId: Issued.candidateId, at: Now });
+    }
+
+    /**
+     * The newest key issued for a candidate, while it is kept; undefined when the game never asked for one. `issuedAt` is when it was
+     * first handed out unused (a re-issue keeps it); `consumedAt` is set once any server collected a key of this candidate.
+     */
+    candidateUse(CandidateId: string, Now: number): CandidateKeyUse | undefined {
+        const Issued = CandidateId.length > 0 ? this.byCandidate.get(CandidateId) : undefined;
+        if (Issued == undefined || Now - Issued.at > this.ttlMs) return undefined;
+        const IssuedAt = Issued.firstIssuedAt ?? Issued.at;
+        const ConsumedAt = Issued.consumedAt ?? this.arrivalByCandidate.get(CandidateId)?.at;
+        return ConsumedAt === undefined ? { issuedAt: IssuedAt } : { issuedAt: IssuedAt, consumedAt: ConsumedAt };
+    }
+
+    /**
+     * [2026-10-29] When the account's game arrived through this candidate and has since arrived on another server through another one:
+     * that later arrival (the game left the candidate's server). Undefined when it never arrived through it, or this is its newest.
+     */
+    arrivedElsewhereSince(CandidateId: string, AccountId: string, Now: number): KeyArrival | undefined {
+        this.pruneArrivals(Now);
+        const Here = this.arrivalByCandidate.get(CandidateId);
+        const Newest = this.arrivalByAccount.get(AccountId);
+        if (Here == undefined || Here.accountId !== AccountId || Newest == undefined) return undefined;
+        return Newest.candidateId !== CandidateId && Newest.at >= Here.at ? Newest : undefined;
+    }
+
+    private pruneArrivals(Now: number): void {
+        for (const Arrivals of [this.arrivalByCandidate, this.arrivalByAccount] as Array<Map<string, KeyArrival>>) {
+            for (const [Id, Arrival] of Arrivals) {
+                if (Now - Arrival.at <= this.arrivalMemoryMs) break;
+                Arrivals.delete(Id);
+            }
+        }
+    }
 }
+
+/**
+ * [2026-10-28] The process's one store: /key/generate and /key/consume use it (routes/matchmaking.ts), and the realm routing reads
+ * whether a hub entry's key was ever collected, and [2026-10-29] whether its game has since arrived elsewhere
+ * (p2p/controllers/p2pRealmRouting.ts).
+ */
+export const EncryptionKeys = new EncryptionKeyStore();

@@ -9,6 +9,7 @@
 import type { Express } from "express";
 import { logger } from "../logger";
 import { CreateRealmsRouter } from "./routes/realmsLauncher";
+import { CreateRealmsAdminRouter } from "./routes/realmsAdmin";
 import { IsRealmsModuleEnabled } from "./realmsConfig";
 import { GetRealmsService, StartRealmsSweeper } from "./realmsInstance";
 
@@ -51,6 +52,8 @@ export type {
 export function MountRealmsModule(app: Express, env: NodeJS.ProcessEnv = process.env): boolean {
     if (!IsRealmsModuleEnabled(env)) return false;
     app.use("/", CreateRealmsRouter({ service: GetRealmsService() }));
+    // [2026-10-26] The manager's Discover page (listed realms, featured / hidden).
+    app.use("/", CreateRealmsAdminRouter({ service: GetRealmsService() }));
     StartRealmsSweeper();
     logger.info("[Realms] module on: /launcher/v1/realms mounted");
     return true;

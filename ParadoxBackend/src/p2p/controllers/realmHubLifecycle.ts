@@ -48,6 +48,8 @@ import { DeriveIcePeerId } from "../security/transportPeerIds";
 import { FenceP2PEmergencyStop, GetP2POperationsPolicy } from "../services/p2pOperationsPolicy";
 import { roomService } from "../../realtime/RoomService";
 
+import { GetRepositories } from "../../persistence";
+
 // [2026-10-13 realms S1] The lifecycle of a realm's Ramsgate or Training hub on the host's PC, as a P2P session of kind
 // REALM_HUB (SteamDocs/PARADOX_REALMS_HUB_DESIGN_2026_10_13.md section 4): creation by the host's launcher, the state
 // machine from HOST_OFFERED to RUNNING (the host's own route-ready admits the host locally), the lease clock the monitor runs
@@ -142,8 +144,6 @@ export async function CreateRealmHubSession(accountId: string, body: unknown, no
 
     const hostPolicy = ReadP2PHostEligibilityPolicy();
     const realmPolicy = ReadRealmHubPolicy();
-    const operations = await GetP2POperationsPolicy();
-    const guardRequired = operations.guardEnforcement === "ENFORCE" || process.env.P2P_LAUNCHER_GUARD_REQUIRED === "true";
     const repos = GetP2PRepositories();
     const presences = await repos.p2pHunts.listHostPresences([accountId], new Date(nowMs - hostPolicy.presenceMaximumAgeMs).toISOString());
     const presence = presences[0];
@@ -151,17 +151,12 @@ export async function CreateRealmHubSession(accountId: string, body: unknown, no
         throw new DetailedLauncherApiError("REALM_HOST_INELIGIBLE", "This PC has not reported in as a host (HOST_PRESENCE_MISSING).",
             { reason: "HOST_PRESENCE_MISSING" });
     }
-    // [2026-10-14 repro] Guard is not asked at a hub START: a realm host may host without playing, and then no Guard
-    // session exists yet - Guard verifies the process it protects, and the hub's process exists only after this start
-    // (design 6.4: the host role protects the hub's pid). The 14 Oct repro was refused here (HOST_GUARD_UNVERIFIED) with no
-    // game running. Guard then follows the running hub through the host presence (GUARD_REQUIRED there); realm hunts still
-    // ask for it at their start (RankRealmHost), when the hub's host-role session exists.
-    void guardRequired;
     // [2026-10-16] The memory floors are the capacity's (below), as for a realm hunt (RankRealmHost): eligibility gets none, so a host
     // short of free physical memory is no longer REALM_HOST_INELIGIBLE.
-    const ineligible = RealmHostIneligibilityReason(presence, hostPolicy, { minimumFreeMemoryMiB: 0, minimumCommitHeadroomMiB: 0 }, false, nowMs);
+    const ineligible = RealmHostIneligibilityReason(presence, hostPolicy, { minimumFreeMemoryMiB: 0, minimumCommitHeadroomMiB: 0 }, true, nowMs);
     if (ineligible != undefined) {
-        throw new DetailedLauncherApiError("REALM_HOST_INELIGIBLE", `This PC cannot host the realm right now (${ineligible}).`, { reason: ineligible });
+        throw new DetailedLauncherApiError("REALM_HOST_INELIGIBLE", `This PC cannot host the realm right now (${ineligible}).`,
+            { reason: ineligible });
     }
     const capacityInput = {
         activeServers: await repos.p2pHunts.countActiveRealmServers(realm.realmId),
@@ -590,15 +585,37 @@ export async function TickRealmHub(hub: P2PHuntSessionRecord, nowMs: number, inp
 
 const LEAVE_REASON: Record<"KICK" | "BAN" | "LEAVE", string> = { KICK: "KICKED", BAN: "BANNED", LEAVE: "LEFT" };
 
+/** [2026-10-21] What a kicked or banned player is told (its launcher shows it; the game can show it once its runtime reads it). */
+export function RealmRemovalMessage(reason: "KICK" | "BAN", realmName?: string, reasonText?: string): string {
+    const realm = realmName !== undefined && realmName.length > 0 ? `the realm ${realmName}` : "the realm";
+    const what = reason === "BAN" ? `You were banned from ${realm}` : `You were kicked from ${realm}`;
+    return reasonText !== undefined && reasonText.length > 0 ? `${what}: ${reasonText}` : `${what}.`;
+}
+
 /**
  * A member was kicked, banned or left: every live presence row of the account in the realm becomes REMOVED, the host's
  * launcher is told to re-read its peer list (it closes the link) and the member's launcher to stop its join. A ticket the
- * member still holds cannot be consumed afterwards (its presence row is no longer live).
+ * member still holds cannot be consumed afterwards (its presence row is no longer live). [2026-10-21] A kick or ban also sends
+ * the player one REALM_REMOVAL_NOTICE (the realm's name, the host's reason and the sentence to show), in a hub or not, and
+ * ([2026-10-21]) takes it out of the realm's live hunts: its unused tickets die and the
+ * host's launcher drops its link (REALM_HUNT_PEER_REMOVE). A new ticket for that hunt is refused, since it is no longer a member
+ * (IssueSelfAdmissionTicket). A leave changes no hunt: the player only left the realm's list.
  */
-export async function RemoveRealmMemberFromHubs(realmId: string, accountId: string, reason: "KICK" | "BAN" | "LEAVE"): Promise<number> {
+export async function RemoveRealmMemberFromHubs(realmId: string, accountId: string, reason: "KICK" | "BAN" | "LEAVE",
+    notice: { realmName?: string; reasonText?: string; message?: string } = {}): Promise<number> {
     const now = new Date();
     const at = now.toISOString();
+    let huntHostAccountId: string | undefined;
+    if (reason !== "LEAVE") {
+        try {
+            huntHostAccountId = (await GetRealmsPort().findRealm(realmId))?.hostAccountId;
+        } catch (error) {
+            logger.warn(`[RealmHub] realm ${realmId} not read; a removed player's hunts are left alone: ${error}`);
+        }
+    }
+    let huntsLeft = 0;
     const removed = await WithP2PTransaction(async (repos, session) => {
+        huntsLeft = 0;
         const rows = await repos.realmHub.removeAccountFromRealm({ realmId, accountId, at, purgeAt: PresencePurgeAt(now.getTime()) }, session);
         const expiresAt = new Date(now.getTime() + CONTROL_MESSAGE_LIFETIME_MS).toISOString();
         for (const row of rows) {
@@ -615,10 +632,36 @@ export async function RemoveRealmMemberFromHubs(realmId: string, accountId: stri
                 createdAt: at, expiresAt
             }, session);
         }
+        if (reason !== "LEAVE") {
+            await repos.p2pHunts.enqueueControlMessage({
+                accountId, messageType: "REALM_REMOVAL_NOTICE",
+                payload: {
+                    realmId, reason: LEAVE_REASON[reason], realmName: notice.realmName ?? null, reasonText: notice.reasonText ?? null,
+                    // [2026-10-25] An operator's kick or ban says it was the server, not the realm's host (controllers/operatorKick.ts).
+                    message: notice.message ?? RealmRemovalMessage(reason, notice.realmName, notice.reasonText)
+                },
+                createdAt: at, expiresAt
+            }, session);
+        }
+        for (const hunt of huntHostAccountId === undefined ? [] : await repos.p2pHunts.listLiveRealmHunts(realmId, huntHostAccountId, session)) {
+            const participant = hunt.roster.find((entry) => entry.accountId === accountId && entry.returnedToHubAt === undefined);
+            if (participant === undefined) continue;
+            await repos.p2pHunts.revokeAdmissionTicketsForAccount(hunt.sessionId, accountId, session);
+            // [2026-10-30] Marked removed: its host writes are refused at once, not served through the departed-member grace when its
+            // link then closes (security/hubAuthorization.ts HuntRosterRowServed).
+            await repos.p2pHunts.markParticipantRemoved({ sessionId: hunt.sessionId, generation: hunt.generation, accountId, removedAt: at }, session);
+            await repos.p2pHunts.enqueueControlMessage({
+                accountId: hunt.hostAccountId, messageType: "REALM_HUNT_PEER_REMOVE", sessionId: hunt.sessionId, generation: hunt.generation,
+                payload: { sessionId: hunt.sessionId, generation: hunt.generation, accountId, peerId: participant.steamId, reason: LEAVE_REASON[reason] },
+                createdAt: at, expiresAt
+            }, session);
+            huntsLeft += 1;
+        }
         return rows;
     });
     for (const row of removed) InvalidateHubPresence(row.sessionId);
     if (removed.length > 0) logger.info(`[RealmHub] member removed from ${removed.length} hub session(s) of realm ${realmId} reason=${reason}`);
+    if (huntsLeft > 0) logger.info(`[RealmHub] removed player dropped from ${huntsLeft} live hunt(s) of realm ${realmId} reason=${reason}`);
     return removed.length;
 }
 
@@ -626,7 +669,7 @@ export async function RemoveRealmMemberFromHubs(realmId: string, accountId: stri
 export async function HandleRealmEvent(event: RealmEventLike): Promise<void> {
     switch (event.type) {
         case "MEMBER_REMOVED":
-            await RemoveRealmMemberFromHubs(event.realmId, event.accountId, event.reason);
+            await RemoveRealmMemberFromHubs(event.realmId, event.accountId, event.reason, { realmName: event.realmName, reasonText: event.reasonText });
             // [2026-10-14 realms S2, design section 7.5] The member's City chat room (the hub's) goes with the membership: a kicked,
             // banned or departed member is removed from it at once, and the chat's own rule refuses the rejoin.
             roomService.evictRealmMember(event.realmId, event.accountId);

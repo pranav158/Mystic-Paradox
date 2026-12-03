@@ -32,8 +32,26 @@ export interface ActivityHuntRecord {
     endedAt?: string;
     endReason?: string;
     result?: ActivityHuntResult;
-    /** Kill-count grants that arrived while this hunt was open (dedicated hunts). */
+    /** Kill-count grants that arrived while this hunt was open (dedicated hunts; [2026-10-26] realm hunts by the grant's session). */
     kills: number;
+    /** [2026-10-26] The players of a realm hunt (its admitted roster). */
+    partySize?: number;
+    /** [2026-10-30] A participant's own minutes in the hunt (its connections to the hunt server); absent before 30 Oct 2026. */
+    presenceMinutes?: number;
+    ttlAt: Date;
+}
+
+/**
+ * [2026-10-30] One play session of an account: from the first game touch after a gap longer
+ * than the session gap (activityRules ACTIVITY_SESSION_GAP_MS) to its last touch, with the minutes counted in it. _id:
+ * `${userId}:${startMs}`. Written by the monitor at most about once a minute while the session runs, and once more when it ends.
+ */
+export interface ActivitySessionRecord {
+    _id: string;
+    userId: string;
+    startedAt: string;
+    lastSeenAt: string;
+    minutes: number;
     ttlAt: Date;
 }
 
@@ -82,9 +100,10 @@ export interface ActivityDailyKey {
 export interface ActivityRepository {
     /**
      * Adds `increments` (dotted paths to numbers) to one day's row, creating it when absent, and returns the row as it is after
-     * this write. The monitor calls it from a batch, never once per request.
+     * this write. The monitor calls it from a batch, never once per request. [2026-10-26] `lastPlayedAt` (ISO): the newest game touch
+     * in the batch; the row keeps the later of it and its own (`lastPlayedAt`, the Players page's "Last played").
      */
-    addToDaily(key: ActivityDailyKey, increments: Record<string, number>, ttlAt: Date): Promise<Record<string, any>>;
+    addToDaily(key: ActivityDailyKey, increments: Record<string, number>, ttlAt: Date, lastPlayedAt?: string): Promise<Record<string, any>>;
     /** The account's rows from `fromDay` to `toDay` (both inclusive), oldest first. */
     findDailyRows(userId: string, fromDay: string, toDay: string, limit: number): Promise<Record<string, any>[]>;
     /** Every account's rows in the range, oldest first, at most `limit` (the admin overview). */
@@ -106,6 +125,15 @@ export interface ActivityRepository {
     addHuntKills(id: string, kills: number): Promise<void>;
     /** The account's hunt rows, newest first. */
     findHuntsForAccount(userId: string, limit: number): Promise<ActivityHuntRecord[]>;
+    /** [2026-10-26] Hunts that started in [fromIso, toIso), newest first. */
+    findHuntsInRange(filter: { fromIso: string; toIso: string }, limit: number): Promise<ActivityHuntRecord[]>;
+    /** [2026-10-30] Every row of the given hunts (huntRef: the P2P session or the launch), the players who were in them. */
+    findHuntsByRefs(huntRefs: readonly string[], limit: number): Promise<ActivityHuntRecord[]>;
+
+    /** [2026-10-30] Creates or extends a play session: lastSeenAt and minutes only grow; startedAt and userId are kept. */
+    upsertSession(record: ActivitySessionRecord): Promise<void>;
+    /** The account's play sessions, newest first. */
+    findSessionsForAccount(userId: string, limit: number): Promise<ActivitySessionRecord[]>;
 
     /** Inserts an unlock unless its `_id` exists. Returns whether it inserted. */
     insertUnlockIfAbsent(record: SlayersPathUnlockRecord): Promise<boolean>;

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { GetRepositories, PartyOutboxRecord } from "../persistence";
 import { logger } from "../logger";
+import { sharePresenceAfterPartyJoin } from "./PresenceService";
 import { roomService } from "./RoomService";
 import { sessionRegistry } from "./SessionRegistry";
 import { escapeXml } from "./xml";
@@ -104,6 +105,11 @@ export class PartyOutboxDispatcher {
         const action = typeof event.payload.action === "string" ? event.payload.action : undefined;
         if (accountId != undefined && ["LEAVE", "DISBAND", "KICK", "MOVE"].includes(action ?? "")) {
             roomService.evictPartyMember(event.partyId, accountId);
+        }
+        // [2026-10-31] A new member and the others who are not its friends learn each other's presence (PresenceService); the accept
+        // route shared it before the join was stored, this repeats it for a member who was reconnecting then.
+        if (accountId != undefined && event.eventType === "PARTY_MEMBERSHIP_CHANGED" && action === "JOIN") {
+            void sharePresenceAfterPartyJoin(accountId, event.recipientAccountIds);
         }
 
         for (const recipient of event.recipientAccountIds) {

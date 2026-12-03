@@ -31,10 +31,19 @@ import { MongoInventoryTransactionRepository } from "./repositories/MongoInvento
 import { MongoFriendshipRepository } from "./repositories/MongoFriendshipRepository";
 import { MongoAdminRepository } from "./repositories/MongoAdminRepository";
 import { MongoEscalationProgressRepository } from "./repositories/MongoEscalationProgressRepository";
+import { MongoGauntletProgressRepository } from "./repositories/MongoGauntletProgressRepository";
+import { MongoTrialsRunRepository } from "./repositories/MongoTrialsRunRepository";
 import { MongoBountyStateRepository } from "./repositories/MongoBountyStateRepository";
 import { MongoCooldownStateRepository } from "./repositories/MongoCooldownStateRepository";
+import { MongoTrackedObjectivesRepository } from "./repositories/MongoTrackedObjectivesRepository";
+import { MongoSlayerLinkRepository } from "./repositories/MongoSlayerLinkRepository";
+import { MongoWeaponTrackerRepository } from "./repositories/MongoWeaponTrackerRepository";
+import { MongoTestChannelRepository } from "./repositories/MongoTestChannelRepository";
+import { MongoCreatorProgramRepository } from "./repositories/MongoCreatorProgramRepository";
+import { MongoPackDeliveryRepository } from "./repositories/MongoPackDeliveryRepository";
 import { MongoEntitlementRepository } from "./repositories/MongoEntitlementRepository";
 import { MongoPartyRepository } from "./repositories/MongoPartyRepository";
+import { MongoGuildRepository } from "./repositories/MongoGuildRepository";
 import { MongoLauncherGuardRepository } from "./repositories/MongoLauncherGuardRepository";
 import { MongoEconomyRollupRepository } from "./repositories/MongoEconomyRollupRepository";
 import { MongoActivityRepository } from "./repositories/MongoActivityRepository";
@@ -56,8 +65,16 @@ export function CreateMongoRepositoryProvider(): RepositoryProvider {
         progressionTracks: new MongoProgressionTrackRepository(),
         progressionGrants: new MongoProgressionGrantRepository(),
         escalationProgress: new MongoEscalationProgressRepository(),
+        gauntletProgress: new MongoGauntletProgressRepository(),
+        trialsRuns: new MongoTrialsRunRepository(),
         bountyStates: new MongoBountyStateRepository(),
         cooldownStates: new MongoCooldownStateRepository(),
+        trackedObjectives: new MongoTrackedObjectivesRepository(),
+        slayerLinks: new MongoSlayerLinkRepository(),
+        weaponTrackers: new MongoWeaponTrackerRepository(),
+        testChannel: new MongoTestChannelRepository(),
+        creatorProgram: new MongoCreatorProgramRepository(),
+        packDeliveries: new MongoPackDeliveryRepository(),
         economyRollups: new MongoEconomyRollupRepository(),
         activity: new MongoActivityRepository(),
         launcherAccounts: new MongoLauncherAccountRepository(),
@@ -72,6 +89,7 @@ export function CreateMongoRepositoryProvider(): RepositoryProvider {
         admin: new MongoAdminRepository(),
         entitlements: new MongoEntitlementRepository(),
         parties: new MongoPartyRepository(),
+        guilds: new MongoGuildRepository(),
         launcherGuard: new MongoLauncherGuardRepository()
     };
 }

@@ -51,3 +51,15 @@ export function sanitizeName(name: string, maxLen = 128): string {
     }
     return out;
 }
+
+/**
+ * [2026-10-22] The answer to the game's keepalive
+ * ping. The 1.14.7 client (OnlineSubsystemMcp's XMPP ping, every PingInterval, a reply within PingTimeout) takes a reply only when it
+ * carries the urn:xmpp:ping element: an empty result counted as a missed ping, so every client dropped its chat connection about every
+ * 151 s (60 s interval, 30 s timeout, one retry) and reconnected, which rejoined its rooms (the chat lines again) and showed it offline
+ * to friends for a moment. The reply now names the server and the client and carries the element; an empty result is still valid XMPP.
+ */
+export function PingReply(id: string, domain: string, fullJid?: string): string {
+    return `<iq type="result" id="${escapeXml(id)}" from="${escapeXml(domain)}"` +
+        (fullJid ? ` to="${escapeXml(fullJid)}"` : "") + `><ping xmlns="urn:xmpp:ping"/></iq>`;
+}

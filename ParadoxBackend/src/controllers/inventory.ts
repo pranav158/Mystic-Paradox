@@ -16,9 +16,10 @@ import { GetCharacterWithUid } from "./character";
 import { logger } from "../logger";
 import { ApplyCurrencyDeltas, MergeWalletIntoStacked } from "./wallet";
 import { EconomyLedger, EconomyScope, GrantedItem, NewEconomyLedger } from "../diagnostics/economyLedgerMonitor";
-import { EnsureStarterBootstrapRecords, EnsureStarterBootstrapRecordsInTransaction } from "./starterManifest";
+import { EnsureStarterBootstrapRecords, EnsureStarterBootstrapRecordsInTransaction, STARTER_STACKED_ZERO_MARKERS } from "./starterManifest";
 import crypto from "node:crypto";
 import { MigrateInventoryStorageArrays, NormalizeInventoryGrantCollections } from "../inventoryStoragePolicy";
+import { GateSurgeSave, HeldSurge, RecordHeldSurge, RecordPaidSurge, SettlePowerSurges } from "./powerSurge";
 
 // [hardening] Deterministic serialization (object keys sorted recursively) so a canonical hash of
 // a request body is stable regardless of JSON key ordering - a genuine client retry of the same
@@ -177,6 +178,30 @@ function NormalizeStackedItems(StackedItems: any[]){
     return Changed;
 }
 
+// [2026-11-08] Weapon trackers (PART_WT_*, the Weapon Part: Tracker items) are durable account items in the catalog (isConsumable
+// false). When the game applies one to a weapon it records the tracker (POST /weapon_tracker) and then asks to consume the part item
+// (ArchonInventory.ServerConsumeItem, transaction source UWeaponTrackerComponent::AddWeaponTrackerToBackend...). Removing it here left
+// the loadout pointing at a part the player no longer owns; the game's loadout check then reset the tracker slot, so the tracker
+// vanished from the weapon and from the inventory and never counted. The part stays owned instead, and is not reported as removed.
+export const WEAPON_TRACKER_PART_PREFIX = "PART_WT_";
+
+export function IsWeaponTrackerApplySource(source: unknown): boolean {
+    return typeof source === "string" && source.includes("UWeaponTrackerComponent::AddWeaponTrackerToBackend");
+}
+
+/** The removal list without the weapon tracker parts it names (by the stored item's catalogId, else the entry's own). */
+export function KeepWeaponTrackerParts(InstancedItems: any[], ItemsToRemove: any[]): { remove: any[]; kept: string[] } {
+    const Remove: any[] = [];
+    const Kept: string[] = [];
+    for (const Item of ItemsToRemove ?? []) {
+        const Stored = typeof Item?.instanceId === "string" ? InstancedItems.find((Existing) => Existing?.instanceId === Item.instanceId) : undefined;
+        const CatalogId = typeof Stored?.catalogId === "string" ? Stored.catalogId : Item?.catalogId;
+        if (typeof CatalogId === "string" && CatalogId.startsWith(WEAPON_TRACKER_PART_PREFIX)) Kept.push(CatalogId);
+        else Remove.push(Item);
+    }
+    return { remove: Remove, kept: Kept };
+}
+
 function RemoveInstancedItems(InstancedItems: any[], ItemsToRemove: any[]){
     if(!Array.isArray(ItemsToRemove) || ItemsToRemove.length === 0){
         return false;
@@ -290,7 +315,9 @@ function RemoveStackedItems(StackedItems: any[], ItemsToRemove: any[]){
         Changed = true;
     }
 
-    const KeptItems = StackedItems.filter((Item) => Item.quantity > 0);
+    // [2026-10-30] A presence marker (the daily draft token, starterManifest.ts STARTER_STACKED_ZERO_MARKERS) stays at 0: gone, the game
+    // would see it missing and grant it again.
+    const KeptItems = StackedItems.filter((Item) => Item.quantity > 0 || (Item.quantity === 0 && STARTER_STACKED_ZERO_MARKERS.has(Item.catalogId)));
     StackedItems.splice(0, StackedItems.length, ...KeptItems);
 
     return Changed;
@@ -355,7 +382,10 @@ export async function UpdateInstancedItem(CharacterId: string, UserId: string, I
             return Existing;
         }
 
-        InstancedItems[ItemIndex] = NextItem;
+        // [2026-11-04] A save that raises the item's level (a Power Surge) is stored at the old level until the surge's charge is paid
+        // (powerSurge.ts); the game is answered with the item as it sent it.
+        const Gate = GateSurgeSave(Existing, NextItem, UserId, CharacterId);
+        InstancedItems[ItemIndex] = Gate.stored;
 
         const Updated = await GetRepositories().inventories.updateBothIfRevisionMatches(
             CharacterId, JSON.stringify(InstancedItems), CurrentInventory.stackedItems, ExpectedRevision
@@ -363,7 +393,11 @@ export async function UpdateInstancedItem(CharacterId: string, UserId: string, I
 
         if(Updated != undefined){
             logger.info(`Updated instanced item ${CatalogId} for characterId ${CharacterId} and userId ${UserId}`);
-            return InstancedItems[ItemIndex];
+            if (Gate.held !== undefined) {
+                RecordHeldSurge(Gate.held);
+                await SettlePowerSurges(UserId);
+            }
+            return Gate.reported;
         }
 
         logger.warn(`UpdateInstancedItem: revision conflict for characterId ${CharacterId}, attempt ${Attempt + 1}/${MAX_ATTEMPTS} - retrying`);
@@ -412,6 +446,13 @@ export type InventoryTransactionOptions = {
     // server-authenticated mechanism, such as the signed store purchase token minted by this backend.
     ownershipAlreadyValidated?: boolean;
     diagnosticLabel?: string;
+    // [2026-11-04] The transaction is a Power Surge charge (powerSurge.ts IsPowerSurgeCharge): once it commits, a held level raise of the
+    // account is written.
+    powerSurgeCharge?: boolean;
+
+    // [2026-11-08] The transaction is the game's consume of a weapon tracker part right after it applied the tracker to a weapon
+    // (IsWeaponTrackerApplySource): tracker parts are kept (KeepWeaponTrackerParts).
+    keepWeaponTrackerParts?: boolean;
 
     // [2026-07-30] Additional account-level grants that must commit with this transaction or not at
     // all. A Dauntless store SKU can pay out in four currencies of its own - inventory items,
@@ -439,6 +480,14 @@ export type InventoryTransactionOptions = {
     // currency (the Reward Cache coin CURRENCY_SEASONAL_COIN) without banked prestige. Set by that tool only; every other caller
     // leaves it off.
     operatorTestFunding?: boolean;
+
+    // [2026-10-17] The game's bounty claim transaction (body source wallet.ts BOUNTY_CLAIM_SOURCE) from a game server: its Vault Coins
+    // are paid by the claim, not by banked prestige (wallet.ts BOUNTY_CLAIM_VAULT_COINS).
+    bountyClaimFunding?: boolean;
+
+    // [2026-10-30] A Hunt Pass track claim (body source "Progression Track <id> Claim Rewards", routes/inventory.ts): its coins are paid
+    // from banked prestige only, never from a season challenge's credit (wallet.ts ApplyCurrencyDeltas).
+    huntPassClaimFunding?: boolean;
 
     // [diagnostics 2026-10-14] Where this transaction came from, for the economy ledger (diagnostics/economyLedgerMonitor.ts):
     // a store purchase names its SKU, a player-host transaction names its P2P session and host. Absent = OTHER. Monitoring only.
@@ -510,6 +559,8 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
         .filter((Item: any) => IsWalletCurrencyId(String(Item?.catalogId ?? "")) && Number.isSafeInteger(Item?.quantity) && Item.quantity > 0)
         .map((Item: any) => ({ catalogId: String(Item.catalogId), amount: Number(Item.quantity) }));
     let CommittedLedger: EconomyLedger | undefined;
+    // [2026-11-04] Level raises held by this transaction's saves (the attempt that commits; powerSurge.ts).
+    const HeldSurges: HeldSurge[] = [];
 
     try {
         const Result = await GetUnitOfWork().withTransaction(async (Repos, Session) => {
@@ -527,7 +578,8 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
             // whole transaction before anything below it runs.
             StepStartedAt = Date.now();
             const TouchedCurrencyBalances = await ApplyCurrencyDeltas(UserId, EffectiveStackedItemsToAdd, StackedItemsToRemove, Session,
-                TransactionId, Options.allowChallengeRewardFunding === true, Ledger, Options.operatorTestFunding === true);
+                TransactionId, Options.allowChallengeRewardFunding === true, Ledger, Options.operatorTestFunding === true,
+                Options.bountyClaimFunding === true, Options.huntPassClaimFunding === true);
             Timing.wallet += Date.now() - StepStartedAt;
 
             // Non-inventory grants (entitlements, progression) - see InventoryTransactionOptions.onGrant.
@@ -566,6 +618,7 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
         // snapshot - see InsufficientStackedItemError's doc comment above.
         ValidateStackedItemRemovals(UserId, StackedItems, StackedItemsToRemove ?? []);
 
+        HeldSurges.length = 0;
         const CreatedInstancedItems: any[] = [];
         const UpdatedInstancedItems: any[] = [];
         const UpdatedStackedItems: any[] = [];
@@ -624,7 +677,15 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
             }
         }
 
-        RemoveInstancedItems(InstancedItems, InstancedItemsToRemove ?? []);
+        let InstancedRemovals: any[] = InstancedItemsToRemove ?? [];
+        if (Options.keepWeaponTrackerParts) {
+            const Kept = KeepWeaponTrackerParts(InstancedItems, InstancedRemovals);
+            if (Kept.kept.length > 0) {
+                logger.info(`[WeaponTracker] kept ${Kept.kept.join(", ")} for user=${UserId} transaction=${TransactionId} (a tracker part stays owned when applied)`);
+            }
+            InstancedRemovals = Kept.remove;
+        }
+        RemoveInstancedItems(InstancedItems, InstancedRemovals);
         RemoveStackedItems(StackedItems, StackedItemsToRemove ?? []);
 
         // [BUG D fix 2026-07-18] Report the POST-removal quantity of every non-currency stacked item this
@@ -715,8 +776,11 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
             // An item is reported in updatedInstancedItems ONLY when the save actually applied.
             const NextItem = ApplyItemDataSave(Existing, Items[0].itemData, Items[0].updateVersion);
             if(NextItem !== undefined){
-                InstancedItems[ExistingItemIndex] = NextItem;
-                UpdatedInstancedItems.push(NextItem);
+                // [2026-11-04] Power Surge gate, as in UpdateInstancedItem: a level raise is held until its charge is paid.
+                const Gate = GateSurgeSave(Existing, NextItem, UserId, CharacterId);
+                InstancedItems[ExistingItemIndex] = Gate.stored;
+                UpdatedInstancedItems.push(Gate.reported);
+                if (Gate.held !== undefined) HeldSurges.push(Gate.held);
             }
         }
 
@@ -739,7 +803,7 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
             createdInstancedItems: CreatedInstancedItems,
             updatedInstancedItems: UpdatedInstancedItems,
             updatedStackedItems: UpdatedStackedItems,
-            removedInstancedItems: InstancedItemsToRemove ?? []
+            removedInstancedItems: InstancedRemovals
         };
 
         // The annotator sees only item adds that survived the same normalization and persistence
@@ -762,10 +826,20 @@ export async function RunInventoryTransaction(UserId: string, CharacterId: strin
         CommittedLedger?.commit();
         // [2026-10-14] The activity monitor: one call per committed transaction; it never throws and does no database work here.
         RecordInventoryActivity({ userId: UserId, atMs: Date.now(), source: EconomyOfTransaction.source, storeSkuId: EconomyOfTransaction.storeSkuId,
-            granted: ActivityGranted, currencyCredits: ActivityCurrencyCredits, currencyDebits: ActivityCurrencyDebits });
+            ...(EconomyOfTransaction.gameSource !== undefined ? { gameSource: EconomyOfTransaction.gameSource } : {}),
+            granted: ActivityGranted, currencyCredits: ActivityCurrencyCredits, currencyDebits: ActivityCurrencyDebits,
+            ...(EconomyOfTransaction.p2pSessionId !== undefined ? { p2pSessionId: EconomyOfTransaction.p2pSessionId } : {}) });
+        // [2026-11-04] Power Surge: after the commit only (a replay never gets here), record this transaction's held raises and, for a
+        // surge charge, the payment; then write every paid raise of the account.
+        if (HeldSurges.length > 0 || Options.powerSurgeCharge === true) {
+            for (const Raise of HeldSurges) RecordHeldSurge(Raise);
+            if (Options.powerSurgeCharge === true) RecordPaidSurge(UserId);
+            await SettlePowerSurges(UserId);
+        }
         const TotalMs = Date.now() - StartedAt;
         const AccountedMs = Timing.ownership + Timing.ledgerBegin + Timing.wallet + Timing.inventoryRead + Timing.inventoryWrite + Timing.ledgerComplete;
-        if (Options.diagnosticLabel || TotalMs >= 1000) {
+        // [2026-11-03] A labelled transaction's timing is logged only when slow (250 ms+), any other at 1 s+.
+        if (TotalMs >= 1000 || (Options.diagnosticLabel && TotalMs >= 250)) {
             logger.info(`[InventoryTiming] label=${Options.diagnosticLabel ?? "inventory"} total=${TotalMs}ms ownership=${Timing.ownership}ms ledgerBegin=${Timing.ledgerBegin}ms wallet=${Timing.wallet}ms inventoryRead=${Timing.inventoryRead}ms inventoryWrite=${Timing.inventoryWrite}ms ledgerComplete=${Timing.ledgerComplete}ms transactionOverhead=${Math.max(0, TotalMs - AccountedMs)}ms`);
         }
         return Result;

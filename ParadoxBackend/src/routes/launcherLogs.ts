@@ -13,9 +13,14 @@ import { HasLauncherAuth } from "../middleware/HasLauncherAuth";
 import { GetRepositories, LauncherAccountRecord } from "../persistence";
 import { LauncherApiError, SendLauncherError } from "../security/launcherErrors";
 import { IsRateLimited } from "../security/rateLimit";
-import { TESTER_ROLE } from "../security/testerFeatures";
+import { logger } from "../logger";
 // [2026-10-15] The allowed names and the session id pattern live in services/launcherLogNames.ts (shared with the admin reads).
 import { isAllowedLauncherLogFileName, LAUNCHER_LOG_SESSION_ID_PATTERN } from "../services/launcherLogNames";
+// [2026-10-17] The limits, raised for the wider upload (services/launcherLogQuota.ts).
+import { LogStorageUsage, LogUploadQuotaRefusal, MAX_REQUEST_BYTES, TrimmedLogUpload } from "../services/launcherLogQuota";
+// [2026-11-01] Who may upload, and each one's limits (services/logUploadAccess.ts).
+import { LogStoreBytes, LogStoreCapBytes, LogUploadAccessFor, LogUploadModeOf, NoteLogStoreWrite } from "../services/logUploadAccess";
+import { GetOperationsPolicy } from "../services/operationsPolicy";
 
 // Stored on this backend's own host — it's already the authenticated, publicly-reachable
 // service the launcher talks to (paradox.mysticfox.dev), so a session-log upload endpoint
@@ -24,28 +29,26 @@ import { isAllowedLauncherLogFileName, LAUNCHER_LOG_SESSION_ID_PATTERN } from ".
 // outside dist/ so `npm run build`'s clean step and any redeploy never touch it.
 export const LOG_STORAGE_ROOT = path.resolve(process.env.LAUNCHER_LOG_STORAGE_DIR ?? path.join(process.cwd(), "..", "MysticLauncherLogs"));
 
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-// Per-account caps so a tester (the only role that can reach this endpoint) can't fill the
-// disk by minting unlimited session ids or re-uploading indefinitely. Generous for real
-// usage (a handful of sessions/day, a few small text files each) but bounded.
-const MAX_ACCOUNT_STORAGE_BYTES = 200 * 1024 * 1024;
-const MAX_SESSIONS_PER_ACCOUNT = 200;
-
-function accountStorageUsage(userId: string): { totalBytes: number; sessionCount: number } {
+// Per-account and per-upload caps so an uploader can't fill the disk by minting unlimited session ids or re-uploading indefinitely
+// (services/launcherLogQuota.ts); [2026-11-01] smaller for players than for testers (services/logUploadAccess.ts).
+function accountStorageUsage(userId: string, launchSessionId: string, fileName: string): LogStorageUsage {
+    const Usage: LogStorageUsage = { totalBytes: 0, sessionCount: 0, sessionBytes: 0, replacedBytes: 0 };
     const userDir = path.join(LOG_STORAGE_ROOT, userId);
-    if (!fs.existsSync(userDir)) return { totalBytes: 0, sessionCount: 0 };
+    if (!fs.existsSync(userDir)) return Usage;
 
-    let totalBytes = 0;
-    let sessionCount = 0;
     for (const sessionId of fs.readdirSync(userDir)) {
         const sessionDir = path.join(userDir, sessionId);
         if (!fs.statSync(sessionDir).isDirectory()) continue;
-        sessionCount += 1;
-        for (const fileName of fs.readdirSync(sessionDir)) {
-            totalBytes += fs.statSync(path.join(sessionDir, fileName)).size;
+        Usage.sessionCount += 1;
+        for (const name of fs.readdirSync(sessionDir)) {
+            const Size = fs.statSync(path.join(sessionDir, name)).size;
+            Usage.totalBytes += Size;
+            if (sessionId !== launchSessionId) continue;
+            Usage.sessionBytes += Size;
+            if (name === fileName) Usage.replacedBytes = Size;
         }
     }
-    return { totalBytes, sessionCount };
+    return Usage;
 }
 
 export const launcherLogsRouter = Router();
@@ -53,16 +56,24 @@ export const launcherLogsRouter = Router();
 launcherLogsRouter.put(
     "/launcher/v1/logs/sessions/:launchSessionId/:fileName",
     HasLauncherAuth,
-    express.raw({ type: "application/octet-stream", limit: `${MAX_UPLOAD_BYTES}b` }),
+    express.raw({ type: "application/octet-stream", limit: `${MAX_REQUEST_BYTES}b` }),
     async (req: Request, res: Response) => {
         const AuthData = (req as any).LauncherAuthData;
         const Account = await GetRepositories().launcherAccounts.findByUserId(AuthData.userId) as LauncherAccountRecord | undefined;
-        if (!Account || !Account.roles.includes(TESTER_ROLE)) {
+        // [2026-11-01] Testers always; every player too once the operator opens uploads (services/logUploadAccess.ts), after accepting the
+        // Privacy Policy that says so.
+        const Access = Account === undefined ? undefined : LogUploadAccessFor(Account, LogUploadModeOf(await GetOperationsPolicy()));
+        if (!Account || !Access || !Access.allowed) {
+            if (Access?.refusal === "LOG_UPLOAD_PRIVACY_REQUIRED") {
+                res.status(403).json({ error: { code: "LOG_UPLOAD_PRIVACY_REQUIRED",
+                    message: "Accept the updated Privacy Policy in the launcher to send logs." } });
+                return;
+            }
             SendLauncherError(res, new LauncherApiError("AUTH_TESTER_REQUIRED", "Tester access is required to upload logs."));
             return;
         }
 
-        if (IsRateLimited(`log-upload:${Account.userId}`, 120, 60 * 60 * 1000)) {
+        if (IsRateLimited(`log-upload:${Account.userId}`, Access.limits.filesPerHour, 60 * 60 * 1000)) {
             res.status(429).json({ error: { code: "LOG_UPLOAD_RATE_LIMITED", message: "Too many uploads. Try again later." } });
             return;
         }
@@ -82,26 +93,36 @@ launcherLogsRouter.put(
             SendLauncherError(res, new LauncherApiError("AUTH_VALIDATION_FAILED", "The uploaded file was empty."));
             return;
         }
-        if (req.body.byteLength > MAX_UPLOAD_BYTES) {
+        // [2026-10-17] An older launcher's whole game log is kept as its newest part; any other oversized file is refused.
+        const Stored = TrimmedLogUpload(FileName, req.body as Buffer);
+        if (Stored === null) {
             SendLauncherError(res, new LauncherApiError("AUTH_VALIDATION_FAILED", "The uploaded file is too large."));
             return;
         }
 
         const SessionDir = path.join(LOG_STORAGE_ROOT, Account.userId, LaunchSessionId);
         const IsNewSession = !fs.existsSync(SessionDir);
-        const Usage = accountStorageUsage(Account.userId);
-        if (IsNewSession && Usage.sessionCount >= MAX_SESSIONS_PER_ACCOUNT) {
-            res.status(413).json({ error: { code: "LOG_UPLOAD_QUOTA", message: "Session limit reached for this account." } });
+        const Refusal = LogUploadQuotaRefusal(
+            accountStorageUsage(Account.userId, LaunchSessionId, FileName),
+            IsNewSession,
+            Stored.byteLength,
+            Access.limits
+        );
+        if (Refusal !== null) {
+            res.status(413).json({ error: { code: "LOG_UPLOAD_QUOTA", message: Refusal } });
             return;
         }
-        if (Usage.totalBytes + (req.body as Buffer).byteLength > MAX_ACCOUNT_STORAGE_BYTES) {
-            res.status(413).json({ error: { code: "LOG_UPLOAD_QUOTA", message: "Storage quota reached for this account." } });
+        // [2026-11-01] A player's upload (not a tester's) stops when the whole store is full (LAUNCHER_LOG_STORAGE_MAX_GB, default 10).
+        if (!Access.tester && LogStoreBytes(LOG_STORAGE_ROOT) + Stored.byteLength > LogStoreCapBytes()) {
+            logger.warn(`[LogUpload] store full: refused ${Account.userId}'s ${FileName} (cap ${LogStoreCapBytes()} bytes)`);
+            res.status(413).json({ error: { code: "LOG_UPLOAD_QUOTA", message: "The server's log storage is full. Try again later." } });
             return;
         }
 
         fs.mkdirSync(SessionDir, { recursive: true });
         const UploadedAt = new Date().toISOString();
-        fs.writeFileSync(path.join(SessionDir, FileName), req.body as Buffer);
+        fs.writeFileSync(path.join(SessionDir, FileName), Stored);
+        NoteLogStoreWrite(LOG_STORAGE_ROOT, Stored.byteLength);
         fs.writeFileSync(
             path.join(SessionDir, ".uploaded-at.json"),
             `${JSON.stringify({ lastUploadedAt: UploadedAt })}\n`

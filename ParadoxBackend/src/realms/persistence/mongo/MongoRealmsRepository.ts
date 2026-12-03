@@ -4,6 +4,7 @@ import { Collections } from "../../../persistence/mongo/collections";
 import { DEFAULT_HOSTING, HOSTING_PATCH_KEYS, HeartbeatUpdate, NormalizeHosting } from "../../realmRules";
 import {
     RealmBan,
+    RealmCuration,
     RealmHostingPatch,
     RealmInviteRecord,
     RealmJoinPolicy,
@@ -92,10 +93,29 @@ export class MongoRealmsRepository implements RealmsRepository {
         return docs.map(ToRealm);
     }
 
-    async listListed(limit: number, offset: number): Promise<RealmRecord[]> {
+    async listListed(limit: number, offset: number, options: { includeHidden?: boolean } = {}): Promise<RealmRecord[]> {
         const { realms } = await this.collections();
-        const docs = await realms.find({ listed: true }).sort({ onlineUntil: -1, name: 1 }).skip(offset).limit(limit).toArray();
+        const filter = options.includeHidden === true ? { listed: true } : { listed: true, "curation.hidden": { $ne: true } };
+        const docs = await realms.find(filter).sort({ "curation.featured": -1, onlineUntil: -1, name: 1 }).skip(offset).limit(limit).toArray();
         return docs.map(ToRealm);
+    }
+
+    async accrueHosted(realmId: string, addSeconds: number, atIso: string): Promise<void> {
+        const { realms } = await this.collections();
+        await realms.updateOne({ _id: { $eq: realmId as any } }, { $set: { hostedAccruedAt: atIso }, $inc: { hostedSeconds: addSeconds } });
+    }
+
+    async listTopHosted(limit: number): Promise<RealmRecord[]> {
+        const { realms } = await this.collections();
+        const docs = await realms.find({ hostedSeconds: { $gt: 0 } }).sort({ hostedSeconds: -1, name: 1 }).limit(limit).toArray();
+        return docs.map(ToRealm);
+    }
+
+    async setCuration(realmId: string, curation: RealmCuration | null): Promise<boolean> {
+        const { realms } = await this.collections();
+        const result = await realms.updateOne({ _id: { $eq: realmId as any } },
+            curation === null ? { $unset: { curation: "" } } : { $set: { curation } });
+        return result.matchedCount === 1;
     }
 
     async insertRealm(realm: RealmRecord): Promise<InsertRealmResult> {
@@ -145,6 +165,17 @@ export class MongoRealmsRepository implements RealmsRepository {
         const { realms } = await this.collections();
         const result = await realms.updateOne({ _id: { $eq: realmId as any }, hostAccountId: { $eq: hostAccountId } }, { $set: set });
         return result.matchedCount === 1;
+    }
+
+    async renameRealm(realmId: string, hostAccountId: string, name: string): Promise<"RENAMED" | "NAME_TAKEN" | "NOT_FOUND"> {
+        const { realms } = await this.collections();
+        try {
+            const result = await realms.updateOne({ _id: { $eq: realmId as any }, hostAccountId: { $eq: hostAccountId } }, { $set: { name } });
+            return result.matchedCount === 1 ? "RENAMED" : "NOT_FOUND";
+        } catch (error) {
+            if (IsDuplicateKey(error)) return "NAME_TAKEN";
+            throw error;
+        }
     }
 
     async recordHeartbeat(realmId: string, hostAccountId: string, update: HeartbeatUpdate): Promise<boolean> {

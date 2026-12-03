@@ -15,6 +15,8 @@
 // layer, so a client can never persist a garbage shape (missing IDs, non-array collections,
 // non-numeric quantities, oversized blobs) that later corrupts reads or normalization.
 
+import { MAX_TOTAL_LOADOUT_SLOTS } from "./loadoutSlots";
+
 const MAX_ID_LENGTH = 256;
 const MAX_ITEMS_PER_ARRAY = 4096;
 const MAX_QUANTITY = 1_000_000_000;
@@ -105,7 +107,9 @@ export function ValidateInstancedItemUpdateBody(body: any): string | null {
 // Existence/unlock state for a numeric slot is checked by the loadout repository when saving.
 export function ValidateLoadoutWriteData(index: string, data: unknown): string | null {
     const NumericIndex = Number(index);
-    if (index !== "persistent" && (!Number.isSafeInteger(NumericIndex) || String(NumericIndex) !== index || NumericIndex < 0 || NumericIndex > 5)) {
+    // [2026-11-02] Slots 0..14 (15 with the bought ones, loadoutSlots.ts); the controller still refuses a slot the player does not have.
+    if (index !== "persistent" && (!Number.isSafeInteger(NumericIndex) || String(NumericIndex) !== index || NumericIndex < 0
+        || NumericIndex >= MAX_TOTAL_LOADOUT_SLOTS)) {
         return `unsupported loadout index ${index}`;
     }
     if (typeof data !== "string" || data.length === 0) return "data must be a non-empty JSON string";

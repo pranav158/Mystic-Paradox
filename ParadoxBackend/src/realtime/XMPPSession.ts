@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import { parse as parseXml } from "ltx";
 
 import { authenticateSasl } from "./XMPPAuth";
-import { escapeXml, sanitizeName } from "./xml";
+import { escapeXml, sanitizeName, PingReply } from "./xml";
 import { XmppState } from "./types";
 
 /**
@@ -33,6 +33,9 @@ const NS_STREAMS = "http://etherx.jabber.org/streams";
 
 const MAX_AUTH_FAILURES = 3;
 const MAX_RESOURCE_LEN = 128;
+// [2026-10-21] The game's rich presence JSON is a few hundred characters; anything longer is not passed on to friends.
+const MAX_STATUS_LEN = 8192;
+const PRESENCE_SHOWS: ReadonlySet<string> = new Set(["away", "chat", "dnd", "xa"]);
 
 interface XmlNodeLike {
     name: string;
@@ -52,8 +55,8 @@ export interface SessionAction {
     close?: { code: number; reason: string };
     /** True when a SASL attempt failed (drives per-IP throttling). */
     authFailed?: boolean;
-    /** Set on a self-presence stanza: the account's availability changed (WP5 fan-out). */
-    presence?: { available: boolean };
+    /** Set on a self-presence stanza: the account's availability changed (WP5 fan-out). [2026-10-21] With its <status>/<show>. */
+    presence?: { available: boolean; status?: string; show?: string };
     /** Set on a MUC directed stanza (WP8 room join/leave/groupchat). */
     room?:
         | { kind: "join"; to: string }
@@ -157,8 +160,9 @@ export class XMPPSession {
             }
             const ping = childByLocal(el, "ping");
             if (ping) {
-                // urn:xmpp:ping keepalive — an empty result IS the pong; don't change state.
-                return { send: [`<iq type="result" id="${escapeXml(id)}"/>`], note: "ping -> pong" };
+                // urn:xmpp:ping keepalive; don't change state. [2026-10-22] See PingReply: the reply carries the ping element.
+                const full = this.accountId && this.boundResource ? `${this.accountId}@${this.domain}/${this.boundResource}` : undefined;
+                return { send: [PingReply(id, this.domain, full)], note: "ping -> pong" };
             }
             if (type === "set" || type === "get") {
                 // Session establishment / other IQs: empty result keeps the client advancing.
@@ -182,7 +186,20 @@ export class XMPPSession {
             // Self presence: availability toward accepted friends (WP5). No reply frame; the
             // connection layer performs the fan-out via PresenceService.
             const available = (attrs["type"] ?? "").toLowerCase() !== "unavailable";
-            return { send: [], presence: { available }, note: `presence ${available ? "available" : "unavailable"}` };
+            // [2026-10-21] The game's rich presence (the <status> JSON its friends' social panels show) and <show>, for friends.
+            const statusEl = childByLocal(el, "status");
+            const status = statusEl ? textOf(statusEl) : undefined;
+            const showEl = childByLocal(el, "show");
+            const show = showEl ? textOf(showEl).trim() : undefined;
+            return {
+                send: [],
+                presence: {
+                    available,
+                    status: status !== undefined && status.length <= MAX_STATUS_LEN ? status : undefined,
+                    show: show !== undefined && PRESENCE_SHOWS.has(show) ? show : undefined
+                },
+                note: `presence ${available ? "available" : "unavailable"}`
+            };
         }
 
         // --- Message (group chat to a room, or friendship-gated direct chat) ---

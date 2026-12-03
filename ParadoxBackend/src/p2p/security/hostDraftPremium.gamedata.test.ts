@@ -157,7 +157,9 @@ test("the host's own token in its Ramsgate hub is decided the same way (the host
     });
 });
 
-test("the balance is read again inside the transaction: a token that arrived after the early check is refused there, with 403", async () => {
+// [2026-10-17] One rule set: the cap is decided again inside the transaction, and an over-cap decision there is logged, not refused.
+test("the balance is read again inside the transaction: a token that arrived after the early check is logged over the cap there, and granted anyway (2026-10-17)", async () => {
+    Lines.length = 0;
     await WithHub("RAMSGATE", async ({ kit, hub }) => {
         await Admit(kit, hub, "member-1");
         Holds("member-1", PassName!);
@@ -167,10 +169,9 @@ test("the balance is read again inside the transaction: a token that arrived aft
             { userId: "member-1", characterId: "character-member", transactionId: "draft-race-1" });
         assert.ok("options" in result, "the early check passed");
         Inventories.set("character-member", { stackedItems: StackOf({ catalogId: TOKEN, quantity: 1 }) });
-        await assert.rejects((result.options.onGrant as any)(CoreRepos, {}), /P2P_LOOT_GRANT_DRAFT_PREMIUM_OVER_BALANCE_CAP/);
-        const denial = (result as any).errorResponse(new Error("P2P_LOOT_GRANT_DRAFT_PREMIUM_OVER_BALANCE_CAP"));
-        assert.equal(denial?.status, 403);
-        assert.equal(denial?.body.code, "P2P_LOOT_GRANT_DRAFT_PREMIUM_OVER_BALANCE_CAP");
+        await assert.doesNotReject((result.options.onGrant as any)(CoreRepos, {}));
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse draft premium") && line.includes("transaction=draft-race-1") &&
+            line.includes("reason=OVER_BALANCE_CAP at=transaction") && line.includes("balance=1->2 cap=1")), Lines.join("\n"));
     });
 });
 
@@ -193,19 +194,26 @@ test("a member without the season's pass is granted the daily token too, and the
     assert.ok(allow[0].includes("reason=WITHIN_BALANCE_CAP"), allow[0]);
 });
 
-test("a member who already holds an unspent token is refused before the transaction", async () => {
+// [2026-10-17] The early check's over-cap decision is logged as a grant the policy would refuse; the transaction is authorized (one rule set).
+test("a member who already holds an unspent token is logged over the cap before the transaction, and the grant still goes through (2026-10-17)", async () => {
+    Lines.length = 0;
     await WithHub("RAMSGATE", async ({ kit, hub }) => {
         await Admit(kit, hub, "member-1");
         Holds("member-1", PassName!);
         Inventories.set("character-member", { stackedItems: StackOf({ catalogId: TOKEN, quantity: 1 }) });
         const result = await Authorization.AuthorizeP2PInventoryTransaction(await RuntimeRequest(hub, "member-1", grant("character-member")),
             { userId: "member-1", characterId: "character-member", transactionId: "draft-cap-1" });
-        assert.ok(!("options" in result));
-        assert.equal((result.body as { code?: string }).code, "P2P_HOST_GRANT_DENIED");
+        assert.ok("options" in result, "authorized: the cap is logged, not refused");
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse grant") && line.includes("transaction=draft-cap-1") &&
+            line.includes("draftPremium=OVER_BALANCE_CAP")), Lines.join("\n"));
+        await assert.doesNotReject((result.options.onGrant as any)(CoreRepos, {}));
     });
 });
 
-test("the token next to another Hunt Pass item, or as an instanced add, is refused as a whole", async () => {
+// [2026-10-17] Neither of these is refused any more (one rule set): the Hunt Pass item rides with the token as the policy's logged grant,
+// and an instanced add of the token is a grant the policy class denies, logged the same way.
+test("the token next to another Hunt Pass item is logged as a grant the class denies and the transaction goes through; an instanced add of the token is logged too (2026-10-17)", async () => {
+    Lines.length = 0;
     await WithHub("RAMSGATE", async ({ kit, hub }) => {
         await Admit(kit, hub, "member-1");
         Holds("member-1", PassName!);
@@ -213,13 +221,15 @@ test("the token next to another Hunt Pass item, or as an instanced add, is refus
         const next = await Authorization.AuthorizeP2PInventoryTransaction(
             await RuntimeRequest(hub, "member-1", grant("character-member", { addStackedItems: [{ catalogId: TOKEN, quantity: 1 }, { catalogId: "CURRENCY_REWARDCACHE", quantity: 5 }] })),
             { userId: "member-1", characterId: "character-member", transactionId: "draft-next-1" });
-        assert.ok(!("options" in next));
-        assert.equal((next.body as { payload?: { classes?: string[] } }).payload?.classes?.[0], "HUNT_PASS");
+        assert.ok("options" in next, "authorized as a whole");
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse grant") && line.includes("transaction=draft-next-1") &&
+            line.includes("classes=HUNT_PASS")), Lines.join("\n"));
         const instanced = await Authorization.AuthorizeP2PInventoryTransaction(
             await RuntimeRequest(hub, "member-1", { characterId: "character-member", transactionId: "draft-inst-1", addInstancedItems: [{ catalogId: TOKEN, instanceId: "x" }] }),
             { userId: "member-1", characterId: "character-member", transactionId: "draft-inst-1" });
-        assert.ok(!("options" in instanced));
-        assert.equal(instanced.status, 403);
+        assert.ok("options" in instanced, "authorized: the class is logged");
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse grant") && line.includes("transaction=draft-inst-1") &&
+            line.includes("classes=HUNT_PASS")), Lines.join("\n"));
     });
 });
 

@@ -1,3 +1,5 @@
+import { ClassifyHostGrant } from "../security/hostGrantPolicy";
+import { GetRepositories } from "../../persistence";
 import crypto from "node:crypto";
 import type { MatchmakingResult } from "../../controllers/matchmaking";
 import type { CandidateLeaveResult, HuntRouteContext, HuntRouteOutcome } from "../../extensions/p2p";
@@ -7,6 +9,8 @@ import { GAUNTLET_DISABLED_REASON, RefusesGauntletRequest } from "../../matchmak
 import { DecideHuntRoute, IsP2PTrainingRequest, P2PPolicySummary, ReadP2PPolicy } from "../config/p2pPolicy";
 import { DedicatedServersConfigured } from "../../config/dedicatedServers";
 import { GetP2PRepositories, P2PHuntSessionRecord, WithP2PTransaction } from "../persistence";
+import { FrozenLoadoutOf } from "../services/frozenLoadout";
+import { HoldsSeat, IsLateJoinKind, JoinLateHunt, LateJoinOption, ReleasePartySession } from "./openHunts";
 import { GetAntiCheatExtension } from "../antiCheat";
 import { FenceP2PEmergencyStop, GetP2POperationsPolicy } from "../services/p2pOperationsPolicy";
 import { DeriveIcePeerId } from "../security/transportPeerIds";
@@ -14,14 +18,12 @@ import { IsRealmHostingEnabled } from "../realm/realmHubPolicy";
 import { IsHubLive, IsPresenceLive, IsRealmHub } from "../realm/realmHubRules";
 import { GetRealmsPort, RealmPresenceView } from "../realm/realmsPort";
 import {
-    BeginDrainPartySession,
     BeginHostSelection,
     CancelFormingHunt,
     ClassifyExistingPartySession,
     CloseRecoveredSessionForParty,
     IsCancellableForming,
-    NoteHubReturn,
-    SupersedePartySession
+    NoteHubReturn
 } from "./p2pHostLifecycle";
 import { RemoveLeaverFromFormingHunt } from "./partyLeave";
 import { HubCandidate, REALM_HUB_START_TIMEOUT_MS, RouteRealmRequest } from "./p2pRealmRouting";
@@ -32,23 +34,6 @@ import { ReadHuntManifestSource, ResolveLocalHuntLaunchManifest } from "../huntM
 // matching HuntSession record and follows the shared in-memory path unchanged.
 
 const DEPLOYSERVER_MANIFEST_PATH = "/api/matchmaker/resolve-hunt-launch-manifest";
-
-function StableJson(value: unknown): string {
-    if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-    if (Array.isArray(value)) return `[${value.map(StableJson).join(",")}]`;
-    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, child]) => `${JSON.stringify(key)}:${StableJson(child)}`).join(",")}}`;
-}
-
-function CanonicalStoredJson(value: string): unknown {
-    try {
-        return JSON.parse(value);
-    } catch {
-        // Existing malformed rows should fail closed without taking matchmaking down. Bind their
-        // exact bytes into the snapshot so they cannot collide with valid JSON.
-        return { invalidStoredJsonSha256: crypto.createHash("sha256").update(value).digest("hex") };
-    }
-}
 
 function ReadP2PInteger(name: string, fallback: number, min: number, max: number): number {
     const value = Number(process.env[name]);
@@ -116,6 +101,86 @@ async function RealmHubCandidateStatus(PlayerId: string, Result: MatchmakingResu
 }
 
 /**
+ * [2026-11-01] A party's leader started its hunt again (the same island or another) while a member had not arrived in the old one. On
+ * 1 Nov such a member's game kept its first search, no longer asked about it, and travelled only when the game's own 250 s
+ * reservation ran out, 80 s after its route into the new hunt was ready; the party had restarted because his first join never connected.
+ * - A member whose game was still asking about the old search (status within PARTY_RESTART_POLL_RECENT_MS) reads that search as
+ *   cancelled once (PARTY_HUNT_RESTARTED), within PARTY_RESTART_CANCEL_WINDOW_MS of the restart: its game ends it and follows the party.
+ * - Every such member reads the party as idle in POST /party for PartyRestartIdleMs() (P2P_PARTY_RESTART_IDLE_MS, default 4 s, 0 = off),
+ *   so a game that stopped asking lets the old search go too. Both are kept in memory only: a restart of the backend forgets them.
+ */
+interface PartyRestartNotice {
+    oldCandidateId: string;
+    newSessionId: string;
+    at: number;
+    cancelDue: boolean;
+}
+const PartyRestartNotices = new Map<string, PartyRestartNotice>();
+/** The candidate each player's game last asked about (GET /candidate/status) and when. */
+const LastStatusPolls = new Map<string, { candidateId: string; at: number }>();
+export const PARTY_RESTART_CANCEL_WINDOW_MS = 15_000;
+export const PARTY_RESTART_POLL_RECENT_MS = 30_000;
+const PARTY_RESTART_IDLE_DEFAULT_MS = 4_000;
+const STATUS_POLL_KEEP_MS = 10 * 60_000;
+
+export function PartyRestartIdleMs(): number {
+    return ReadP2PInteger("P2P_PARTY_RESTART_IDLE_MS", PARTY_RESTART_IDLE_DEFAULT_MS, 0, 15_000);
+}
+
+/** POST /party: true while this member reads its party as idle after a restart (see PartyRestartNotice). */
+export function PartyRestartIdle(accountId: string, nowMs: number = Date.now()): boolean {
+    const notice = PartyRestartNotices.get(accountId);
+    return notice != undefined && nowMs - notice.at < PartyRestartIdleMs();
+}
+
+function NoteStatusPoll(accountId: string, candidateId: string, nowMs: number): void {
+    LastStatusPolls.set(accountId, { candidateId, at: nowMs });
+    if (LastStatusPolls.size > 2_000) {
+        for (const [key, poll] of LastStatusPolls) if (nowMs - poll.at > STATUS_POLL_KEEP_MS) LastStatusPolls.delete(key);
+    }
+}
+
+/**
+ * Called when a party's new hunt replaces `replaced`: each member of both rosters other than the requester that never arrived in the old
+ * one (PENDING or ISSUED, not removed) gets a notice. Returns the accounts noticed, and which of them get the one-time cancel.
+ */
+export function NotePartyRestart(replaced: P2PHuntSessionRecord, next: P2PHuntSessionRecord, requesterId: string,
+    nowMs: number = Date.now()): { noticed: string[]; cancelled: string[] } {
+    const noticed: string[] = [];
+    const cancelled: string[] = [];
+    for (const participant of replaced.roster) {
+        if (participant.accountId === requesterId || participant.removedAt != undefined) continue;
+        if (participant.admissionState !== "PENDING" && participant.admissionState !== "ISSUED") continue;
+        if (!next.roster.some((entry) => entry.accountId === participant.accountId)) continue;
+        const poll = LastStatusPolls.get(participant.accountId);
+        const cancelDue = poll != undefined && poll.candidateId === participant.candidateId && nowMs - poll.at <= PARTY_RESTART_POLL_RECENT_MS;
+        PartyRestartNotices.set(participant.accountId, {
+            oldCandidateId: participant.candidateId, newSessionId: next.sessionId, at: nowMs, cancelDue
+        });
+        noticed.push(participant.accountId);
+        if (cancelDue) cancelled.push(participant.accountId);
+    }
+    if (PartyRestartNotices.size > 2_000) {
+        for (const [key, notice] of PartyRestartNotices) if (nowMs - notice.at > STATUS_POLL_KEEP_MS) PartyRestartNotices.delete(key);
+    }
+    return { noticed, cancelled };
+}
+
+/** The old candidate to answer as cancelled now (once, inside the window), or undefined. */
+function TakePartyRestartCancel(accountId: string, current: MatchmakingResult, nowMs: number): string | undefined {
+    const notice = PartyRestartNotices.get(accountId);
+    if (notice == undefined || !notice.cancelDue || current.GameSessionId !== notice.newSessionId) return undefined;
+    notice.cancelDue = false;
+    return nowMs - notice.at <= PARTY_RESTART_CANCEL_WINDOW_MS ? notice.oldCandidateId : undefined;
+}
+
+/** Tests start from no notices and no status polls. */
+export function ResetPartyRestartNoticesForTest(): void {
+    PartyRestartNotices.clear();
+    LastStatusPolls.clear();
+}
+
+/**
  * [2026-10-14 cancel] The status reason a participant reads when its hunt ended. A hunt its player cancelled reads PLAYER_CANCELED
  * for that player and PARTY_MEMBER_CANCELED for the other roster members.
  */
@@ -132,6 +197,24 @@ export async function P2PCandidateStatus(PlayerId: string, PlayerMatchmakingResu
     if (PlayerMatchmakingResult.Source === "REALM_HUB") return RealmHubCandidateStatus(PlayerId, PlayerMatchmakingResult);
     const P2PHunt = await GetP2PRepositories().p2pHunts.findHunt(PlayerMatchmakingResult.GameSessionId);
     if (P2PHunt == undefined) return undefined;
+    // [2026-11-01] The party's leader started again while this member's game still asked about the old search: that search is answered
+    // as cancelled once, so the game ends it and follows the party's new hunt (PartyRestartNotice). The map keeps the new candidate.
+    const NowMs = Date.now();
+    const RestartedCandidate = TakePartyRestartCancel(PlayerId, PlayerMatchmakingResult, NowMs);
+    NoteStatusPoll(PlayerId, PlayerMatchmakingResult.CandidateId, NowMs);
+    if (RestartedCandidate !== undefined) {
+        logger.info(`[P2P] party hunt restarted: ${PlayerId}'s search ${RestartedCandidate} answered as cancelled (now ${PlayerMatchmakingResult.CandidateId})`);
+        return {
+            ...PlayerMatchmakingResult,
+            CandidateId: RestartedCandidate,
+            Ready: false,
+            Canceled: true,
+            StatusReason: "PARTY_HUNT_RESTARTED",
+            Host: "",
+            Port: 0,
+            ReadyAt: 0
+        };
+    }
     // [2026-10-11 B1] A clean end (COMPLETED) also ends the wait of a participant who never travelled; before, such a
     // session only ever ended as ABORTED.
     if (P2PHunt.state === "ABORTED" || P2PHunt.state === "COMPLETED") {
@@ -175,6 +258,20 @@ export async function P2PCandidateStatus(PlayerId: string, PlayerMatchmakingResu
     const Participant = P2PHunt.roster.find((entry) => entry.accountId === PlayerId);
     const SessionAcceptsTravel = ["HOST_READY", "ADMITTING", "RUNNING"].includes(P2PHunt.state);
     const RouteReady = Participant?.localBridgePort != undefined && Participant.localBridgeReadyAt != undefined;
+    // [2026-11-01] This member's launcher gave up joining (MarkJoinFailed): the game is told the search is over instead of waiting for a
+    // hunt it cannot reach. A route published later (a new join) wins.
+    if (Participant?.joinFailedAt != undefined && !RouteReady) {
+        logger.info(`[P2P] ${PlayerId}'s join of ${P2PHunt.sessionId} failed at ${Participant.joinFailedAt}: search answered as cancelled`);
+        return {
+            ...PlayerMatchmakingResult,
+            Ready: false,
+            Canceled: true,
+            StatusReason: "P2P_JOIN_FAILED",
+            Host: "",
+            Port: 0,
+            ReadyAt: 0
+        };
+    }
     if (SessionAcceptsTravel && RouteReady && !PlayerMatchmakingResult.Ready) {
         PlayerMatchmakingResult.Ready = true;
         PlayerMatchmakingResult.Host = "127.0.0.1";
@@ -201,7 +298,7 @@ export async function P2PCandidateStatus(PlayerId: string, PlayerMatchmakingResu
 export async function P2PPartyInstance(PartyId: string): Promise<MatchmakingResult | undefined> {
     const persisted = await GetP2PRepositories().p2pHunts.findActiveHuntForParty(PartyId);
     const first = persisted?.roster[0];
-    if (persisted == undefined || first == undefined) return undefined;
+    if (persisted == undefined || first == undefined) return await JoinedHuntInstance(PartyId);
     if (persisted.state === "RECOVERING" && persisted.fallbackHost != undefined && persisted.fallbackPort != undefined) {
         const recoveryAccountId = persisted.roster.find((entry) =>
             persisted.recoveryCandidateIds?.[entry.accountId] != undefined
@@ -236,7 +333,42 @@ export async function P2PPartyInstance(PartyId: string): Promise<MatchmakingResu
         HuntId: persisted.huntDefinitionId,
         Host: "",
         Port: 0,
-        ReadyAt: 0
+        ReadyAt: 0,
+        // [2026-10-23] For POST /party: a member after a results screen follows the party's return to Ramsgate as a city session.
+        GameMode: persisted.gameMode
+    };
+}
+
+/**
+ * [2026-10-21] The accounts on the roster of the party's active player-hosted or realm hunt (undefined without one). A party member
+ * left out of that hunt (a realm it may not enter, not in a game) is not on it, and POST /party gives the shared hunt only to those on it.
+ */
+export async function P2PPartyHuntRoster(PartyId: string): Promise<string[] | undefined> {
+    const persisted = await GetP2PRepositories().p2pHunts.findActiveHuntForParty(PartyId);
+    if (persisted != undefined) return persisted.roster.map((entry) => entry.accountId);
+    // [2026-11-09 evening] A party that joined another party's running hunt: its own members on that hunt's roster.
+    const joined = await GetP2PRepositories().p2pHunts.findLiveHuntJoinedByParty(PartyId);
+    return joined?.roster.filter((entry) => entry.joinedPartyId === PartyId).map((entry) => entry.accountId);
+}
+
+/**
+ * [2026-11-09 evening] The hunt a party joined while it ran (another party's public
+ * hunt), as POST /party shows it when the party has no hunt of its own: before, the party read as idle (QUEUED_FOR_START) while its members
+ * played in that hunt (seen live: members were back in Ramsgate about a minute later).
+ */
+async function JoinedHuntInstance(PartyId: string): Promise<MatchmakingResult | undefined> {
+    const joined = await GetP2PRepositories().p2pHunts.findLiveHuntJoinedByParty(PartyId);
+    const first = joined?.roster.find((entry) => entry.joinedPartyId === PartyId);
+    if (joined == undefined || first == undefined) return undefined;
+    return {
+        Ready: ["HOST_READY", "ADMITTING", "RUNNING"].includes(joined.state),
+        CandidateId: first.candidateId,
+        GameSessionId: joined.sessionId,
+        HuntId: joined.huntDefinitionId,
+        Host: "",
+        Port: 0,
+        ReadyAt: 0,
+        GameMode: joined.gameMode
     };
 }
 
@@ -339,6 +471,8 @@ export function SetHuntManifestResolverForTest(resolver: HuntManifestResolver | 
 export interface RealmHuntOption {
     realmId: string;
     hostAccountId: string;
+    /** [2026-11-09 open hunts] Players may join while it runs (controllers/openHunts.ts). */
+    lateJoin?: LateJoinOption;
 }
 
 type SoloPartyResolver = (accountId: string, buildId: string) => Promise<{ partyId: string; revision: number }>;
@@ -350,6 +484,7 @@ export function SetSoloPartyResolverForTest(resolver: SoloPartyResolver | undefi
 }
 
 /** [2026-10-14 realms S5] The requester's solo party: the party POST /party gives a player who has none (created on first use). */
+
 async function SoloPartyOf(accountId: string, buildId: string): Promise<{ partyId: string; revision: number }> {
     if (SoloPartyResolverForTest != undefined) return SoloPartyResolverForTest(accountId, buildId);
     const party = await GetOrCreateParty(accountId, buildId);
@@ -371,6 +506,16 @@ async function CreatePlayerHostedMatchmaking(
         // ending one - or one the requester already left - is superseded first; before, the party's next request
         // reused it (same hunt: the dead loopback port) or was refused (another hunt: a 400).
         const disposition = ClassifyExistingPartySession(existing, HuntId, Context.playerId);
+        // [2026-11-09 open hunts] A late member of the party (its hunt already admitting or running) joins it when the hunt takes late
+        // joiners, public or private, as the original's private Hunting Grounds let in "the Slayers in your current party".
+        // Only a request of a joinable kind joins (a Gauntlet start of the same island id never lands in the normal round).
+        if (disposition.action === "CONFLICT" && disposition.reason === "ROSTER_FROZEN" && existing.lateJoin != undefined
+            && IsLateJoinKind(HuntId, Context)) {
+            const late = PartyMembers.filter((member) => !existing.roster.some((entry) => entry.accountId === member && HoldsSeat(entry)));
+            const joined = await JoinLateHunt(Context, existing, late.length > 0 ? late : [Context.playerId], "PARTY_LATE_MEMBER", PartyId);
+            if (joined.joined) return { created: true };
+            return { created: false, reason: joined.reason };
+        }
         if (disposition.action === "CONFLICT") return { created: false, reason: `P2P_SESSION_${disposition.reason}` };
         if (disposition.action === "REUSE") {
             for (const participant of existing.roster) {
@@ -387,21 +532,10 @@ async function CreatePlayerHostedMatchmaking(
             return { created: true };
         }
         // [2026-10-15] A running Tier 0 hunt is drained, not fenced: its players keep their server until it ends (BeginDrainPartySession).
-        const superseded = disposition.action === "DRAIN"
-            ? await BeginDrainPartySession(existing, disposition.reason, Context.playerId)
-            : await SupersedePartySession(existing, disposition.reason, Context.playerId);
-        const outcome = superseded != undefined ? superseded.record.state : "already-moved-on";
-        logger.info(disposition.action === "DRAIN"
-            ? `[P2P] party ${PartyId} request for ${HuntId} drains session ${existing.sessionId} ` +
-                `state=${existing.state} reason=${disposition.reason} outcome=${outcome}`
-            : `[P2P] party ${PartyId} request for ${HuntId} supersedes session ${existing.sessionId} ` +
-                `state=${existing.state} reason=${disposition.reason} ended=${outcome}`);
-        if (superseded?.partyRevision != undefined) PartyRevision = superseded.partyRevision;
-        else {
-            // The session moved on concurrently; take the party's current revision for the new session.
-            const party = await GetP2PRepositories().parties.findById(PartyId);
-            if (party != undefined) PartyRevision = party.revision;
-        }
+        // [2026-11-09 evening] A public hunt that other players still play is detached instead and stays open (openHunts.ts ReleasePartySession).
+        const released = await ReleasePartySession(existing, disposition, { partyId: PartyId, huntId: HuntId, requesterId: Context.playerId,
+            members: PartyMembers });
+        if (released.partyRevision != undefined) PartyRevision = released.partyRevision;
     }
 
     let manifest: HuntLaunchManifest | undefined;
@@ -413,6 +547,10 @@ async function CreatePlayerHostedMatchmaking(
         manifest = undefined;
     }
     if (manifest == undefined) return { created: false, reason: "HUNT_MANIFEST_UNAVAILABLE" };
+    // [2026-10-18] A Gauntlet hunt's approved level rides in its map URL: the launcher passes the map path to the server unchanged and
+    // the runtime starts the server's URL with it, where the game reads the GauntletLevel option (UHuntSystemComponent).
+    const gauntletLevel = Number.isSafeInteger(Context.gauntletLevel) && Context.gauntletLevel! > 0 ? Context.gauntletLevel : undefined;
+    if (gauntletLevel !== undefined) manifest = { ...manifest, mapPath: `${manifest.mapPath}?GauntletLevel=${gauntletLevel}` };
     const sessionId = crypto.randomUUID();
     const now = new Date();
     const guardSeed = crypto.randomBytes(32).toString("hex");
@@ -447,24 +585,7 @@ async function CreatePlayerHostedMatchmaking(
         }
         // [2026-10-13] The hunt keeps the transport it starts with; the links above already carry its peer ids.
         const { coopTransport } = await GetP2POperationsPolicy(mongoSession);
-        const frozenLoadouts = await Promise.all(PartyMembers.map(async (accountId) => {
-            const characters = await repos.characters.findManyByUserId(accountId, mongoSession);
-            const character = characters.slice().sort((a, b) => a.characterId.localeCompare(b.characterId))[0];
-            const loadout = character == undefined ? undefined : await repos.loadouts.findByCharacterIdAndUserId(character.characterId, accountId, mongoSession);
-            const material = StableJson(loadout == undefined ? null : {
-                characterId: loadout.characterId,
-                userId: loadout.userId,
-                revision: loadout.revision ?? 0,
-                activeIndex: loadout.activeIndex ?? 0,
-                loadouts: CanonicalStoredJson(loadout.loadouts),
-                persistent: CanonicalStoredJson(loadout.persistent)
-            });
-            return { accountId, characterId: character?.characterId, loadoutRevision: loadout?.revision ?? 0,
-                activeIndex: loadout?.activeIndex ?? 0,
-                characterUpdateVersion: character?.updateVersion ?? 0,
-                characterDataDigest: crypto.createHash("sha256").update(character?.data ?? "NONE").digest("hex"),
-                digest: crypto.createHash("sha256").update(material).digest("hex") };
-        }));
+        const frozenLoadouts = await Promise.all(PartyMembers.map((accountId) => FrozenLoadoutOf(repos, accountId, mongoSession)));
         const activity = await repos.parties.setActivity({
             partyId: PartyId,
             expectedRevision: PartyRevision,
@@ -506,6 +627,7 @@ async function CreatePlayerHostedMatchmaking(
             behemothPath: manifest.behemothPath,
             expectedPlayerString: manifest.expectedPlayerString,
             guardCompletionMode: manifest.guardCompletionMode,
+            ...(gauntletLevel !== undefined ? { gauntletLevel } : {}),
             contentDigest,
             ruleVersion: process.env.HUNT_GUARD_RULE_VERSION ?? "observe-v1",
             rewardTableVersion: rewardPolicy?.ready ? rewardPolicy.snapshot.version : requestedRewardVersion,
@@ -525,7 +647,9 @@ async function CreatePlayerHostedMatchmaking(
                 realmId: realm.realmId,
                 hostParticipates: PartyMembers.includes(realm.hostAccountId),
                 hostAccountId: realm.hostAccountId,
-                hostSteamId: DeriveIcePeerId(realm.hostAccountId)
+                hostSteamId: DeriveIcePeerId(realm.hostAccountId),
+                // [2026-11-09 open hunts] Players may join while it runs (public), or the party's late members may (private).
+                ...(realm.lateJoin !== undefined ? { lateJoin: realm.lateJoin } : {})
             } : {})
         };
         await repos.p2pHunts.createHunt(hunt, mongoSession);
@@ -563,6 +687,15 @@ async function CreatePlayerHostedMatchmaking(
         });
     }
     logger.info(`[P2P] durable hunt session ${record.sessionId} froze party=${PartyId} revision=${record.partyRevision} roster=${record.roster.length}`);
+    // [2026-11-01] Members who had not arrived in the hunt this one replaces are told so (PartyRestartNotice).
+    if (existing != undefined && existing.sessionId !== record.sessionId) {
+        const restart = NotePartyRestart(existing, record, Context.playerId);
+        if (restart.noticed.length > 0) {
+            logger.info(`[P2P] party ${PartyId} started ${HuntId} again before ${restart.noticed.join(",")} arrived in ${existing.sessionId}:`
+                + ` party read as idle for ${PartyRestartIdleMs()} ms`
+                + (restart.cancelled.length > 0 ? `; old search answered as cancelled for ${restart.cancelled.join(",")}` : ""));
+        }
+    }
     await BeginHostSelection(record.sessionId);
     return { created: true };
 }
@@ -573,7 +706,8 @@ export async function RouteP2PHunt(Context: HuntRouteContext): Promise<HuntRoute
         partyMembers: PartyMembers, isHub } = Context;
     // [2026-10-14] Gauntlet is refused on every route until MYSTICPARADOX_GAUNTLET=on (the shared matchmaker refuses it first; this keeps
     // the route's own answer the same when it is called directly).
-    if (RefusesGauntletRequest(EffectiveHuntId)) {
+    // [2026-10-18] Per account (MYSTICPARADOX_GAUNTLET=testers). [2026-10-21] On by default; only off or testers refuses.
+    if (RefusesGauntletRequest(EffectiveHuntId, process.env, PartyMembers ?? [PlayerId])) {
         return { handled: true, result: Context.cancel(EffectiveHuntId, PartyMembers ?? [PlayerId], GAUNTLET_DISABLED_REASON) };
     }
     // [2026-10-14 realms S2, design section 3.1] A member whose presence is bound to a realm is routed to that realm, and never to
@@ -590,7 +724,8 @@ export async function RouteP2PHunt(Context: HuntRouteContext): Promise<HuntRoute
             return RouteRealmRequest(Context, realmPresence, {
                 createRealmHunt: async (requestContext, start) => CreatePlayerHostedMatchmaking(
                     requestContext, start.gameMode, start.huntId, start.partyId, start.partyRevision, start.members,
-                    { realmId: start.realmId, hostAccountId: start.hostAccountId }),
+                    { realmId: start.realmId, hostAccountId: start.hostAccountId,
+                        ...(start.lateJoin !== undefined ? { lateJoin: start.lateJoin } : {}) }),
                 soloParty: SoloPartyOf
             });
         }

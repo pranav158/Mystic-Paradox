@@ -8,6 +8,7 @@
 
 import {
     RealmBan,
+    RealmCuration,
     RealmHostingPatch,
     RealmInviteRecord,
     RealmJoinPolicy,
@@ -37,8 +38,17 @@ export interface RealmsRepository {
     findByHost(hostAccountId: string): Promise<RealmRecord | undefined>;
     /** Realms the account is in (the host's own realm included); newest membership order is not promised. */
     findByMember(accountId: string, limit: number): Promise<RealmRecord[]>;
-    /** Listed realms, online ones first. */
-    listListed(limit: number, offset: number): Promise<RealmRecord[]>;
+    /**
+     * Listed realms, online ones first. [2026-10-26] Featured ones before all others; a realm the operator hid is left out unless
+     * `includeHidden` (the manager's Discover page).
+     */
+    listListed(limit: number, offset: number, options?: { includeHidden?: boolean }): Promise<RealmRecord[]>;
+    /** [2026-10-26] Sets the operator's marks (null removes them). False when the realm does not exist. */
+    setCuration(realmId: string, curation: RealmCuration | null): Promise<boolean>;
+    /** [2026-10-26] Adds hosted seconds (0 to only move the mark) and sets when they were counted. */
+    accrueHosted(realmId: string, addSeconds: number, atIso: string): Promise<void>;
+    /** [2026-10-26] The realms that hosted the longest (listed or not), at most `limit`. */
+    listTopHosted(limit: number): Promise<RealmRecord[]>;
 
     /** Inserts a new realm; the name and the host account are each unique. */
     insertRealm(realm: RealmRecord): Promise<InsertRealmResult>;
@@ -51,6 +61,8 @@ export interface RealmsRepository {
     deleteRealmOfHost(realmId: string, hostAccountId: string): Promise<boolean>;
 
     setSettings(realmId: string, hostAccountId: string, settings: { joinPolicy?: RealmJoinPolicy; listed?: boolean }): Promise<boolean>;
+    /** [2026-10-20] Renames the host's own realm (its host's username changed); names stay unique. */
+    renameRealm(realmId: string, hostAccountId: string, name: string): Promise<"RENAMED" | "NAME_TAKEN" | "NOT_FOUND">;
     recordHeartbeat(realmId: string, hostAccountId: string, update: HeartbeatUpdate): Promise<boolean>;
 
     /**

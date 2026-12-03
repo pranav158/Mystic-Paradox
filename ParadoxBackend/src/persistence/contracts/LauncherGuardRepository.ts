@@ -35,6 +35,8 @@ export interface LauncherGuardHeartbeatEntry {
     riskScore: number;
     /** Why the score was given: DEBUGGER, UNEXPECTED_UNSIGNED:n, UNEXPECTED_SIGNED:n, PAGE_MISMATCH:n, WRITABLE_EXEC_OVER, PRIVATE_EXEC_OVER, PROCESS_CHANGED, MODULE_SET_CHANGED. */
     reasons: string[];
+    /** [2026-10-26] One plain sentence per reason (services/guardReasonDetails.ts). Absent on older heartbeats. */
+    details?: string[];
 }
 
 export const GUARD_HISTORY_LIMIT = 20;
@@ -68,6 +70,8 @@ export interface LauncherGuardSessionFilter {
     status?: LauncherGuardStatus;
     /** Sessions whose latest riskScore is at least this value. */
     minRisk?: number;
+    /** [2026-11-02] One account's sessions only (the dashboard's player profile: which modules, on which report). */
+    accountId?: string;
 }
 
 /** A module seen outside the expected set, across every account that reported it. */

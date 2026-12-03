@@ -25,11 +25,19 @@ export interface P2PIceConfig {
     /** Upper bound of a credential's lifetime; Cloudflare allows at most 48 hours. */
     maxCredentialTtlSeconds: number;
     /**
-     * The same bound for a realm hub (the realm's Ramsgate or Training on the host's PC), default 24 h: a hub runs for up to
-     * a day and its transport cannot take a new credential while it runs, so the launcher restarts the hub before the
-     * credential ends - a 3 h credential would restart every hub every 3 h. Optional so older config literals still work.
+     * The same bound for a realm hub (the realm's Ramsgate or Training on the host's PC), default 24 h. Optional so older config
+     * literals still work. [2026-10-17] A launcher with the relay credential refresh hands a running session a fresh credential
+     * before this one ends (session.rs refresh_due_relay_credentials); an older one restarts the hub.
      */
     realmHubCredentialTtlSeconds?: number;
+    /**
+     * [2026-10-17] A test aid for the relay credential refresh: the accounts named in P2P_RELAY_SHORT_TTL_ACCOUNTS (comma separated,
+     * at most 20) get relay credentials of P2P_RELAY_SHORT_TTL_SECONDS (1300-3600, default 1500) instead of the usual lifetime, so
+     * a refresh (20 minutes before the expiry) happens within minutes and the old credential's end is reached within the hour.
+     * Empty by default; never set it for players. Optional so older config literals still work.
+     */
+    shortTtlAccounts?: string[];
+    shortTtlSeconds?: number;
     /** Relay traffic an account may receive per calendar month (UTC); 0 = no quota. */
     monthlyRelayQuotaBytes: number;
     /** Transport configurations one account may request per hour. */
@@ -95,6 +103,9 @@ export function ReadP2PIceConfig(environment: NodeJS.ProcessEnv = process.env): 
         realmHubCredentialTtlSeconds: ReadBoundedInteger(environment.P2P_REALM_HUB_TURN_TTL_SECONDS, 86_400, 300, 172_800),
         monthlyRelayQuotaBytes: ReadBoundedInteger(environment.P2P_RELAY_MONTHLY_QUOTA_GB, 10, 0, 100_000) * GB,
         configsPerHour: ReadBoundedInteger(environment.P2P_ICE_CONFIGS_PER_HOUR, 30, 1, 1_000),
+        shortTtlAccounts: (environment.P2P_RELAY_SHORT_TTL_ACCOUNTS ?? "").split(",").map((value) => value.trim())
+            .filter((value) => /^[A-Za-z0-9_-]{1,64}$/.test(value)).slice(0, 20),
+        shortTtlSeconds: ReadBoundedInteger(environment.P2P_RELAY_SHORT_TTL_SECONDS, 1_500, 1_300, 3_600),
         analytics,
         transportKeySecret: keySecret != undefined && keySecret.length >= 32 ? keySecret : undefined
     };
@@ -115,6 +126,8 @@ export function P2PIceSummary(config: P2PIceConfig) {
         iceRelayQuotaGb: config.monthlyRelayQuotaBytes / GB,
         iceRelayQuotaMeasured: config.monthlyRelayQuotaBytes > 0 && config.turnProvider === "cloudflare" &&
             config.analytics != undefined,
-        iceTransportKeyConfigured: config.transportKeySecret != undefined
+        iceTransportKeyConfigured: config.transportKeySecret != undefined,
+        // [2026-10-17] The relay refresh test aid: how many accounts get short credentials (never their ids).
+        iceRelayShortTtlAccounts: config.shortTtlAccounts?.length ?? 0
     };
 }

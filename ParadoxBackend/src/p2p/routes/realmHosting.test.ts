@@ -228,7 +228,7 @@ test("hubs/start asks the host's PC to be eligible, and says why when it is not"
         assert.equal(none.json.error.reason, "HOST_PRESENCE_MISSING");
 
         // [2026-10-16] Commit headroom is what can end a server; low free physical memory is only logged (below).
-        kit.seedHostPresence(HOST, { commitHeadroomMiB: 2048 });
+        kit.seedHostPresence(HOST, { commitHeadroomMiB: 2047 });
         const memory = await Call("POST", START, HOST, { hubKind: "RAMSGATE" });
         ExpectError(memory, 409, "REALM_HOST_INELIGIBLE");
         assert.equal(memory.json.error.reason, "HOST_COMMIT_LOW");
@@ -237,7 +237,7 @@ test("hubs/start asks the host's PC to be eligible, and says why when it is not"
         assert.equal((await Call("POST", START, HOST, { hubKind: "RAMSGATE" })).json.error.reason, "HOST_CONSENT_REQUIRED");
         kit.seedHostPresence(HOST, { artifactsVerified: false });
         assert.equal((await Call("POST", START, HOST, { hubKind: "RAMSGATE" })).json.error.reason, "HOST_RUNTIME_UNVERIFIED");
-        // Guard is not asked at a hub start: the hub's process (what Guard verifies) exists only after it (14 Oct repro).
+        // The other checks come first: an outdated launcher is named even with a Guard block.
         kit.seedHostPresence(HOST, { guardVerified: false, launcherVersion: "0.0.9" });
         assert.equal((await Call("POST", START, HOST, { hubKind: "RAMSGATE" })).json.error.reason, "HOST_LAUNCHER_OUTDATED",
             "the other checks still apply with Guard unverified");
@@ -245,11 +245,14 @@ test("hubs/start asks the host's PC to be eligible, and says why when it is not"
         assert.equal((await Call("POST", START, HOST, { hubKind: "RAMSGATE" })).json.error.reason, "HOST_LAUNCHER_OUTDATED");
         assert.equal(kit.hunts.hunts.size, 0);
 
+        // [2026-10-25] The presence's Guard verdict is the Guard rules' (services/guardRules.ts): a PC they block cannot start a hub.
+        // A PC that does not play reports no required role, so it is never blocked for a missing report (the 14 Oct repro).
+        kit.seedHostPresence(HOST, { guardVerified: false });
+        assert.equal((await Call("POST", START, HOST, { hubKind: "RAMSGATE" })).json.error.reason, "HOST_GUARD_UNVERIFIED");
+
         // A slow link is not a reason here, and 3 GiB is enough for the realm's per-server floor.
-        // A slow link is not a reason here, 3 GiB is enough for the realm's per-server floor, and an unverified Guard (no game
-        // running, no hub process yet) does not stop the start.
         kit.seedHostPresence(HOST, { worstPeerRttMs: 1500, jitterMs: 500, packetLossPercent: 40, freePhysicalMemoryMiB: 3100, commitHeadroomMiB: 4200,
-            guardVerified: false });
+            guardVerified: true });
         assert.equal((await Call("POST", START, HOST, { hubKind: "RAMSGATE" })).status, 200);
     });
 });

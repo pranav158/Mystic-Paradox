@@ -393,49 +393,6 @@ function PresenceBody(overrides: Record<string, unknown> = {}) {
     };
 }
 
-test("a realm host with no client submits host-only presence: accepted only with its host Guard healthy AND a live realm session", async () => {
-    await WithKit(async (kit) => {
-        const hostGuard = crypto.randomUUID();
-        const hostOnly = (extra: Record<string, unknown> = {}) => PresenceBody({
-            realmHostSessions: 1, guardRequiredRoles: ["host"], guardSessions: [{ role: "host", guardSessionId: hostGuard }], ...extra
-        });
-
-        // The host's Guard is healthy, but no realm session runs: the reported count alone does not stand the client role down.
-        kit.healthyGuard(HOST, hostGuard, "host");
-        await assert.rejects(() => SubmitHostPresence(HOST, hostOnly()), (error: unknown) =>
-            error instanceof LauncherApiError && error.code === "GUARD_REQUIRED");
-
-        // A live Ramsgate hub of the realm (the server's own record) and the healthy host Guard: accepted.
-        await StartRunningHub(kit);
-        const accepted = await SubmitHostPresence(HOST, hostOnly());
-        assert.equal(accepted.accepted, true);
-        assert.equal(accepted.guardVerified, true);
-        assert.equal(kit.hunts.hostPresences.get(HOST)?.realmHostSessions, 1);
-    });
-
-    await WithKit(async (kit) => {
-        // A live session but no healthy host Guard. In enforce mode: still refused (the Guard is never waived).
-        await StartRunningHub(kit);
-        const hostGuard = crypto.randomUUID();
-        const Body = PresenceBody({
-            realmHostSessions: 1, guardRequiredRoles: ["host"], guardSessions: [{ role: "host", guardSessionId: hostGuard }]
-        });
-        const Previous = process.env.MYSTICPARADOX_GUARD_MODE;
-        process.env.MYSTICPARADOX_GUARD_MODE = "enforce";
-        try {
-            await assert.rejects(() => SubmitHostPresence(HOST, Body), (error: unknown) =>
-                error instanceof LauncherApiError && error.code === "GUARD_REQUIRED");
-        } finally {
-            if (Previous === undefined) delete process.env.MYSTICPARADOX_GUARD_MODE;
-            else process.env.MYSTICPARADOX_GUARD_MODE = Previous;
-        }
-        // The default (observe): the same report is accepted; the refusal it would make is logged, not applied.
-        const observed = await SubmitHostPresence(HOST, Body);
-        assert.equal(observed.accepted, true);
-        assert.equal(observed.guardVerified, false);
-    });
-});
-
 // [2026-10-14 M1] A realm hunt takes its launch manifest from the Metagame's own hunt tables: the real request path, with the
 // DeployServer address pointing at nothing. No manifest request may leave the process.
 test("a realm hunt is created with its manifest from the local hunt tables, and DeployServer is never asked", async () => {

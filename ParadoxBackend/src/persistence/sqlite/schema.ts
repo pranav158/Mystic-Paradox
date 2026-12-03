@@ -41,7 +41,9 @@ export interface TableSpec {
 // [2026-10-15] emailCodes: the one-time email codes, purged past their expiry (contracts/EmailCodeRepository.ts).
 export const TTL_TABLES = ["refreshSessions", "gameExchangeCodes", "discordOAuthTransactions", "emailCodes", "adminSessions", "economyDaily",
     // [2026-10-14] Activity monitor rows, kept about 400 days (persistence/mongo/indexes.ts has the matching TTL indexes).
-    "playerActivityDaily", "activityHunts", "slayersPathUnlocks", "activityFlags"] as const;
+    "playerActivityDaily", "activityHunts", "slayersPathUnlocks", "activityFlags",
+    // [2026-10-30] Play sessions, the same 400 days.
+    "activitySessions"] as const;
 
 /**
  * [2026-10-14] Tables whose ttlAt lives in the document only (no generated column, so an existing database needs no migration):
@@ -95,8 +97,71 @@ export const TABLES: TableSpec[] = [
         columns: { userId: "userId", seasonId: "seasonId" },
         indexes: [{ name: "escalationProgress_user_season", columns: ["userId", "seasonId"] }]
     },
+    {
+        // [2026-10-18] Gauntlet progress per account and season; the second index serves the season leaderboard.
+        name: "gauntletProgress",
+        columns: { userId: "userId", seasonId: "seasonId", highestLevel: "highestLevel", bestRemainingSec: "bestRemainingSec", bestAt: "bestAt" },
+        indexes: [
+            { name: "gauntletProgress_user_season", columns: ["userId", "seasonId"] },
+            { name: "gauntletProgress_season_rank", columns: ["seasonId", "highestLevel DESC", "bestRemainingSec DESC", "bestAt"] }
+        ]
+    },
+    {
+        // [2026-10-23] The won trials, _id = runKey::userId; the first index serves a week's board, the second the player-deletion cascade.
+        name: "trialsRuns",
+        columns: { trialRow: "trialRow", completionMs: "completionMs", at: "at", userId: "userId" },
+        indexes: [
+            { name: "trialsRuns_row_time", columns: ["trialRow", "completionMs", "at"] },
+            { name: "trialsRuns_userId", columns: ["userId"] }
+        ]
+    },
     { name: "bountyStates" },
     { name: "cooldownStates" },
+    // [2026-10-20] _id = userId; the userId key column serves the player-deletion cascade.
+    { name: "trackedObjectives", columns: { userId: "userId" }, indexes: [{ name: "trackedObjectives_userId", columns: ["userId"] }] },
+    // [2026-11-04] Slayer Link, _id = userId; the userId key column serves the player-deletion cascade.
+    { name: "slayerLinks", columns: { userId: "userId" }, indexes: [{ name: "slayerLinks_userId", columns: ["userId"] }] },
+    // [2026-11-07] A weapon's trackers, _id = userId:weaponId; the userId key column serves the player-deletion cascade.
+    { name: "weaponTrackers", columns: { userId: "userId" }, indexes: [{ name: "weaponTrackers_userId", columns: ["userId"] }] },
+    // [2026-10-21] _id = userId; the userId key column serves the player-deletion cascade.
+    { name: "testChannelAccounts", columns: { userId: "userId" }, indexes: [{ name: "testChannelAccounts_userId", columns: ["userId"] }] },
+    // [2026-10-24] Support a Creator (services/creatorProgram.ts), as the MongoDB collections: settings, kits, creators (userId: the
+    // creator's account, for the player-deletion cascade), codes (_id = the lower-case code), current supports (_id = userId), every
+    // (creator, player) pair and the reward claims.
+    { name: "creatorProgram" },
+    { name: "creatorKits" },
+    { name: "creators", columns: { userId: "userId" }, indexes: [{ name: "creators_userId", columns: ["userId"] }] },
+    { name: "creatorCodes", columns: { creatorId: "creatorId" }, indexes: [{ name: "creatorCodes_creatorId", columns: ["creatorId"] }] },
+    {
+        name: "creatorSupports",
+        columns: { userId: "userId", creatorId: "creatorId" },
+        indexes: [{ name: "creatorSupports_userId", columns: ["userId"] }, { name: "creatorSupports_creatorId", columns: ["creatorId"] }]
+    },
+    {
+        name: "creatorSupporters",
+        columns: { creatorId: "creatorId", userId: "userId", firstAt: "firstAt" },
+        indexes: [{ name: "creatorSupporters_creator_first", columns: ["creatorId", "firstAt DESC"] }, { name: "creatorSupporters_userId", columns: ["userId"] }]
+    },
+    {
+        name: "creatorClaims",
+        columns: { creatorId: "creatorId", status: "status", kind: "kind", recipientUserId: "recipientUserId", supporterUserId: "supporterUserId", createdAt: "createdAt" },
+        indexes: [
+            { name: "creatorClaims_createdAt", columns: ["createdAt DESC"] },
+            { name: "creatorClaims_creator", columns: ["creatorId", "createdAt DESC"] },
+            { name: "creatorClaims_recipient", columns: ["recipientUserId"] },
+            { name: "creatorClaims_supporter", columns: ["supporterUserId"] }
+        ]
+    },
+    {
+        // [2026-10-27] Item packs queued for an account (services/grantPacks.ts).
+        name: "packDeliveries",
+        columns: { userId: "userId", status: "status", source: "source", runId: "runId", queuedAt: "queuedAt" },
+        indexes: [
+            { name: "packDeliveries_user_status", columns: ["userId", "status"] },
+            { name: "packDeliveries_queuedAt", columns: ["queuedAt DESC"] },
+            { name: "packDeliveries_run", columns: ["runId"] }
+        ]
+    },
     {
         name: "inventoryTransactions",
         columns: { userId: "userId", characterId: "characterId", transactionId: "transactionId" },
@@ -216,6 +281,15 @@ export const TABLES: TableSpec[] = [
             { name: "activityHunts_ttlAt", columns: ["ttlAt"] }
         ]
     },
+    // [2026-10-30] Play sessions (ActivitySessionRecord), added without a schema version change as the tables above.
+    {
+        name: "activitySessions",
+        columns: { userId: "userId", startedAt: "startedAt", ttlAt: "ttlAt" },
+        indexes: [
+            { name: "activitySessions_userId_started", columns: ["userId", "startedAt DESC"] },
+            { name: "activitySessions_ttlAt", columns: ["ttlAt"] }
+        ]
+    },
     {
         name: "slayersPathUnlocks",
         columns: { userId: "userId", unlockedAt: "unlockedAt", ttlAt: "ttlAt" },
@@ -251,6 +325,26 @@ export const TABLES: TableSpec[] = [
         indexes: [
             { name: "partyOutbox_state_created", columns: ["state", "createdAt"] },
             { name: "partyOutbox_party_revision", columns: ["partyId", "partyRevision"] }
+        ]
+    },
+    // [2026-10-21] Guilds (contracts/GuildRepository.ts), added without a schema version change (EnsureTablesExist creates them).
+    // Names and nameplates are unique in lower case; one membership per account (_id); one invite per guild and account.
+    {
+        name: "guilds",
+        columns: { nameNormalized: "nameNormalized", nameplateNormalized: "nameplateNormalized" },
+        indexes: [
+            { name: "guilds_nameNormalized", columns: ["nameNormalized"], unique: true },
+            { name: "guilds_nameplateNormalized", columns: ["nameplateNormalized"], unique: true }
+        ]
+    },
+    { name: "guildMemberships", columns: { guildId: "guildId" }, indexes: [{ name: "guildMemberships_guildId", columns: ["guildId"] }] },
+    {
+        name: "guildInvites",
+        columns: { guildId: "guildId", accountId: "accountId", inviterAccountId: "inviterAccountId", createdAt: "createdAt" },
+        indexes: [
+            { name: "guildInvites_guild_account", columns: ["guildId", "accountId"], unique: true },
+            { name: "guildInvites_account_created", columns: ["accountId", "createdAt"] },
+            { name: "guildInvites_inviter", columns: ["inviterAccountId"] }
         ]
     }
 ];

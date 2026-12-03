@@ -69,7 +69,11 @@ export const CORE_ACCOUNT_DELETION_EXEMPTIONS: AccountDeletionExemption[] = [
     { collection: Collections.OperationsPolicy, reason: "the operator policy singleton; no account data" },
     // [2026-10-15] The launcher notices singleton: the operator's announcements and tags, no player data (the manager's audit record names the operator).
     { collection: Collections.LauncherNotices, reason: "the launcher notices singleton; no account data" },
-    { collection: Collections.AccountDeletions, reason: "the pseudonymous tombstones written by the erasure itself" }
+    { collection: Collections.AccountDeletions, reason: "the pseudonymous tombstones written by the erasure itself" },
+    // [2026-10-24] Support a Creator: the operator's settings, kits and codes name no player (only the operator who edited them).
+    { collection: Collections.CreatorProgram, reason: "the creator program settings singleton; no account data" },
+    { collection: Collections.CreatorKits, reason: "reward kits the operator made; no account data" },
+    { collection: Collections.CreatorCodes, reason: "creator codes the operator made; no account data" }
 ];
 
 /** The launcher account document itself (the `accounts` collection), removed by the caller after the steps. */
@@ -171,6 +175,50 @@ export function CoreAccountDeletionSteps(): AccountDeletionStep[] {
             match: (c) => ({ $or: [{ recipientAccountIds: c.userId }, { "payload.accountId": c.userId }, { "payload.actorAccountId": c.userId }] })
         },
 
+        // [2026-10-21] Guilds: a guild of the account alone is removed; otherwise the account leaves it, and a guild it led passes to
+        // the earliest-joined officer, else the earliest-joined member (mapping/guildMembership.ts, the same rule for SQLite).
+        {
+            kind: "delete", collection: Collections.Guilds, description: "guilds of the account alone",
+            match: (c) => ({ members: { $size: 1 }, "members.accountId": c.userId })
+        },
+        {
+            kind: "update", collection: Collections.Guilds, description: "guilds the account is in",
+            match: (c) => ({ "members.accountId": c.userId }),
+            update: (c) => [
+                { $set: { members: { $filter: { input: "$members", as: "member", cond: { $ne: ["$$member.accountId", c.userId] } } } } },
+                {
+                    $set: {
+                        leaderAccountId: {
+                            $cond: [{ $eq: ["$leaderAccountId", c.userId] }, {
+                                $let: {
+                                    vars: { officer: { $arrayElemAt: [{ $filter: { input: "$members", as: "member", cond: { $eq: ["$$member.rank", "officer"] } } }, 0] } },
+                                    in: { $ifNull: ["$$officer.accountId", { $arrayElemAt: ["$members.accountId", 0] }] }
+                                }
+                            }, "$leaderAccountId"]
+                        }
+                    }
+                },
+                {
+                    $set: {
+                        members: {
+                            $map: {
+                                input: "$members", as: "member",
+                                in: { $cond: [{ $and: [{ $eq: ["$$member.accountId", "$leaderAccountId"] }, { $ne: ["$$member.rank", "leader"] }] },
+                                    { $mergeObjects: ["$$member", { rank: "leader", updatedAt: c.now }] }, "$$member"] }
+                            }
+                        },
+                        revision: { $add: ["$revision", 1] },
+                        updatedAt: c.now
+                    }
+                }
+            ]
+        },
+        { kind: "delete", collection: Collections.GuildMemberships, description: "guild membership", match: (c) => ({ _id: c.userId }) },
+        {
+            kind: "delete", collection: Collections.GuildInvites, description: "guild invites sent or received",
+            match: (c) => ({ $or: [{ accountId: c.userId }, { inviterAccountId: c.userId }] })
+        },
+
         // Game data.
         { kind: "delete", collection: Collections.Wallets, description: "currency wallet", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
         { kind: "delete", collection: Collections.PlayerJourney, description: "player journey", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
@@ -179,12 +227,37 @@ export function CoreAccountDeletionSteps(): AccountDeletionStep[] {
         { kind: "delete", collection: Collections.ProgressionObjectiveEvents, description: "progression objective events", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.ProgressionTransactions, description: "progression transactions", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.EscalationProgress, description: "escalation progress", match: (c) => ({ userId: c.userId }) },
+        { kind: "delete", collection: Collections.GauntletProgress, description: "gauntlet progress", match: (c) => ({ userId: c.userId }) },
+        // [2026-10-23] One document per player and run: a group run keeps its other players' documents.
+        { kind: "delete", collection: Collections.TrialsRuns, description: "trials leaderboard runs", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.BountyStates, description: "bounty board state", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
         { kind: "delete", collection: Collections.CooldownStates, description: "cooldowns", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
+        { kind: "delete", collection: Collections.TrackedObjectives, description: "tracked quests and craftables", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
+        // [2026-11-04] The account's Slayer Link slots and requests (a partner's side ends with its link).
+        // [2026-11-07] The account's weapon trackers (one document per weapon).
+        { kind: "delete", collection: Collections.WeaponTrackers, description: "weapon trackers", match: (c) => ({ userId: c.userId }) },
+        { kind: "delete", collection: Collections.SlayerLinks, description: "Slayer Link slots and requests", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
+        { kind: "delete", collection: Collections.TestChannelAccounts, description: "the account's test channel grant", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
+        // [2026-10-24] Support a Creator: whom the account supports, its supporter rows, the reward claims it received or caused, and
+        // its link as a creator (the creator stays, without an account).
+        { kind: "delete", collection: Collections.CreatorSupports, description: "the creator the account supports", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },
+        { kind: "delete", collection: Collections.CreatorSupporters, description: "creators the account supported", match: (c) => ({ userId: c.userId }) },
+        {
+            kind: "delete", collection: Collections.CreatorClaims, description: "creator rewards the account received or caused",
+            match: (c) => ({ $or: [{ recipientUserId: c.userId }, { supporterUserId: c.userId }] })
+        },
+        {
+            kind: "update", collection: Collections.Creators, description: "the account's link as a creator (removed)",
+            match: (c) => ({ userId: c.userId }),
+            update: () => ({ $unset: { userId: "" } })
+        },
         { kind: "delete", collection: Collections.EconomyDaily, description: "daily economy totals", match: (c) => ({ userId: c.userId }) },
+        // [2026-10-27] Item packs queued for the account.
+        { kind: "delete", collection: Collections.PackDeliveries, description: "item packs queued for the account", match: (c) => ({ userId: c.userId }) },
         // [2026-10-14] The activity monitor (src/activity): daily counters, hunt rows (the host row too), unlock history and flags.
         { kind: "delete", collection: Collections.PlayerActivityDaily, description: "daily activity counters", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.ActivityHunts, description: "hunt participation rows", match: (c) => ({ userId: c.userId }) },
+        { kind: "delete", collection: Collections.ActivitySessions, description: "play sessions", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.SlayersPathUnlocks, description: "Slayer's Path unlock history", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.ActivityFlags, description: "activity review flags", match: (c) => ({ userId: c.userId }) },
         { kind: "delete", collection: Collections.Entitlements, description: "entitlements", match: (c) => ({ $or: [{ _id: c.userId }, { userId: c.userId }] }) },

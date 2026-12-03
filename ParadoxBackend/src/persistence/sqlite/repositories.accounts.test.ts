@@ -139,6 +139,35 @@ test("launcher accounts: the admin list filters, searches case-insensitively, so
     assert.deepEqual(Page.accounts.map((Entry) => Entry.userId), ["c", "a"]);
     assert.equal(Page.total, 4, "total ignores the page");
     assert.equal((await repos.launcherAccounts.listForAdmin({ skip: 0, limit: 0 })).accounts.length, 4, "limit 0 means no limit, as in MongoDB");
+
+    await repos.launcherAccounts.updateRoles("c", ["player", "tester"], { rolesUpdatedAt: NOW, rolesUpdatedBy: "root" });
+    const Testers = await repos.launcherAccounts.listForAdmin({ role: "tester", skip: 0, limit: 10 });
+    assert.deepEqual(Testers.accounts.map((Entry) => Entry.userId), ["c"], "only accounts holding the role");
+    assert.equal(Testers.total, 1);
+    assert.equal((await repos.launcherAccounts.listForAdmin({ role: "tester", search: "alpha", skip: 0, limit: 10 })).total, 0, "role and search combine");
+    assert.equal((await repos.launcherAccounts.listForAdmin({ role: "test", skip: 0, limit: 10 })).total, 0, "a role matches whole, not as a prefix");
+
+    // [2026-10-19] "none": no tester, staff or admin role ("player" alone, or a legacy row without roles).
+    await repos.launcherAccounts.updateRoles("b", ["player", "staff"], { rolesUpdatedAt: NOW, rolesUpdatedBy: "root" });
+    const Players = await repos.launcherAccounts.listForAdmin({ role: "none", skip: 0, limit: 10 });
+    assert.deepEqual(Players.accounts.map((Entry) => Entry.userId), ["a", "legacy"]);
+    assert.equal(Players.total, 2);
+    assert.equal((await repos.launcherAccounts.listForAdmin({ role: "none", search: "alpha", skip: 0, limit: 10 })).total, 1, "none and search combine");
+
+    // [2026-10-26] A search also matches the accounts its Discord identities name (the admin player search: Discord username or id).
+    assert.deepEqual((await repos.launcherAccounts.listForAdmin({ search: "zz-none", searchUserIds: ["c"], skip: 0, limit: 10 })).accounts.map((E) => E.userId), ["c"]);
+    assert.deepEqual((await repos.launcherAccounts.listForAdmin({ search: "alpha", searchUserIds: ["c"], skip: 0, limit: 10 })).accounts.map((E) => E.userId), ["c", "a"]);
+});
+
+test("Discord identities: the admin search matches the exact Discord user id or a part of the Discord username", async () => {
+    const { repos } = Realm("acc-identity-search");
+    await repos.authIdentities.create({ provider: "discord", providerSubject: "300000000000000001", userId: "u1", providerUsername: "MysticFox", linkedAt: NOW });
+    await repos.authIdentities.create({ provider: "discord", providerSubject: "300000000000000002", userId: "u2", providerUsername: "playertwo", linkedAt: NOW });
+    assert.deepEqual((await repos.authIdentities.searchByDiscord("300000000000000002", 10)).map((E) => E.userId), ["u2"], "the exact id");
+    assert.deepEqual((await repos.authIdentities.searchByDiscord("3000000000", 10)).map((E) => E.userId), [], "a part of an id is not a match");
+    assert.deepEqual((await repos.authIdentities.searchByDiscord("mystic", 10)).map((E) => E.userId), ["u1"], "case-insensitive username part");
+    assert.deepEqual(await repos.authIdentities.searchByDiscord("  ", 10), []);
+    assert.equal((await repos.authIdentities.searchByDiscord("r", 1)).length, 1, "at most the limit");
 });
 
 test("Discord identities: one subject links to one account", async () => {

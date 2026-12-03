@@ -81,7 +81,7 @@ export class InMemoryRealmHubRepository implements RealmHubRepository {
         candidateId: string; now: string; expiresAt: string;
     }): { record: RealmHubPresenceRecord; outcome: EntryRequestOutcome } {
         const existing = this.get(input.sessionId, input.accountId);
-        const decision = DecideEntryRequest(existing, input.now);
+        const decision = DecideEntryRequest(existing, input.now, input.generation);
         if (decision === "CREATE") {
             const record: RealmHubPresenceRecord = {
                 sessionId: input.sessionId, generation: input.generation, realmId: input.realmId, accountId: input.accountId,
@@ -95,6 +95,7 @@ export class InMemoryRealmHubRepository implements RealmHubRepository {
             if (input.expiresAt > existing!.expiresAt) existing!.expiresAt = input.expiresAt;
             return { record: Copy(existing!), outcome: "REUSED" };
         }
+        if (decision === "KEEP") return { record: Copy(existing!), outcome: "KEPT" };
         const next: RealmHubPresenceRecord = {
             ...existing!, generation: input.generation, realmId: input.realmId, peerId: input.peerId, state: "PENDING",
             candidateId: input.candidateId, requestedAt: input.now, expiresAt: input.expiresAt, entryEpoch: existing!.entryEpoch + 1
@@ -140,6 +141,15 @@ export class InMemoryRealmHubRepository implements RealmHubRepository {
         return [...this.rows.values()]
             .filter((row) => row.sessionId === sessionId && row.generation === generation && states.includes(row.state))
             .sort((a, b) => (a.requestedAt < b.requestedAt ? -1 : a.requestedAt > b.requestedAt ? 1 : 0))
+            .slice(0, limit).map(Copy);
+    }
+
+    async listDepartedSince(sessionId: string, generation: number, since: string, limit: number,
+        _session?: ClientSession): Promise<RealmHubPresenceRecord[]> {
+        return [...this.rows.values()]
+            .filter((row) => row.sessionId === sessionId && row.generation === generation &&
+                ((row.state === "LEFT" && row.leftAt != undefined && row.leftAt >= since) ||
+                 (row.state === "LOST" && row.lostAt != undefined && row.lostAt >= since)))
             .slice(0, limit).map(Copy);
     }
 

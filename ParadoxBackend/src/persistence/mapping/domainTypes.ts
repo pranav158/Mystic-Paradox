@@ -83,6 +83,12 @@ export interface InventoryTransactionRecord {
     result?: unknown;
     createdAt: string;
     completedAt?: string;
+    /** [2026-10-18] An operator grant's note (services/operatorGrants.ts): what it added, so a revert can take it back. */
+    operatorGrant?: unknown;
+    /** [2026-10-18] The note of a revert of an operator grant. */
+    operatorGrantRevert?: unknown;
+    /** [2026-10-24] A Support a Creator reward's note (services/creatorProgram.ts): the claim, its kind, creator, code and kit. */
+    creatorReward?: unknown;
 }
 
 export interface LoadoutRecord {
@@ -185,8 +191,12 @@ export interface ProgressionTrackRecord {
     updatedAt: string;
     /** [2026-10-11] ExperienceTrack_Weapon_* only: the last weapon reforge (controllers/reforge.ts). */
     reforge?: WeaponReforgeState;
-    /** [2026-10-11] PrestigeTrack_* only: prestige levels whose reward was already paid (wallet.ts). */
+    /** [2026-10-11] PrestigeTrack_* only: prestige levels whose reward was already paid (wallet.ts). [2026-11-06] On a track with a
+     *  premium pass (a season's Hunt Pass): the levels whose free share was paid. */
     prestigeClaimed?: number;
+    /** [2026-11-06] The levels of a premium-pass track whose premium share was paid (wallet.ts). Absent on older rows: no premium share
+     *  counts as paid (the game claims each premium share once). */
+    prestigePremiumClaimed?: number;
 }
 
 /**
@@ -234,6 +244,50 @@ export interface StoredBounty {
     claimedAt?: string;
     /** The one currency grant this claim funded (season challenges: Cache Coins) - a claim funds at most one. */
     rewardCredit?: { catalogId: string; amount: number; transactionId: string; at: string };
+    /** [2026-10-17] Backend time the game deleted this instance (POST /bounty/delete: a claimed drafted bounty, or a reset). A
+     *  deleted instance is never served again, and no later save of the same instance brings it back (src/bountyState.ts). */
+    deletedAt?: string;
+}
+
+/**
+ * [2026-10-20] The quests and craftables an account tracks (GET/POST /progression/tracked_objectives): the game's own lists, kept as it
+ * sends them (bounded by controllers/trackedObjectives.ts). One record per account.
+ */
+/** [2026-10-21] An account the dashboard put on the test channel (persistence/contracts/TestChannelRepository.ts). */
+export interface TestChannelGrantRecord {
+    userId: string;
+    grantedAt: string;
+    /** The admin account that granted it. */
+    grantedBy: string;
+    reason?: string;
+}
+
+export interface TrackedObjectivesRecord {
+    userId: string;
+    currentSet: string;
+    omittedQuests: string[];
+    trackedQuests: string[];
+    /** The game's craftable entries as sent (strings or small objects). */
+    trackedCraftables: unknown[];
+    updatedAt: string;
+}
+
+/**
+ * [2026-11-07] One weapon's trackers (the Weapon Part: Tracker items, such as Dodges): which tracker sits in which tracker slot and its
+ * count. The game's hunt and hub servers add a tracker (POST /weapon_tracker/<account>/<weapon>/<slot>), save the counts
+ * (PUT /weapon_tracker/<account>/<weapon>) and read them back (GET); routes/progression.ts. One record per account and weapon.
+ */
+export interface WeaponTrackerEntry {
+    slot: number;
+    progress: number;
+    trackerId: string;
+}
+
+export interface WeaponTrackersRecord {
+    userId: string;
+    weaponId: string;
+    trackers: WeaponTrackerEntry[];
+    updatedAt: string;
 }
 
 export interface BountyStateRecord {
@@ -258,6 +312,63 @@ export interface CooldownStateRecord {
     updateVersion: number;
     createdAt: string;
     updatedAt: string;
+}
+
+/** [2026-10-18] One player's Gauntlet progress in one season (gauntlet/gauntletProgress.ts). */
+export interface GauntletProgressRecord {
+    userId: string;
+    /** The season's gauntlet id (gauntlet/gauntletSeason.ts). */
+    seasonId: string;
+    /** Highest level completed (0 = none). */
+    highestLevel: number;
+    /** Most time left on a completion of highestLevel, in seconds. */
+    bestRemainingSec: number;
+    /** When highestLevel / bestRemainingSec were set: the earlier result ranks first on a tie. */
+    bestAt: string;
+    /** Every level completed this season, ascending. */
+    levelsCompleted: number[];
+    /** Levels whose Crest was paid. */
+    crestLevels: number[];
+    /** [2026-11-07] Guild milestone levels (every 5th level of the player's guild) whose Crest the player claimed ("Claim rewards"). */
+    guildCrestLevels?: number[];
+    /** Hunt sessions already counted (newest last, bounded): a report is counted once. */
+    processedRuns: string[];
+    /** Set once this season's unspent Crests became faded Crests (after the season), with the amount moved. */
+    fadedAt?: string;
+    fadedAmount?: number;
+    /** Set once the faded Crests expired (after the Last Chance window). */
+    fadeExpiredAt?: string;
+    updateVersion: number;
+    createdAt: string;
+    updatedAt: string;
+}
+
+/**
+ * [2026-10-23] One player's place in one won trial (controllers/trials.ts, trials/trialsBoards.ts): one record per player and run, so a
+ * group run is the records that share its runKey, and deleting an account removes only its own records.
+ */
+export interface TrialsRunRecord {
+    /** The run: the realm hunt that reported it ("<session>:<generation>"), or "gameserver:<the game's session id>". */
+    runKey: string;
+    userId: string;
+    /** The hunt's weekly matchmaker row (Arena_MatchmakerHunt_<Easy|Hard|Elite>_NNN): the board's key. */
+    trialRow: string;
+    /** The trial id the hunt server sent (the game's own form). */
+    reportedTrialId: string;
+    difficulty: number;
+    /** Elapsed time of the run in ms (lower ranks first). */
+    completionMs: number;
+    objectivesCompleted: number;
+    /** The game's EWeaponType of the player's weapon. */
+    weapon: number;
+    playerRoleId: string;
+    /** Players in the run (1 = solo). */
+    partySize: number;
+    /** The game's session id ("<build>/<session>"). */
+    sessionId: string;
+    /** The realm host that reported it (absent for a gameserver key). */
+    hostAccountId?: string;
+    at: string;
 }
 
 export interface EscalationProgressRecord {
@@ -296,4 +407,121 @@ export interface ProgressionObjectiveEventRecord {
     /** Raw JSON text blob of the exact request body received, exactly as posted. */
     rawBody: string;
     receivedAt: string;
+}
+
+// [2026-10-24] Support a Creator (services/creatorProgram.ts): creators, their codes, reward kits linked to them, whom each
+// player supports, and every reward claim. Everything is set from the manager's Creators page.
+
+/** One line of a reward kit: a currency or stackable item and its amount. `label` is the dashboard's name for it (display only). */
+export interface CreatorKitLine {
+    catalogId: string;
+    amount: number;
+    label?: string;
+}
+
+/** A reward kit (_id = kitId). An archived kit can no longer be linked; links made before keep paying it. */
+export interface CreatorRewardKitRecord {
+    kitId: string;
+    name: string;
+    description?: string;
+    items: CreatorKitLine[];
+    archived: boolean;
+    createdAt: string;
+    createdBy: string;
+    updatedAt: string;
+    updatedBy: string;
+    version: number;
+}
+
+/** A creator reward at a number of distinct supporters (paid once per creator and milestone). */
+export interface CreatorMilestone {
+    supporters: number;
+    kitId: string;
+}
+
+/** A creator (_id = creatorId). `userId` is the creator's own account: creator rewards go there, and it may not support itself. */
+export interface CreatorRecord {
+    creatorId: string;
+    name: string;
+    userId?: string;
+    active: boolean;
+    note?: string;
+    /** The kit a player gets for supporting this creator, unless the code names its own. */
+    supporterKitId?: string;
+    /** The kit the creator gets for each new supporter (once per supporter). */
+    perSupporterKitId?: string;
+    milestones: CreatorMilestone[];
+    createdAt: string;
+    createdBy: string;
+    updatedAt: string;
+    updatedBy: string;
+    version: number;
+}
+
+/** A code players type in the store (_id = the code in lower case; `code` keeps the creator's spelling). */
+export interface CreatorCodeRecord {
+    code: string;
+    creatorId: string;
+    active: boolean;
+    /** Overrides the creator's supporter kit for players who use this code. */
+    supporterKitId?: string;
+    createdAt: string;
+    createdBy: string;
+    updatedAt: string;
+    updatedBy: string;
+    version: number;
+}
+
+/** Whom a player supports now (_id = userId). It lasts until the player enters another code. */
+export interface CreatorSupportRecord {
+    userId: string;
+    creatorId: string;
+    code: string;
+    since: string;
+    firstSetAt: string;
+    changes: number;
+}
+
+/** A player who has supported a creator at least once (_id = `${creatorId}:${userId}`): the milestone count. */
+export interface CreatorSupporterRecord {
+    creatorId: string;
+    userId: string;
+    code: string;
+    firstAt: string;
+}
+
+export type CreatorClaimKind = "supporter" | "per_supporter" | "milestone";
+export type CreatorClaimStatus = "pending" | "granted" | "failed";
+
+/**
+ * One reward (_id = claimId, which is also the inventory transaction id, so a kit is written at most once). "pending" waits for
+ * something the recipient lacks (a character, the grant stop lifted) and is tried again; "failed" needs the operator.
+ */
+export interface CreatorClaimRecord {
+    claimId: string;
+    kind: CreatorClaimKind;
+    recipientUserId: string;
+    supporterUserId: string;
+    creatorId: string;
+    code: string;
+    kitId: string;
+    milestone?: number;
+    /** What the kit held when the claim was made: a later kit edit does not change it. */
+    items: CreatorKitLine[];
+    status: CreatorClaimStatus;
+    reason?: string;
+    attempts: number;
+    createdAt: string;
+    updatedAt: string;
+    grantedAt?: string;
+}
+
+/** The program's switches (_id = "settings"). */
+export interface CreatorProgramSettingsRecord {
+    enabled: boolean;
+    /** "account": a player's supporter reward is paid once ever; "creator": once per creator they support. */
+    supporterRewardScope: "account" | "creator";
+    version: number;
+    updatedAt?: string;
+    updatedBy?: string;
 }

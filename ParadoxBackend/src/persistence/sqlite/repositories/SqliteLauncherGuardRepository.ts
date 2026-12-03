@@ -142,6 +142,10 @@ export class SqliteLauncherGuardRepository implements LauncherGuardRepository {
                 Where.push("json_extract(doc, '$.riskScore') >= ?");
                 Params.push(filter.minRisk);
             }
+            if (filter.accountId !== undefined) {
+                Where.push("json_extract(doc, '$.accountId') = ?");
+                Params.push(filter.accountId);
+            }
             const Clause = Where.join(" AND ");
             const Rows = Tables.launcherGuardSessions.find(c, Clause, Params, {
                 orderBy: "json_extract(doc, '$.createdAt') DESC, rowid DESC", limit, offset: skip

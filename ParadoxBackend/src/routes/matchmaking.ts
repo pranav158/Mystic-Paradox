@@ -19,7 +19,7 @@ import { CandidateStatusAnswerFor } from "../controllers/candidateStatus";
 import { GetPartyForPlayer } from "../controllers/party";
 import { sessionRegistry } from "../realtime/SessionRegistry";
 import { ResolveMatchmakingParty } from "../matchmakingParty";
-import { EncryptionKeyStore, EncryptionKeyTokenFingerprint } from "../encryptionKeyStore";
+import { EncryptionKeys, EncryptionKeyTokenFingerprint } from "../encryptionKeyStore";
 import { GetP2PExtension } from "../extensions/p2p";
 import { RuntimeRosterOf } from "../security/runtimeRoster";
 import { GetRealmsService, IsRealmsModuleEnabled } from "../realms";
@@ -119,8 +119,7 @@ matchmakingRouter.get("/candidate/regions", HasParadoxBackendAuth, (req: any, re
 // and the leader's join got the member's key: "UWorld::SendChallengeControlMessage: encryption failure
 // [SessionIdMismatch]" and the leader was dropped to the login screen. The token we issue is the caller's own
 // bearer token, unique per player, and the server sends it back on consume - so keys are also kept per token
-// (encryptionKeyStore.ts).
-const EncryptionKeys = new EncryptionKeyStore();
+// (encryptionKeyStore.ts, whose shared store EncryptionKeys this route uses).
 
 matchmakingRouter.post("/key/generate", HasParadoxBackendAuth, async (req: any, res) => {
     const Key = crypto.randomBytes(32).toString("hex");
@@ -182,6 +181,8 @@ matchmakingRouter.post("/key/consume", HasParadoxBackendAuth, async (req: any, r
         return;
     }
 
+    // [2026-10-28] Recorded so a realm hub entry the game never used is not kept again (p2pRealmRouting.ts DropUnusedKeptEntry).
+    EncryptionKeys.markConsumed(Match, Date.now());
     logger.info("key/consume served the issued key (matchedBy=" + MatchedBy + " candidateId=" + (CandidateId || "none")
         + " token=" + TokenFp + ")");
     res.status(200);
@@ -241,7 +242,9 @@ matchmakingRouter.post("/candidate/join", HasParadoxBackendAuth, async (req: any
     const PartyIdShape = typeof req.body?.partyId === "string" && req.body.partyId.trim().length > 0 ? "present" : "absent";
     logger.info(`UserId ${UserId} wants to join a game with GameMode ${GameMode} & GameArgs ${GameArgs} & HuntId ${HuntId} `
         + `& gameType=${RequestShape(req.body?.gameType)} privateMatch=${RequestShape(req.body?.privateMatch)} `
-        + `isPrivate=${RequestShape(req.body?.isPrivate)} partyId=${PartyIdShape}`);
+        + `isPrivate=${RequestShape(req.body?.isPrivate)} partyId=${PartyIdShape}`
+        // [2026-10-19] A Gauntlet join's level (season table x 10,000,000 + level), so a refused or wrong level shows in the log.
+        + (req.body?.gauntlet_level !== undefined ? ` gauntlet_level=${RequestShape(req.body.gauntlet_level)}` : ""));
 
     // TODO: We put a LOT of faith in our authenticated users not abusing the matchmaking system right now
     // A reasonable addition would be checks on frequency of MM/server spinup
@@ -288,7 +291,11 @@ matchmakingRouter.post("/candidate/join", HasParadoxBackendAuth, async (req: any
         Party.partyId,
         Party.partyMembers,
         Party.partyRevision,
-        typeof req.body?.buildId === "string" ? req.body.buildId : undefined
+        typeof req.body?.buildId === "string" ? req.body.buildId : undefined,
+        // [2026-10-18] A Gauntlet join names its level (season table x 10,000,000 + level); checked in HandlePlayerMatchmaking.
+        req.body?.gauntlet_level,
+        // [2026-11-09 open hunts] The client's public/private choice (false = public, joinable by others when open hunts are on).
+        req.body?.privateMatch
     );
 
     if(!MatchmakingResult){
@@ -350,7 +357,7 @@ matchmakingRouter.delete("/candidate", HasParadoxBackendAuth, CandidateLeaveHand
 matchmakingRouter.delete("/candidate/:candidateId", HasParadoxBackendAuth, CandidateLeaveHandler);
 
 matchmakingRouter.get("/QoS", (req, res) => {
-    logger.info(`QoS Ping`);
+    logger.debug(`QoS Ping`);
 
     res.status(200);
     res.send("<!DOCTYPE html><html><body>pong</body></html>");

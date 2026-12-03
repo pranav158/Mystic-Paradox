@@ -7,7 +7,7 @@ import {
     CreateHubKit, FRIEND, HOST, HubKit, InstallHubTestEnvironment, LOCAL_BRIDGE_PORT, MEMBER, REALM_ID, RunningHub, StartRunningHub, STRANGER
 } from "../realm/realmHubTestKit";
 import { HashAdmissionJti, VerifyAdmissionTicket } from "../security/admissionTickets";
-import { HashHostCapabilitySecret, ListHubPresentAccounts } from "../security/hostCapabilities";
+import { HashHostCapabilitySecret, IsRecentlyDepartedHubMember, ListHubPresentAccounts } from "../security/hostCapabilities";
 import { DeriveIcePairKey } from "../security/iceSessionRules";
 import { DeriveIcePeerId } from "../security/transportPeerIds";
 import { UseP2POperationsPolicyForTest } from "../services/p2pOperationsPolicy";
@@ -356,6 +356,10 @@ test("join bootstrap: a fresh ticket for an open entry, bound to the member's pe
         assert.equal(join.generation, 1);
         assert.equal(join.partyId, `realmhub:${REALM_ID}:ramsgate`);
         assert.equal(join.hostPeerId, DeriveIcePeerId(HOST));
+        // [2026-10-18] The member's launcher learns it joins a realm hub (not a hunt), as the host's bootstrap tells the host.
+        assert.equal(join.sessionKind, "REALM_HUB");
+        assert.equal(join.hubKind, "RAMSGATE");
+        assert.equal(join.realmId, REALM_ID);
         const claims = VerifyAdmissionTicket(join.ticket);
         assert.equal(claims.accountId, MEMBER);
         assert.equal(claims.joinerSteamId, DeriveIcePeerId(MEMBER));
@@ -479,7 +483,10 @@ test("disconnect: the member's row becomes LOST; the report is for one connectio
         assert.deepEqual(await RecordPeerDisconnected({ admissionId: consumed.admissionId, capability }), { disconnected: false });
         assert.deepEqual(await RecordPeerDisconnected({ admissionId: "f".repeat(64), capability }), { disconnected: false });
         await assert.rejects(() => RecordPeerDisconnected({ admissionId: "nope", capability }), (error: any) => error?.code === "P2P_TICKET_INVALID");
-        assert.deepEqual(await ListHubPresentAccounts(hub.sessionId, 1), [HOST]);
+        // [2026-10-17] The hub keeps serving a member whose link closed for a minute (its last saves), as a dedicated hub did.
+        assert.deepEqual(await ListHubPresentAccounts(hub.sessionId, 1), [HOST, MEMBER]);
+        assert.equal(IsRecentlyDepartedHubMember(hub.sessionId, 1, MEMBER), true);
+        assert.equal(IsRecentlyDepartedHubMember(hub.sessionId, 1, HOST), false);
         // A lost member needs a fresh entry; the same ticket cannot bring it back.
         assert.equal((await Enter(kit, hub, MEMBER)).outcome, "REENTERED");
         assert.equal((await kit.presence.findPresence(hub.sessionId, MEMBER))!.entryEpoch, 2);
@@ -901,6 +908,9 @@ test("realm event MEMBER_REMOVED: the member's rows are REMOVED, its tickets rev
         assert.deepEqual(expected.map((entry) => [entry.accountId, entry.payload]), [[HOST, { sessionId: hub.sessionId, generation: 1 }]]);
         const leave = kit.hunts.controlMessages.filter((entry) => entry.messageType === "REALM_SESSION_LEAVE");
         assert.deepEqual(leave.map((entry) => [entry.accountId, entry.payload.reason]), [[MEMBER, "BANNED"]]);
+        const notices = kit.hunts.controlMessages.filter((entry) => entry.messageType === "REALM_REMOVAL_NOTICE");
+        assert.deepEqual(notices.map((entry) => [entry.accountId, entry.payload.reason, entry.payload.message]),
+            [[MEMBER, "BANNED", "You were banned from the realm."]], "one notice, also without a name or reason");
         assert.equal(kit.hunts.tickets.get(HashAdmissionJti(VerifyAdmissionTicket(friendTicket.ticket).jti))!.status, "ISSUED");
 
         // A member that holds a ticket but is not connected yet: its ticket dies with its entry.
@@ -911,11 +921,13 @@ test("realm event MEMBER_REMOVED: the member's rows are REMOVED, its tickets rev
         await ThrowsCode(() => ConsumeAdmissionTicket({ sessionId: hub.sessionId, ticket: friendTicket.ticket, authenticatedSteamId: DeriveIcePeerId(FRIEND),
             bridgeInstanceId: hub.bridgeInstanceId, connectionHandle: "h", requestId: "r", capability: CapabilityOf(kit, hub) }), "P2P_TICKET_INVALID");
 
-        // Nothing to do for an account that is in no hub, or another realm's.
+        // An account that is in no hub gets no hub message, only its notice ([2026-10-21] a kick or ban is always told); a leave
+        // of another realm changes nothing.
         const messages = kit.hunts.controlMessages.length;
-        await HandleRealmEvent({ type: "MEMBER_REMOVED", realmId: REALM_ID, accountId: STRANGER, reason: "KICK" });
+        await HandleRealmEvent({ type: "MEMBER_REMOVED", realmId: REALM_ID, accountId: STRANGER, reason: "KICK", realmName: "Hosty", reasonText: "afk" });
         await HandleRealmEvent({ type: "MEMBER_REMOVED", realmId: "another-realm", accountId: HOST, reason: "LEAVE" });
-        assert.equal(kit.hunts.controlMessages.length, messages);
+        assert.deepEqual(kit.hunts.controlMessages.slice(messages).map((entry) => [entry.accountId, entry.messageType, entry.payload.message]),
+            [[STRANGER, "REALM_REMOVAL_NOTICE", "You were kicked from the realm Hosty: afk"]]);
         assert.equal((await kit.presence.findPresence(hub.sessionId, HOST))!.state, "ADMITTED");
     });
 });

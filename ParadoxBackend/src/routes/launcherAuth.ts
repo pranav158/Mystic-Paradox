@@ -38,6 +38,8 @@ import { AcceptConsent, CancelAccountDeletion, GetConsentState, GetDeletionState
 import { CurrentLegalRequirements } from "../legal/legalPolicy";
 import { ReadOfficialPlay } from "../config/officialPlay";
 import { ParseRuntimeChannel } from "../security/runtimeAuthorization";
+import { FetchMainWith, MainApiBaseUrl, SignInFromMain } from "../testServer/mainHandoff";
+import { ImportFromMainDatabase } from "../testServer/testServerAdmin";
 
 // Implements the /launcher/v1 contract from Plans/LAUNCHER_BACKEND_AUTH_REQUIREMENTS.md.
 // Deliberately additive to the running Metagame: nothing here touches routes/eos.ts,
@@ -149,6 +151,20 @@ launcherAuthRouter.post("/launcher/v1/auth/login", (req, res) =>
     Handle(req, res, () => {
         const { deviceId, deviceName } = GetDeviceFields(req);
         return LoginWithPassword(req.body?.email, req.body?.password, deviceId, deviceName, GetClientIp(req));
+    })
+);
+
+// [2026-10-21] The test server: sign in with the main server's sign-in when the launcher switches over (testServer/mainHandoff.ts).
+launcherAuthRouter.post("/launcher/v1/auth/main-handoff", (req, res) =>
+    Handle(req, res, () => {
+        const { deviceId, deviceName } = GetDeviceFields(req);
+        return SignInFromMain(req.body?.mainAccessToken, deviceId, deviceName, GetClientIp(req), {
+            fetchMain: FetchMainWith(MainApiBaseUrl()),
+            importAccount: async (userId) => {
+                const Results = await ImportFromMainDatabase([userId]);
+                return Results === null ? "not_configured" : Results[0]?.outcome === "copied" ? "copied" : "not_found";
+            },
+        });
     })
 );
 

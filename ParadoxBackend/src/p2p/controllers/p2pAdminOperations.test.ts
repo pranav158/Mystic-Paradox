@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MonitorHuntTiming } from "./p2pAdminOperations";
+import { MonitorHuntTiming, MonitorSessionPlayers } from "./p2pAdminOperations";
 
 // [2026-10-15] Hunt start and active playtime for the admin monitor (MonitorHuntTiming).
 const T0 = Date.parse("2026-10-15T10:00:00.000Z");
@@ -103,4 +103,26 @@ test("an unparseable transition time is skipped", () => {
     ]);
     assert.equal(timing.startedAt, at(4));
     assert.equal(timing.activePlaytimeMs, 6 * 60_000);
+});
+
+// [2026-10-27] Who is in each session.
+test("[2026-10-27] a hub counts its admitted players and its host only while the host is online and nowhere else", async () => {
+    const hub = (sessionId: string, host: string) => ({ sessionId, generation: 1, state: "RUNNING", sessionKind: "REALM_HUB", hostAccountId: host, roster: [] });
+    const admitted: Record<string, string[]> = { hubA: ["guest-1", "host-a"], hubB: [], hubC: [] };
+    const hunts = [
+        hub("hubA", "host-a"), hub("hubB", "host-b"), hub("hubC", "host-c"),
+        { sessionId: "hunt1", generation: 1, state: "RUNNING", hostAccountId: "host-c", roster: [
+            { accountId: "host-c", admissionState: "ADMITTED" },
+            { accountId: "guest-2", admissionState: "ADMITTED", returnedToHubAt: "2026-10-27T05:00:00.000Z" },
+            { accountId: "guest-3", admissionState: "PENDING" },
+        ] },
+        { sessionId: "hunt0", generation: 1, state: "COMPLETED", terminalAt: "2026-10-27T04:00:00.000Z", hostAccountId: "host-a",
+            roster: [{ accountId: "host-a", admissionState: "ADMITTED" }, { accountId: "guest-1", admissionState: "LOST" }] },
+    ];
+    const players = await MonitorSessionPlayers(hunts, new Set(["host-a", "host-c", "guest-1"]), async (sessionId) => admitted[sessionId] ?? []);
+    assert.deepEqual(players.get("hubA:1"), ["host-a", "guest-1"], "the online host plus the admitted guest (the host's own row is not doubled)");
+    assert.deepEqual(players.get("hubB:1"), [], "an offline host is not counted in its hub");
+    assert.deepEqual(players.get("hubC:1"), [], "a host admitted to a live hunt is there, not in its hub");
+    assert.deepEqual(players.get("hunt1:1"), ["host-c"], "a live hunt: not who went back to a hub, not who is still pending");
+    assert.deepEqual(players.get("hunt0:1"), ["host-a", "guest-1"], "an ended hunt: its whole roster");
 });

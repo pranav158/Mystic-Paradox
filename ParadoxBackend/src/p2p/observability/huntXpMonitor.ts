@@ -6,7 +6,8 @@
  * Additional terms under AGPLv3 Section 7 apply. See ADDITIONAL_TERMS.md.
  */
 
-import { RecordP2PHuntActivity } from "../../activity/activityMonitor";
+import { RecordP2PHuntActivity, RecordRealmHubHosting } from "../../activity/activityMonitor";
+import { HuntPresenceMinutes } from "../../activity/activityRules";
 import { logger } from "../../logger";
 import { GetMongoDb } from "../../persistence/mongo/client";
 import { IsHuntPassXpTrack } from "../../controllers/progression";
@@ -179,6 +180,8 @@ export interface HuntXpSource {
     listXpRows(sessionId: string): Promise<HostXpRow[]>;
     /** When the hunt first reached RUNNING (its transition row), if it did. */
     runningAt(sessionId: string): Promise<string | undefined>;
+    /** [2026-10-30] Every player connection the hunt server admitted (each player's own time in it). */
+    listAdmissions?(sessionId: string): Promise<Array<{ accountId: string; admittedAt: string; disconnectedAt?: string }>>;
 }
 
 export interface HuntXpSink {
@@ -198,6 +201,13 @@ const MongoHuntXpSource: HuntXpSource = {
         const Row = await Db.collection(P2PCollections.P2PHuntTransitions)
             .findOne({ sessionId, toState: "RUNNING" }, { sort: { at: 1 } });
         return typeof (Row as any)?.at === "string" ? (Row as any).at : undefined;
+    },
+    listAdmissions: async (sessionId) => {
+        const Db = await GetMongoDb();
+        return (await Db.collection(P2PCollections.P2PPeerAdmissions)
+            .find({ sessionId }, { projection: { _id: 0, accountId: 1, admittedAt: 1, disconnectedAt: 1 } })
+            .limit(2000)
+            .toArray()) as unknown as Array<{ accountId: string; admittedAt: string; disconnectedAt?: string }>;
     },
 };
 
@@ -282,17 +292,34 @@ export function ScheduleHuntXpMonitor(sessionId: string): void {
 export async function RecordHuntEndActivity(sessionId: string, now: Date = new Date()): Promise<void> {
     const Source = SourceOverride ?? MongoHuntXpSource;
     const Hunt = await Source.findHunt(sessionId);
-    if (Hunt == undefined || (Hunt.state !== "COMPLETED" && Hunt.state !== "ABORTED") || Hunt.sessionKind === "REALM_HUB") return;
+    if (Hunt == undefined || (Hunt.state !== "COMPLETED" && Hunt.state !== "ABORTED")) return;
+    const RunningAt = (await Source.runningAt(sessionId)) ?? undefined;
+    const EndedAt = Hunt.terminalAt ?? now.toISOString();
+    const Admissions = (await Source.listAdmissions?.(sessionId)) ?? [];
+    // A hub's hosting time goes on its host's own counters (never a hunt row or playtime).
+    if (Hunt.sessionKind === "REALM_HUB") {
+        await RecordRealmHubHosting({ sessionId, hostAccountId: Hunt.hostAccountId, hubKind: Hunt.hubKind, startedAtIso: RunningAt ?? Hunt.createdAt,
+            endedAtIso: EndedAt, playersServed: new Set(Admissions.map((Row) => Row.accountId).filter((Id) => Id !== Hunt.hostAccountId)).size });
+        return;
+    }
+    const Members = (Hunt.roster ?? []).filter((Member) => Member.admissionState === "ADMITTED" || Member.admissionState === "LOST");
+    // Each player's own minutes in the hunt: their connections, until they went back to town.
+    const Presence: Record<string, number> = {};
+    for (const Member of Members) {
+        const Minutes = HuntPresenceMinutes(Admissions.filter((Row) => Row.accountId === Member.accountId), RunningAt ?? Hunt.createdAt, EndedAt,
+            Member.returnedToHubAt);
+        if (Minutes !== undefined) Presence[Member.accountId] = Minutes;
+    }
     await RecordP2PHuntActivity({
         sessionId,
         huntId: Hunt.huntDefinitionId,
         kind: Hunt.realmId !== undefined ? "realm" : "playerHosted",
         hostAccountId: Hunt.hostAccountId,
-        participants: (Hunt.roster ?? []).filter((Member) => Member.admissionState === "ADMITTED" || Member.admissionState === "LOST")
-            .map((Member) => Member.accountId),
+        participants: Members.map((Member) => Member.accountId),
         state: Hunt.state,
-        runningAtIso: (await Source.runningAt(sessionId)) ?? undefined,
+        runningAtIso: RunningAt,
         createdAtIso: Hunt.createdAt,
-        endedAtIso: Hunt.terminalAt ?? now.toISOString()
+        endedAtIso: EndedAt,
+        presenceMinutes: Presence
     });
 }

@@ -90,7 +90,10 @@ export class SqliteInventoryTransactionRepository implements InventoryTransactio
                 status: Doc.status,
                 result: Doc.result,
                 createdAt: Doc.createdAt,
-                completedAt: Doc.completedAt
+                completedAt: Doc.completedAt,
+                ...(Doc.operatorGrant !== undefined ? { operatorGrant: Doc.operatorGrant } : {}),
+                ...(Doc.operatorGrantRevert !== undefined ? { operatorGrantRevert: Doc.operatorGrantRevert } : {}),
+                ...(Doc.creatorReward !== undefined ? { creatorReward: Doc.creatorReward } : {})
             };
         });
     }

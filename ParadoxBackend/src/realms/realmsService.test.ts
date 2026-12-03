@@ -139,7 +139,7 @@ test("anyone signed in can look a realm up by name and gets public information o
     await create("host-1", "friends", { joinPolicy: "PUBLIC", listed: true, version: "0.2.128" });
     const { realm } = await service.getByName("stranger", "friends");
     assert.deepEqual(Object.keys(realm).sort(), [
-        "host", "hostPublicKey", "hubReady", "invited", "joinPolicy", "listed", "memberCount", "membership", "name", "online", "playerCount",
+        "host", "hostPublicKey", "hostedMinutes", "hubReady", "invited", "joinPolicy", "listed", "memberCount", "membership", "name", "online", "playerCount",
         "realmId", "requested", "serving", "version"
     ]);
     assert.deepEqual(realm.host, { displayName: "Hosty" });
@@ -487,8 +487,8 @@ test("the stored record never receives an address or any field the model does no
     await service.heartbeat("host-1", { version: "1" });
     const realm = [...repo.realms.values()][0];
     assert.deepEqual(Object.keys(realm).sort(), [
-        "bans", "createdAt", "hostAccountId", "hostPublicKey", "hubRoomIds", "joinPolicy", "lastOnlineAt", "listed", "members", "name",
-        "onlineUntil", "realmId", "version"
+        "bans", "createdAt", "hostAccountId", "hostPublicKey", "hostedAccruedAt", "hostedSeconds", "hubRoomIds", "joinPolicy", "lastOnlineAt",
+        "listed", "members", "name", "onlineUntil", "realmId", "version"
     ]);
     const invite = [...repo.invites.values()][0];
     assert.deepEqual(Object.keys(invite).sort(), ["code", "createdAt", "createdBy", "expiresAt", "maxUses", "realmId", "uses"]);
@@ -750,3 +750,26 @@ test("only the host invites and cancels: anyone else is told they host no realm"
     await Rejects(service.invitePlayerByUsername("friend-1", "pal"), "REALM_NOT_FOUND");
     await Rejects(service.cancelPlayerInvite("friend-1", "friend-2"), "REALM_NOT_FOUND");
 });
+
+// ----- [2026-10-20] a realm named after its host follows the host's new username -----
+
+test("a realm named after its host's username takes the new one; a realm with its own name, or a taken name, stays", async () => {
+    const { service, repo } = Setup();
+    const Claim = (accountId: string, name?: string) =>
+        service.createRealm(accountId, { ...(name === undefined ? {} : { name }), hostPublicKey: KEY_A, joinPolicy: "INVITE_ONLY", listed: false });
+    const { realm } = await Claim("host-1");
+    assert.equal(realm.name, "hosty");
+    assert.equal(await service.renameForUsername("host-1", "Hosty", "BrightStar"), "RENAMED");
+    assert.equal((await repo.findByHost("host-1"))?.name, "brightstar");
+    assert.equal((await repo.findById(realm.realmId))?.realmId, realm.realmId, "same realm, same id (hub room ids come from it)");
+    assert.equal(await service.renameForUsername("host-1", "Hosty", "Other"), "UNCHANGED", "the realm no longer carries the old name");
+
+    await Claim("friend-1", "ember-hold");
+    assert.equal(await service.renameForUsername("friend-1", "Friendly", "NewFriend"), "UNCHANGED", "a name of its own stays");
+
+    await Claim("host-2", "taken");
+    assert.equal(await service.renameForUsername("host-1", "BrightStar", "Taken"), "NAME_TAKEN");
+    assert.equal((await repo.findByHost("host-1"))?.name, "brightstar");
+    assert.equal(await service.renameForUsername("friend-2", "Pal", "Buddy"), "UNCHANGED", "no realm, nothing to rename");
+});
+

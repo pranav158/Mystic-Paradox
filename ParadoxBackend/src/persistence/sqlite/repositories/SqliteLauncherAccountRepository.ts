@@ -11,12 +11,16 @@
 
 import { ClientSession } from "mongodb";
 import {
+    ADMIN_LIST_ROLES,
+    AccessStateChanges,
+    AccountApprovalSource,
     AccountApprovalStatus,
     AccountOperationalStatus,
     LauncherAccountRecord,
     LauncherAccountRepository,
     LauncherConsentRecord,
-    LauncherDeletionRecord
+    LauncherDeletionRecord,
+    RuntimeChannelChoice
 } from "../../contracts/LauncherAccountRepository";
 import { Conn, SqliteDatabase } from "../database";
 import { Doc, StoredRow } from "../docTable";
@@ -34,6 +38,7 @@ function ToRecord(Doc: Doc): LauncherAccountRecord {
         approvalUpdatedAt: Doc.approvalUpdatedAt ?? undefined,
         approvalUpdatedBy: Doc.approvalUpdatedBy ?? undefined,
         approvalReason: Doc.approvalReason ?? undefined,
+        approvalSource: Doc.approvalSource === "operator" || Doc.approvalSource === "discord-role" ? Doc.approvalSource : undefined,
         roles: Doc.roles ?? ["player"],
         rolesUpdatedAt: Doc.rolesUpdatedAt ?? undefined,
         rolesUpdatedBy: Doc.rolesUpdatedBy ?? undefined,
@@ -43,7 +48,9 @@ function ToRecord(Doc: Doc): LauncherAccountRecord {
         consent: Doc.consent ?? undefined,
         deletion: Doc.deletion ?? undefined,
         emailVerifiedAt: Doc.emailVerifiedAt ?? undefined,
-        emailVerificationPendingSince: Doc.emailVerificationPendingSince ?? undefined
+        emailVerificationPendingSince: Doc.emailVerificationPendingSince ?? undefined,
+        runtimeChannelChoice: Doc.runtimeChannelChoice === "stable" || Doc.runtimeChannelChoice === "test" ? Doc.runtimeChannelChoice : undefined,
+        petChoice: typeof Doc.petChoice === "string" ? Doc.petChoice : undefined
     };
 }
 
@@ -154,13 +161,21 @@ export class SqliteLauncherAccountRepository implements LauncherAccountRepositor
     async listForAdmin(filters: {
         approvalStatus?: AccountApprovalStatus;
         status?: AccountOperationalStatus;
+        /** Only accounts that hold this role (for example the dashboard's Testers filter). */
+        role?: string;
+        approvalSource?: AccountApprovalSource;
         search?: string;
+        searchUserIds?: string[];
         skip: number;
         limit: number;
     }): Promise<{ accounts: LauncherAccountRecord[]; total: number }> {
         return this.db.read(undefined, (c) => {
             const Where: string[] = [IS_LAUNCHER_ACCOUNT];
             const Params: string[] = [];
+            if (filters.approvalSource != undefined) {
+                Where.push("json_extract(doc, '$.approvalSource') = ?");
+                Params.push(filters.approvalSource);
+            }
 
             if (filters.approvalStatus === "approved") {
                 // Legacy rows without the field count as approved.
@@ -172,6 +187,13 @@ export class SqliteLauncherAccountRepository implements LauncherAccountRepositor
             if (filters.status != undefined) {
                 Where.push("json_extract(doc, '$.status') = ?");
                 Params.push(filters.status);
+            }
+            if (filters.role === "none") {
+                Where.push(`NOT EXISTS (SELECT 1 FROM json_each(doc, '$.roles') WHERE value IN (${ADMIN_LIST_ROLES.map(() => "?").join(", ")}))`);
+                Params.push(...ADMIN_LIST_ROLES);
+            } else if (filters.role != undefined) {
+                Where.push("EXISTS (SELECT 1 FROM json_each(doc, '$.roles') WHERE value = ?)");
+                Params.push(filters.role);
             }
 
             const Clause = Where.join(" AND ");
@@ -189,8 +211,9 @@ export class SqliteLauncherAccountRepository implements LauncherAccountRepositor
             const Escaped = filters.search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             const Pattern = new RegExp(Escaped, "i");
             const Matches = (Value: unknown) => typeof Value === "string" && Pattern.test(Value);
+            const ViaDiscord = new Set(filters.searchUserIds ?? []);
             const All = Tables.accounts.find(c, Clause, Params, { orderBy: Order })
-                .filter((Doc) => Matches(Doc.displayName) || Matches(Doc.email) || Matches(Doc.userId));
+                .filter((Doc) => Matches(Doc.displayName) || Matches(Doc.email) || Matches(Doc.userId) || ViaDiscord.has(String(Doc.userId)));
             const Page = All.slice(filters.skip, Limit === undefined ? undefined : filters.skip + Limit);
             return { accounts: Page.map(ToRecord), total: All.length };
         });
@@ -198,13 +221,7 @@ export class SqliteLauncherAccountRepository implements LauncherAccountRepositor
 
     async setAccessState(
         userId: string,
-        changes: {
-            approvalStatus?: AccountApprovalStatus;
-            status?: AccountOperationalStatus;
-            approvalUpdatedAt: string;
-            approvalUpdatedBy: string;
-            approvalReason?: string;
-        }
+        changes: AccessStateChanges
     ): Promise<LauncherAccountRecord | undefined> {
         return this.db.write(undefined, (c) => {
             const Row = this.launcherRow(c, userId);
@@ -216,6 +233,7 @@ export class SqliteLauncherAccountRepository implements LauncherAccountRepositor
             };
             if (changes.approvalStatus != undefined) Set.approvalStatus = changes.approvalStatus;
             if (changes.status != undefined) Set.status = changes.status;
+            if (changes.approvalSource != undefined) Set.approvalSource = changes.approvalSource;
             return ToRecord(Tables.accounts.patch(c, Row, Set));
         });
     }
@@ -250,6 +268,22 @@ export class SqliteLauncherAccountRepository implements LauncherAccountRepositor
         await this.db.write(undefined, (c) => {
             const Row = this.launcherRow(c, userId);
             if (Row !== undefined) Tables.accounts.patch(c, Row, { passwordHash });
+        });
+    }
+
+    // [2026-10-17] The launcher's channel switch (test-channel accounts only; services/runtimeChannelChoice.ts).
+    async setRuntimeChannelChoice(userId: string, choice: RuntimeChannelChoice): Promise<void> {
+        await this.db.write(undefined, (c) => {
+            const Row = this.launcherRow(c, userId);
+            if (Row !== undefined) Tables.accounts.patch(c, Row, { runtimeChannelChoice: choice });
+        });
+    }
+
+    // [2026-10-28] The pet picked with `!pet` (services/pets.ts).
+    async setPetChoice(userId: string, choice: string): Promise<void> {
+        await this.db.write(undefined, (c) => {
+            const Row = this.launcherRow(c, userId);
+            if (Row !== undefined) Tables.accounts.patch(c, Row, { petChoice: choice });
         });
     }
 

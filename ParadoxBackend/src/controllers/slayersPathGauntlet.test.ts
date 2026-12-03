@@ -12,10 +12,18 @@ import {
 const node = (id: string, status: number) => ({ node_id: id, node_status: status, objectives: [] });
 const GRAPH = BuildSlayersPathGraph({ "Slayer_11": { childNodes: ["Prestige.Unlock"] }, "Prestige.Unlock": { childNodes: [GAUNTLET_UNLOCK_NODE] } });
 
-test("[2026-10-16] Gauntlet_Unlock is shown Locked unless MYSTICPARADOX_GAUNTLET=on", () => {
-    assert.deepEqual(JourneyNodesShownLocked({}), [GAUNTLET_UNLOCK_NODE]);
+test("[2026-10-16] Gauntlet_Unlock is shown Locked while MYSTICPARADOX_GAUNTLET is off ([2026-10-21] on by default)", () => {
+    assert.deepEqual(JourneyNodesShownLocked({}), [], "[2026-10-21] on by default: served as stored");
     assert.deepEqual(JourneyNodesShownLocked({ MYSTICPARADOX_GAUNTLET: "off" }), [GAUNTLET_UNLOCK_NODE]);
     assert.deepEqual(JourneyNodesShownLocked({ MYSTICPARADOX_GAUNTLET: " ON " }), []);
+});
+
+test("[2026-10-18] with MYSTICPARADOX_GAUNTLET=testers only a test channel account sees its Gauntlet_Unlock", () => {
+    const Env = { MYSTICPARADOX_GAUNTLET: "testers", MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS: "tester-1, tester-2" };
+    assert.deepEqual(JourneyNodesShownLocked(Env, "tester-2"), []);
+    assert.deepEqual(JourneyNodesShownLocked(Env, "player-9"), [GAUNTLET_UNLOCK_NODE]);
+    assert.deepEqual(JourneyNodesShownLocked(Env), [GAUNTLET_UNLOCK_NODE], "no account: only the global switch counts");
+    assert.deepEqual(JourneyNodesShownLocked({ MYSTICPARADOX_GAUNTLET: "on" }, "player-9"), []);
 });
 
 test("[2026-10-16] the answer is a masked copy: the unlocked node reads 0, everything else and the stored map are unchanged", () => {

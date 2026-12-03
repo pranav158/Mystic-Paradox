@@ -10,7 +10,7 @@
  */
 
 import { ClientSession } from "mongodb";
-import { EntitlementRepository, IsValidEntitlementName } from "../../contracts/EntitlementRepository";
+import { EntitlementRepository, IsValidEntitlementName, PlanTimedEntitlementGrant, TimedEntitlementPlan } from "../../contracts/EntitlementRepository";
 import { EntitlementRecord } from "../../mapping/domainTypes";
 import { Conn, SqliteDatabase } from "../database";
 import { Tables } from "../tables";
@@ -55,6 +55,34 @@ export class SqliteEntitlementRepository implements EntitlementRepository {
                 ]
             });
             return { granted: true };
+        });
+    }
+
+    /** Adds `hours` to a timed entitlement (start, restart or extend; a permanent one is left alone). The read and the write share
+     *  one write transaction, so no concurrent change can slip between them. */
+    async grantOrExtendTimed(userId: string, name: string, hours: number, nowMs: number, sourceSkuId: string | undefined, session?: ClientSession): Promise<TimedEntitlementPlan> {
+        if (!IsValidEntitlementName(name)) {
+            throw new Error(`Refusing entitlement grant: unsafe entitlement name ${JSON.stringify(name)}`);
+        }
+        return this.db.write(session, (c) => {
+            this.ensure(c, userId);
+            const Row = Tables.entitlements.row(c, userId)!;
+            const Held: Array<Record<string, any>> = Array.isArray(Row.doc.entitlements) ? Row.doc.entitlements : [];
+            const Index = Held.findIndex((Entry) => Entry?.name === name);
+            const Plan = PlanTimedEntitlementGrant(Index < 0 ? undefined : Held[Index], hours, nowMs);
+            if (Plan.kind === "permanent") return Plan;
+            const Entry = {
+                ...(Index < 0 ? {} : Held[Index]),
+                name,
+                duration: Plan.duration,
+                activatedDate: Plan.activatedDate,
+                grantedAt: new Date(nowMs).toISOString(),
+                ...(sourceSkuId ? { sourceSkuId } : {})
+            };
+            Tables.entitlements.patch(c, Row, {
+                entitlements: Index < 0 ? [...Held, Entry] : Held.map((Existing, At) => At === Index ? Entry : Existing)
+            });
+            return Plan;
         });
     }
 

@@ -83,3 +83,29 @@ test("a request with no authority at all is refused", async () => {
     assert.equal(Gate?.status, 403);
     assert.deepEqual(Hooks.Calls, []);
 });
+
+// [2026-11-04] The slot count read (GetCharacterSlotCountEndpoint) the client sends after a slot purchase is served, like /all, for a
+// character and for the no-player sentinel; it was a 404 ("Unable to save your loadout").
+test("GET .../slotcount is served like GET .../all", async () => {
+    const Gets = (Loadout.loadoutRouter as any).stack
+        .filter((Layer: any) => Layer.route?.methods?.get)
+        .map((Layer: any) => Layer.route.path as string);
+    for (const Path of ["/loadout/:userId/:characterId/slotcount", "/loadout/:userId//slotcount", "/loadout/:userId/:characterId/all"]) {
+        assert.ok(Gets.includes(Path), Path);
+    }
+
+    const Answer = async (Path: string) => {
+        const Layer = (Loadout.loadoutRouter as any).stack.find((Candidate: any) => Candidate.route?.path === Path && Candidate.route.methods.get);
+        const Handler = Layer.route.stack[Layer.route.stack.length - 1].handle;
+        const Sent: { status?: number; body?: any } = {};
+        await Handler({ AuthData: { IsGameserver: true }, params: { userId: "INVALID", characterId: "character-1" } },
+            { status(Code: number) { Sent.status = Code; return this; }, json(Body: unknown) { Sent.body = Body; return this; }, send() { return this; } });
+        return Sent;
+    };
+    const SlotCount = await Answer("/loadout/:userId/:characterId/slotcount");
+    assert.equal(SlotCount.status, 200);
+    assert.deepEqual(SlotCount, await Answer("/loadout/:userId/:characterId/all"));
+    for (const Field of ["num_account_slots", "max_account_slots", "num_character_slots", "max_character_slots"]) {
+        assert.equal(typeof SlotCount.body.payload[Field], "number", Field);
+    }
+});

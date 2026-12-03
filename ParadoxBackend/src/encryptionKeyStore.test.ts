@@ -57,6 +57,63 @@ test("an unknown token falls back to the most recent key and says so; expired ke
     assert.equal(Expired.matchedBy, "none");
 });
 
+test("a candidate's key use: issued, then collected once by a game server; unknown or expired candidates have none (2026-10-28)", () => {
+    const Store = new EncryptionKeyStore(1000);
+    Store.issue("hub-entry", { key: "k", nonce: "n", token: MemberToken, at: 100 });
+    assert.deepEqual(Store.candidateUse("hub-entry", 200), { issuedAt: 100 });
+    // The hub's server consumes by token; the key is the same one the candidate holds.
+    const Consumed = Store.lookup("", MemberToken, 300).issued!;
+    Store.markConsumed(Consumed, 300);
+    Store.markConsumed(Consumed, 900);
+    assert.deepEqual(Store.candidateUse("hub-entry", 400), { issuedAt: 100, consumedAt: 300 });
+    assert.equal(Store.candidateUse("other-entry", 400), undefined);
+    assert.equal(Store.candidateUse("", 400), undefined);
+    assert.equal(Store.candidateUse("hub-entry", 5000), undefined, "past the key's lifetime");
+    // A new key for the same candidate (the game asked again) starts unused.
+    Store.issue("hub-entry", { key: "k2", nonce: "n", token: MemberToken, at: 6000 });
+    assert.deepEqual(Store.candidateUse("hub-entry", 6100), { issuedAt: 6000 });
+});
+
+test("a re-issue for a candidate still unused keeps when it was first handed out (2026-10-29)", () => {
+    const Store = new EncryptionKeyStore(10_000);
+    Store.issue("hub-entry", { key: "k1", nonce: "n", token: MemberToken, at: 100, accountId: "member" });
+    Store.issue("hub-entry", { key: "k2", nonce: "n", token: MemberToken, at: 4_000, accountId: "member" });
+    Store.issue("hub-entry", { key: "k3", nonce: "n", token: MemberToken, at: 8_000, accountId: "member" });
+    assert.deepEqual(Store.candidateUse("hub-entry", 8_100), { issuedAt: 100 }, "rapid retries do not hide how long it went unused");
+});
+
+test("arrivals: the game left a candidate's server when it arrived through another one later; kept past the keys (2026-10-29)", () => {
+    const Store = new EncryptionKeyStore(1_000, 10_000);
+    const arrive = (candidateId: string, at: number, accountId = "member") => {
+        Store.issue(candidateId, { key: `k-${candidateId}`, nonce: "n", token: `BEARER ${accountId}`, at: at - 50, accountId });
+        Store.markConsumed(Store.lookup("", `BEARER ${accountId}`, at).issued!, at);
+    };
+    arrive("ramsgate-entry", 100);
+    assert.equal(Store.arrivedElsewhereSince("ramsgate-entry", "member", 150), undefined, "still where it arrived");
+    arrive("training-entry", 400);
+    assert.deepEqual(Store.arrivedElsewhereSince("ramsgate-entry", "member", 450), { candidateId: "training-entry", at: 400 });
+    assert.equal(Store.arrivedElsewhereSince("training-entry", "member", 450), undefined);
+    assert.equal(Store.arrivedElsewhereSince("ramsgate-entry", "someone-else", 450), undefined, "another account's arrival");
+    assert.equal(Store.arrivedElsewhereSince("never-used", "member", 450), undefined, "an entry the game never arrived through");
+    arrive("friend-entry", 420, "friend");
+    assert.deepEqual(Store.arrivedElsewhereSince("ramsgate-entry", "member", 450), { candidateId: "training-entry", at: 400 },
+        "a friend's arrival does not move the member");
+
+    // Back through the Ramsgate entry: now Training is the one left behind.
+    arrive("ramsgate-entry", 500);
+    assert.equal(Store.arrivedElsewhereSince("ramsgate-entry", "member", 550), undefined);
+    assert.deepEqual(Store.arrivedElsewhereSince("training-entry", "member", 550), { candidateId: "ramsgate-entry", at: 500 });
+
+    // A key re-issued for a candidate the game arrived through still counts as used.
+    Store.issue("ramsgate-entry", { key: "k-again", nonce: "n", token: "BEARER member", at: 600, accountId: "member" });
+    assert.deepEqual(Store.candidateUse("ramsgate-entry", 650), { issuedAt: 600, consumedAt: 500 });
+
+    // Arrivals outlive the keys (1 s here) up to their own memory (10 s here).
+    assert.equal(Store.candidateUse("training-entry", 5_000), undefined, "the key is gone");
+    assert.deepEqual(Store.arrivedElsewhereSince("training-entry", "member", 5_000), { candidateId: "ramsgate-entry", at: 500 });
+    assert.equal(Store.arrivedElsewhereSince("training-entry", "member", 20_000), undefined, "forgotten after the memory");
+});
+
 test("the log fingerprint never contains the token", () => {
     const Fp = EncryptionKeyTokenFingerprint(LeaderToken);
     assert.equal(Fp.length, 12);

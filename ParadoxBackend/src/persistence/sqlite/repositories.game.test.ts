@@ -5,6 +5,8 @@ import { InventoryTransactionAlreadyExistsError } from "../mongo/repositories/Mo
 import { NOW, OpenTestRealm } from "./testSupport";
 import { SqliteFindInventoryLedgerClaim } from "./directAccess";
 import { Tables } from "./tables";
+import { ENTITLEMENT_DURATION_UNIT_MS, EntitlementEndMs, IsEntitlementActive } from "../contracts/EntitlementRepository";
+import { GrantEntitlementsInTransaction } from "../../controllers/entitlements";
 
 // Characters and what belongs to them: inventory, the idempotency ledger, loadouts, wallet, Slayer's Path, breadcrumbs,
 // encountered content and entitlements.
@@ -297,4 +299,71 @@ test("entitlements: created once, granted once per name, replay-safe, rolled bac
         throw new Error("payment failed");
     }), /payment failed/);
     assert.deepEqual((await repos.entitlements.findByUserId("u1"))!.entitlements.map((Entry) => Entry.name), ["exchange_slot_2"]);
+});
+
+test("timed entitlements: duration is hours from activatedDate, an ended or dateless one is inactive, a permanent one never ends", () => {
+    const Start = Date.parse(NOW);
+    const Hour = ENTITLEMENT_DURATION_UNIT_MS;
+    assert.equal(Hour, 3_600_000);
+    assert.equal(EntitlementEndMs({ duration: 0, activatedDate: null }), undefined);
+    assert.equal(EntitlementEndMs({ duration: 24, activatedDate: NOW }), Start + 24 * Hour);
+    assert.equal(IsEntitlementActive({ duration: 0, activatedDate: null }, Start + 1e12), true, "permanent");
+    assert.equal(IsEntitlementActive({ duration: 24, activatedDate: NOW }, Start + 24 * Hour - 1), true);
+    assert.equal(IsEntitlementActive({ duration: 24, activatedDate: NOW }, Start + 24 * Hour), false, "ends at activatedDate + duration h");
+    assert.equal(IsEntitlementActive({ duration: 24, activatedDate: null }, Start), false, "timed without a start: fail closed");
+    assert.equal(IsEntitlementActive({ duration: 24, activatedDate: "not a date" }, Start), false);
+});
+
+test("timed entitlements: a grant starts, extends while running, restarts once ended and leaves a permanent one alone", async () => {
+    const { repos, uow } = Realm("game-entitlements-timed");
+    const Start = Date.parse(NOW);
+    const Hour = ENTITLEMENT_DURATION_UNIT_MS;
+    const Club = async (userId = "u1") => (await repos.entitlements.findByUserId(userId))!.entitlements.find((Entry) => Entry.name === "ent_boost_vip")!;
+
+    assert.deepEqual(await repos.entitlements.grantOrExtendTimed("u1", "ent_boost_vip", 72, Start, "single_boost_vip_3"),
+        { kind: "start", duration: 72, activatedDate: NOW }, "creates the document and the entry");
+    assert.deepEqual(await repos.entitlements.grantOrExtendTimed("u1", "ent_boost_vip", 24, Start + 10 * Hour, "single_boost_vip_1"),
+        { kind: "extend", duration: 96, activatedDate: NOW }, "running: the start is kept, the time added");
+    let Held = await Club();
+    assert.equal(Held.duration, 96);
+    assert.equal(Held.activatedDate, NOW);
+    assert.equal(Held.sourceSkuId, "single_boost_vip_1");
+    assert.equal((await repos.entitlements.findByUserId("u1"))!.entitlements.length, 1, "one entry, never a duplicate");
+
+    const Later = Start + 200 * Hour;
+    assert.deepEqual(await repos.entitlements.grantOrExtendTimed("u1", "ent_boost_vip", 720, Later, "single_boost_vip_30"),
+        { kind: "restart", duration: 720, activatedDate: new Date(Later).toISOString() }, "ended: starts again now");
+    Held = await Club();
+    assert.equal(Held.duration, 720);
+    assert.equal(IsEntitlementActive(Held, Later + 719 * Hour), true);
+
+    await repos.entitlements.grantIfMissing("u2", "ent_boost_vip", 0, null, undefined);
+    assert.deepEqual(await repos.entitlements.grantOrExtendTimed("u2", "ent_boost_vip", 24, Start, "single_boost_vip_1"), { kind: "permanent" });
+    assert.equal((await Club("u2")).duration, 0);
+
+    await assert.rejects(repos.entitlements.grantOrExtendTimed("u1", "ent_boost_vip", 0, Start, undefined), /positive whole number of hours/);
+    await assert.rejects(repos.entitlements.grantOrExtendTimed("u1", "a b", 24, Start, undefined), /unsafe entitlement name/);
+
+    await assert.rejects(uow.withTransaction(async (r, session) => {
+        await r.entitlements.grantOrExtendTimed("u1", "ent_boost_vip", 24, Later, "single_boost_vip_1", session);
+        throw new Error("payment failed");
+    }), /payment failed/);
+    assert.equal((await Club()).duration, 720, "rolled back with the purchase");
+});
+
+test("timed entitlements: the store grant adds time per purchase and keeps permanent grants once-only", async () => {
+    const { repos, uow } = Realm("game-entitlements-store-grant");
+    const Buy = (grants: { name: string; duration?: number }[], sku: string) =>
+        uow.withTransaction((r, session) => GrantEntitlementsInTransaction(r, "u1", grants, sku, session));
+
+    assert.deepEqual(await Buy([{ name: "ent_boost_vip", duration: 24 }], "single_boost_vip_1"), ["ent_boost_vip"]);
+    assert.deepEqual(await Buy([{ name: "ent_boost_vip", duration: 168 }], "single_boost_vip_7"), ["ent_boost_vip"]);
+    assert.deepEqual(await Buy([{ name: "season43_premium", duration: 0 }], "season43_premium"), ["season43_premium"]);
+    assert.deepEqual(await Buy([{ name: "season43_premium", duration: 0 }], "season43_premium"), [], "permanent: once");
+
+    const Held = (await repos.entitlements.findByUserId("u1"))!.entitlements;
+    const Club = Held.find((Entry) => Entry.name === "ent_boost_vip")!;
+    assert.equal(Club.duration, 192);
+    assert.ok(Club.activatedDate && IsEntitlementActive(Club));
+    assert.equal(Held.find((Entry) => Entry.name === "season43_premium")?.activatedDate, null);
 });

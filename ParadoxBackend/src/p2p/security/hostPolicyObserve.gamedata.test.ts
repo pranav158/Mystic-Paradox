@@ -8,16 +8,15 @@ import { InMemoryP2PHuntRepository } from "../persistence/memory/InMemoryP2PHunt
 import type { RealmHubKind } from "../realm/realmHubRules";
 import { CreateHubKit, HOST, HubKit, InstallHubTestEnvironment, MEMBER, REALM_ID, RunningHub, StartRunningHub, STRANGER } from "../realm/realmHubTestKit";
 import { BuildPlayerHostRuntimeAuthData, InvalidateHubPresence, ResolveActiveHostRuntimeContext } from "./hostCapabilities";
-import { HOST_POLICY_ENV, HostPolicyRefuses, ResolveHostPolicyMode } from "./hostPolicyMode";
+import { HOST_POLICY_ENV, LogHostPolicyMode } from "./hostPolicyMode";
 import { AuthorizeHostWrite, HostWriteRow, UseHostWriteSinkForTest } from "./hostWrites";
 import { AuthorizeP2PInventoryTransaction } from "./p2pInventoryAuthorization";
 import { DeriveIcePeerId } from "./transportPeerIds";
 
 /*
- * [2026-10-16] MYSTICPARADOX_HOST_POLICY's observe mode, the live default
- * (hostPolicyMode.ts): the host grant classes (Platinum, Hunt Pass items, cosmetics, entitlements), a hosted Training hunt's no-reward
+ * [2026-10-16] The host policy's monitor-only rules (hostPolicyMode.ts; observe mode until 17 Oct, the only mode since: one rule set): the host grant classes (Platinum, Hunt Pass items, cosmetics, entitlements), a hosted Training hunt's no-reward
  * session, the daily premium draft token's cap and the write kinds a hub does not take are logged as [HostPolicyObserve] and let
- * through; who may write is still checked. The enforce-mode refusals are pinned by the other tests (the hub test kit sets enforce).
+ * through; who may write is still checked.
  * The authorization runs for real against the hub test kit (hubs) and an in-memory hunt record (hunts); the draft token's in-transaction
  * decision reads a temporary SQLite realm.
  */
@@ -25,8 +24,8 @@ import { DeriveIcePeerId } from "./transportPeerIds";
 let restoreEnvironment: () => void;
 before(() => { restoreEnvironment = InstallHubTestEnvironment(); });
 after(() => restoreEnvironment());
-// The kit sets enforce for the other tests; observe is the default, so these run with the variable unset.
-beforeEach(() => { delete process.env[HOST_POLICY_ENV]; });
+// [2026-10-17] The retired variable is ignored even when set (the enforce tests are gone with the mode).
+beforeEach(() => { process.env[HOST_POLICY_ENV] = "enforce"; });
 
 const iso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
 const OWNED_BY: Record<string, string> = { "character-member": MEMBER, "character-host": HOST, "character-stranger": STRANGER };
@@ -88,15 +87,16 @@ async function HubRequest(hub: RunningHub, userId: string, body: Record<string, 
     return { AuthData, body };
 }
 
-test("the mode: unset and observe let policy refusals through, enforce refuses, anything else is observe with a warning", () => {
-    assert.deepEqual(ResolveHostPolicyMode({}), { mode: "observe", isDefault: true });
-    assert.deepEqual(ResolveHostPolicyMode({ [HOST_POLICY_ENV]: " Observe " }), { mode: "observe", isDefault: false });
-    assert.deepEqual(ResolveHostPolicyMode({ [HOST_POLICY_ENV]: "ENFORCE" }), { mode: "enforce", isDefault: false });
-    const Typo = ResolveHostPolicyMode({ [HOST_POLICY_ENV]: "enforced" });
-    assert.equal(Typo.mode, "observe");
-    assert.match(Typo.warning ?? "", /must be observe or enforce/);
-    assert.equal(HostPolicyRefuses({}), false);
-    assert.equal(HostPolicyRefuses({ [HOST_POLICY_ENV]: "enforce" }), true);
+test("the host policy is monitor only: the retired variable is ignored, with a startup warning while it is set (2026-10-17)", () => {
+    const Lines: string[] = [];
+    const Sink = { info: (message: string) => { Lines.push(`info ${message}`); }, warn: (message: string) => { Lines.push(`warn ${message}`); } };
+    LogHostPolicyMode({}, Sink);
+    assert.equal(Lines.length, 1);
+    assert.match(Lines[0], /^info \[Startup\] host policy: monitor only/);
+    Lines.length = 0;
+    LogHostPolicyMode({ [HOST_POLICY_ENV]: "enforce" }, Sink);
+    assert.match(Lines[0], /^warn \[Startup\] WARNING: MYSTICPARADOX_HOST_POLICY="enforce" is no longer read/);
+    assert.match(Lines[1], /monitor only/);
 });
 
 test("observe: a Ramsgate hub's Platinum, Hunt Pass token and cosmetic grant is authorized and logged with its classes", async () => {
@@ -270,18 +270,10 @@ test("parity: a realm hub's dedicated-server work for a present member is allowe
     });
 });
 
-test("parity: enforce keeps the dedicated-only paths for dedicated servers", async () => {
-    process.env[HOST_POLICY_ENV] = "enforce";
+test("parity and write kinds ignore the retired enforce value: one rule set (2026-10-17)", async () => {
     await WithHub("RAMSGATE", async ({ kit, hub }) => {
         await Admit(kit, hub, MEMBER);
-        assert.equal((await AuthorizeHostWrite(await HubRequest(hub, MEMBER), "REFORGE", MEMBER, { parity: true }))?.status, 403);
-    });
-});
-
-test("enforce: the same Ramsgate XP write is refused as before", async () => {
-    process.env[HOST_POLICY_ENV] = "enforce";
-    await WithHub("RAMSGATE", async ({ kit, hub }) => {
-        await Admit(kit, hub, MEMBER);
-        assert.equal((await AuthorizeHostWrite(await HubRequest(hub, MEMBER), "XP", MEMBER))?.status, 403);
+        assert.equal(await AuthorizeHostWrite(await HubRequest(hub, MEMBER), "REFORGE", MEMBER, { parity: true }), undefined);
+        assert.equal(await AuthorizeHostWrite(await HubRequest(hub, MEMBER), "XP", MEMBER), undefined);
     });
 });

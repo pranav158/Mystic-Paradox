@@ -23,8 +23,11 @@ import {
     RecordSlayersPathUnlocksActivity,
     RecordXpActivity,
     IsGameRecentlyActive,
+    OnlineSinceOf,
+    ONLINE_STRETCH_GAP_MS,
     RecentlyActiveAccountIds,
     StepFlushLog,
+    TakeSessionKills,
     TouchGameSession,
     UseActivityStoreForTest,
     WaitForActivityWrites
@@ -53,6 +56,7 @@ class FakeActivityStore {
     readonly daily = new Map<string, Record<string, any>>();
     readonly hunts = new Map<string, Record<string, any>>();
     readonly flags = new Map<string, Record<string, any>>();
+    readonly sessions = new Map<string, Record<string, any>>();
     addCalls = 0;
     /** The next this-many addToDaily calls throw (a store that is down). */
     failures = 0;
@@ -61,7 +65,13 @@ class FakeActivityStore {
     /** Every insertFlagIfAbsent throws while this is set. */
     throwOnInsertFlag = false;
 
-    async addToDaily(key: { userId: string; day: string }, increments: Record<string, number>, ttlAt: Date): Promise<Record<string, any>> {
+    async upsertSession(record: Record<string, any>): Promise<void> {
+        const Old = this.sessions.get(record._id);
+        this.sessions.set(record._id, Old === undefined ? { ...record } : { ...Old, lastSeenAt: Old.lastSeenAt > record.lastSeenAt ? Old.lastSeenAt : record.lastSeenAt,
+            minutes: Math.max(Old.minutes, record.minutes), ttlAt: record.ttlAt });
+    }
+
+    async addToDaily(key: { userId: string; day: string }, increments: Record<string, number>, ttlAt: Date, lastPlayedAt?: string): Promise<Record<string, any>> {
         this.addCalls++;
         if (this.failures > 0) {
             this.failures--;
@@ -71,6 +81,7 @@ class FakeActivityStore {
         const Row = this.daily.get(Id) ?? { _id: Id, userId: key.userId, day: key.day };
         for (const [Path, Amount] of Object.entries(increments)) AddPath(Row, Path, Amount);
         Row.ttlAt = ttlAt;
+        if (lastPlayedAt !== undefined && !(typeof Row.lastPlayedAt === "string" && Row.lastPlayedAt >= lastPlayedAt)) Row.lastPlayedAt = lastPlayedAt;
         this.daily.set(Id, Row);
         return structuredClone(Row);
     }
@@ -136,6 +147,41 @@ test("playtime: the first touch starts a session, a touch within the gap adds it
     const Stored = Row(Store, "u-play-1");
     assert.equal(Stored.sessions, 2);
     assert.ok(Math.abs(Number(Stored.playtimeMinutes) - 5 / 60) < 1e-9, `playtime ${Stored.playtimeMinutes}`);
+    // [2026-10-26] The newest touch is the row's last played time, in the same single write.
+    assert.equal(Stored.lastPlayedAt, new Date(T0 + 10 * MINUTE).toISOString());
+    assert.equal(Store.addCalls, 1);
+    await WaitForActivityWrites();
+});
+
+// [2026-10-30]
+test("play sessions: each session is one record from its first touch to its last, with its minutes; a gap starts the next", async () => {
+    const Store = new FakeActivityStore();
+    Monitor(Store);
+    TouchGameSession("u-sess-1", T0);
+    TouchGameSession("u-sess-1", T0 + 2 * MINUTE);
+    TouchGameSession("u-sess-1", T0 + 3 * MINUTE);
+    TouchGameSession("u-sess-1", T0 + 30 * MINUTE);
+    TouchGameSession("u-sess-1", T0 + 31 * MINUTE);
+    await WaitForActivityWrites();
+    const Mine = [...Store.sessions.values()].filter((Session) => Session.userId === "u-sess-1").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    assert.deepEqual(Mine.map((Session) => [Session._id, Session.startedAt, Session.lastSeenAt, Session.minutes]), [
+        [`u-sess-1:${T0}`, new Date(T0).toISOString(), new Date(T0 + 3 * MINUTE).toISOString(), 3],
+        [`u-sess-1:${T0 + 30 * MINUTE}`, new Date(T0 + 30 * MINUTE).toISOString(), new Date(T0 + 31 * MINUTE).toISOString(), 1]
+    ]);
+});
+
+test("last played: a later flush moves it on, a failed write keeps it for the next one", async () => {
+    const Store = new FakeActivityStore();
+    Monitor(Store);
+    TouchGameSession("u-last-1", T0);
+    await FlushActivity();
+    assert.equal(Row(Store, "u-last-1").lastPlayedAt, new Date(T0).toISOString());
+    Store.failures = 1;
+    TouchGameSession("u-last-1", T0 + 30 * 1000);
+    await FlushActivity();
+    assert.equal(Row(Store, "u-last-1").lastPlayedAt, new Date(T0).toISOString(), "the failed write changed nothing");
+    await FlushActivity();
+    assert.equal(Row(Store, "u-last-1").lastPlayedAt, new Date(T0 + 30 * 1000).toISOString());
     await WaitForActivityWrites();
 });
 
@@ -441,4 +487,19 @@ test("a game that reported in within the window counts as running, with the moni
     assert.equal(PendingActivityKeysForTest(), 0, "with the monitor off nothing is counted");
     UseActivitySettingsForTest(undefined);
     await WaitForActivityWrites();
+});
+
+test("online since: the first touch of a stretch, kept through short gaps, restarted after a long one", () => {
+    const User = "online-since-user";
+    const T0 = 1_900_000_000_000;
+    const Start = T0 - 60 * 60 * 1000; // the backend started an hour before
+    TouchGameSession(User, T0);
+    TouchGameSession(User, T0 + 5 * 60 * 1000);
+    TouchGameSession(User, T0 + 12 * 60 * 1000); // 7 min after the last touch: still the same stretch
+    assert.deepEqual(OnlineSinceOf(User, T0 + 13 * 60 * 1000, Start), { sinceMs: T0, atLeast: false });
+    const Back = T0 + 12 * 60 * 1000 + ONLINE_STRETCH_GAP_MS + 1;
+    assert.equal(OnlineSinceOf(User, Back, Start), undefined, "gone longer than the gap: not online");
+    TouchGameSession(User, Back);
+    assert.equal(OnlineSinceOf(User, Back + 1000, Start)?.sinceMs, Back, "a new stretch");
+    assert.equal(OnlineSinceOf(User, Back + 1000, Back - 1000)?.atLeast, true, "began right after a restart: at least");
 });

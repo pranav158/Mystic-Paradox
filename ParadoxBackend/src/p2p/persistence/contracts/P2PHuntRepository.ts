@@ -30,6 +30,24 @@ export interface P2PHuntParticipantRecord {
     rejoinDeadline?: string;
     /** [2026-10-11] Set when this admitted participant asked for a hub (Ramsgate) again: it has left the hunt. */
     returnedToHubAt?: string;
+    /**
+     * [2026-10-30] Set on a member a realm kick or ban removed from the hunt. A removed member is never served, not even within the
+     * departure grace (security/hubAuthorization.ts HuntRosterRowServed). A link that merely dropped does not set it: that row is LOST
+     * with disconnectedAt, and is served for the grace.
+     */
+    removedAt?: string;
+    /**
+     * [2026-11-01] Set when this member's launcher gave up joining before its link was ready (POST .../join-failed, after its own
+     * retries): its game is told the search is over (P2PCandidateStatus) instead of waiting for a hunt it cannot reach.
+     */
+    joinFailedAt?: string;
+    joinFailureReason?: string;
+    /**
+     * [2026-11-09 evening] The party a late joiner came with (controllers/openHunts.ts
+     * JoinLateHunt) and when: POST /party shows this hunt as that party's (P2PPartyInstance), so its members stay with their party.
+     */
+    joinedPartyId?: string;
+    joinedAt?: string;
 }
 
 export interface P2PHuntSessionRecord {
@@ -73,7 +91,10 @@ export interface P2PHuntSessionRecord {
     realmId?: string;
     /** Whether the host's own client plays this session (always true for a hub). */
     hostParticipates?: boolean;
-    /** Hub sessions: the host's loopback port into its own hub (set by the host's route-ready). */
+    /**
+     * Hub sessions: the host's loopback port into its own hub (set by the host's route-ready). [2026-11-09 open hunts] Also a public hunt
+     * its host does not play: the port of the host's loopback door (route-ready `standby`, controllers/openHunts.ts HostDoorReady).
+     */
     hostLocalBridgePort?: number;
     /** [2026-10-14] The UDP port the host's game server of this session listens on (one per live session of a host). */
     serverUdpPort?: number;
@@ -83,6 +104,13 @@ export interface P2PHuntSessionRecord {
     /** Hub sessions: players the hub takes, the host included (1..64). */
     maxPeers?: number;
     /**
+     * [2026-11-09 open hunts] A realm hunt whose host can take players while it runs (controllers/openHunts.ts): its host launcher syncs the
+     * peer list like a hub's and its server holds `maxPlayers` slots (the host included). `open`: a public hunt anyone in the realm may join
+     * false: only late members of the hunt's own party. Absent: today's fixed
+     * roster.
+     */
+    lateJoin?: { maxPlayers: number; open: boolean; hostDoor?: boolean };
+    /**
      * Frozen dedicated-server matchmaker row. This is deliberately distinct from
      * huntDefinitionId: the latter identifies the player-visible activity while
      * this value selects the server's map, game mode, and Behemoth configuration.
@@ -91,6 +119,8 @@ export interface P2PHuntSessionRecord {
     mapPath?: string;
     behemothPath?: string;
     expectedPlayerString?: string;
+    /** [2026-10-18] A Gauntlet hunt's approved level (season table x 10,000,000 + level); the level-completed report must match it. */
+    gauntletLevel?: number;
     /**
      * Frozen native finality rule supplied by the authoritative hunt resolver. NO_COMPLETION (2026-10-11): a
      * no-reward session (the Training Grounds) that never completes; it ends only by a clean end or an abort.
@@ -374,7 +404,13 @@ export type P2PControlMessageType =
     | "ICE_SIGNAL"
     // [2026-10-13 realms S1] A member's launcher stops that hub's join handle; the host's launcher re-reads its peer list.
     | "REALM_SESSION_LEAVE"
-    | "REALM_PEER_EXPECTED";
+    | "REALM_PEER_EXPECTED"
+    // [2026-10-21] A kicked or banned player's notice: the realm's name, the host's reason and the sentence to show.
+    | "REALM_REMOVAL_NOTICE"
+    // [2026-10-21] The host's launcher drops a kicked or banned player's link in a realm hunt that is running.
+    | "REALM_HUNT_PEER_REMOVE"
+    // [2026-10-26] The operator stops or restarts the host's realm from the dashboard (controllers/operatorRealmCommand.ts).
+    | "REALM_HOST_COMMAND";
 
 export interface P2PControlMessageRecord {
     messageId: string;
@@ -397,6 +433,11 @@ export interface P2PHuntRepository {
     findHunt(sessionId: string, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
     findActiveHuntForParty(partyId: string, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
     findActiveHuntForAccount(accountId: string, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
+    /**
+     * [2026-11-09 evening] The live hunt (not a hub) a party joined while it ran and still holds a seat in (a roster entry with this
+     * joinedPartyId that was not returned, removed or given up): the one the party joined last.
+     */
+    findLiveHuntJoinedByParty(partyId: string, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
     createHunt(record: P2PHuntSessionRecord, session?: ClientSession): Promise<void>;
     findRecoverableHuntForAccount(accountId: string, now: string, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
     listLifecycleHunts(states: P2PHuntState[], limit: number, session?: ClientSession): Promise<P2PHuntSessionRecord[]>;
@@ -442,6 +483,10 @@ export interface P2PHuntRepository {
     createHostCapability(record: P2PHostCapabilityRecord, session?: ClientSession): Promise<void>;
     findHostCapabilityByDigest(secretDigest: string, session?: ClientSession): Promise<P2PHostCapabilityRecord | undefined>;
     advanceHostCapabilitySequence(capabilityId: string, sequence: number, session?: ClientSession): Promise<boolean>;
+    /** [2026-10-17] Moves the session generation's expiresAt later, never earlier (controllers/sessionLifetime.ts). */
+    extendSessionExpiry(sessionId: string, generation: number, expiresAt: string, session?: ClientSession): Promise<void>;
+    /** [2026-10-17] Moves an unrevoked capability's expiresAt later, never earlier (controllers/sessionLifetime.ts). */
+    extendHostCapabilityExpiry(capabilityId: string, expiresAt: string, session?: ClientSession): Promise<void>;
     revokeGeneration(sessionId: string, generation: number, revokedAt: string, session?: ClientSession): Promise<void>;
     markParticipantRouteReady(input: {
         sessionId: string;
@@ -476,6 +521,27 @@ export interface P2PHuntRepository {
         accountId: string;
         disconnectedAt: string;
         rejoinDeadline: string;
+    }, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
+    /**
+     * [2026-10-30] A realm kick or ban took this member out of the hunt: stamps removedAt on its roster row (kept as the first stamp), so the
+     * hunt's server is never served for it again, not even within the departed-member grace (security/hubAuthorization.ts).
+     */
+    markParticipantRemoved(input: {
+        sessionId: string;
+        generation: number;
+        accountId: string;
+        removedAt: string;
+    }, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
+    /**
+     * [2026-11-01] A member's launcher could not join: stamps joinFailedAt and the reason on its roster row while it was never admitted
+     * (PENDING or ISSUED) and the hunt still takes players; undefined otherwise.
+     */
+    markParticipantJoinFailed(input: {
+        sessionId: string;
+        generation: number;
+        accountId: string;
+        failedAt: string;
+        reason: string;
     }, session?: ClientSession): Promise<P2PHuntSessionRecord | undefined>;
     consumeAdmissionTicket(input: {
         jtiDigest: string;

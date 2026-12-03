@@ -78,3 +78,26 @@ test("enabling central Tier 1 grants is a break-glass weakening", () => {
     assert.deepEqual(RewardRolloutWeakeningCodes(before,
         { version: 1, tier0ShadowEnabled: false, tier1GrantsEnabled: false }), []);
 });
+
+test("module fallbacks are staff warnings: the emergency stop, the rollout and the transport", () => {
+    const base = { guardEnforcement: "OBSERVE", diagnosticsProfile: "PRODUCTION", version: 1 };
+    const warnings: Array<{ field: string; problem: string; usingInstead: string }> = [];
+    const normalized = NormalizeP2POperationsPolicyRecord({
+        ...base, p2pEmergencyStop: "false", rewardRollout: { version: 1, tier0ShadowEnabled: true, tier1GrantsEnabled: "yes" },
+        coopTransport: "steam"
+    }, Date.now(), warnings);
+    assert.equal(normalized.policy.p2pEmergencyStop, true, "a damaged stop fails closed");
+    // A malformed module field also fails the shared Guard and diagnostics fields closed (listed first), said only where that changes the
+    // stored value: OBSERVE becomes ENFORCE; the stored PRODUCTION diagnostics stay as they are, so no diagnostics warning.
+    assert.deepEqual(warnings.slice(0, 1).map((warning) => warning.field), ["guardEnforcement"]);
+    assert.equal(warnings.some((warning) => warning.field === "diagnosticsProfile"), false);
+    const moduleOnly = warnings.slice(1);
+    assert.deepEqual(moduleOnly.map((warning) => warning.field), ["p2pEmergencyStop", "rewardRollout", "coopTransport"]);
+    assert.equal(moduleOnly[0]!.usingInstead, "on (player-hosted hunts stopped)");
+    assert.equal(moduleOnly[2]!.problem, 'unknown value "steam"');
+    assert.equal(moduleOnly[2]!.usingInstead, "ICE");
+
+    const clean: Array<{ field: string; problem: string; usingInstead: string }> = [];
+    NormalizeP2POperationsPolicyRecord(base, Date.now(), clean);
+    assert.deepEqual(clean, [], "absent module fields are not warnings");
+});

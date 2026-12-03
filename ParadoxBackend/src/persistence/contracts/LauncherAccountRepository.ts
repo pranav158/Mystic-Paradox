@@ -26,6 +26,11 @@ import { ClientSession } from "mongodb";
 // repository just writes fields AccountRepository's own shape expects to find.
 export type AccountApprovalStatus = "pending" | "approved" | "rejected";
 export type AccountOperationalStatus = "active" | "banned" | "disabled";
+/** [2026-10-18] Who approved the account: an operator on the dashboard, or the manager's Discord role sync. */
+export type AccountApprovalSource = "operator" | "discord-role";
+
+/** [2026-10-19] The roles the admin player list filters by; `role: "none"` lists the accounts holding none of them. */
+export const ADMIN_LIST_ROLES = ["tester", "staff", "admin"] as const;
 
 export interface LauncherAccountRecord {
     userId: string;
@@ -46,6 +51,8 @@ export interface LauncherAccountRecord {
     approvalUpdatedAt?: string;
     approvalUpdatedBy?: string;
     approvalReason?: string;
+    /** [2026-10-18] Set with each approval; absent on accounts approved before it existed (they count as the operator's). */
+    approvalSource?: AccountApprovalSource;
     roles: string[];
     /** Set whenever roles are changed via the admin API (see UpdatePlayerRoles) — lets
      *  GET /launcher/v1/policy report a value that changes exactly when this account's
@@ -70,7 +77,14 @@ export interface LauncherAccountRecord {
     /** [2026-10-15] Set on a registration made under MYSTICPARADOX_EMAIL_VERIFICATION=required, cleared when the email is verified. A
      *  registration still unverified 48 h after this time is removed by the sweep in controllers/launcherEmail.ts. */
     emailVerificationPendingSince?: string;
+    /** [2026-10-17] A test-channel account's choice in the launcher's channel switch: "stable", or "test" (the test channel).
+     *  Read only while the account is listed in MYSTICPARADOX_TEST_CHANNEL_ACCOUNTS; absent = the test channel. */
+    runtimeChannelChoice?: RuntimeChannelChoice;
+    /** [2026-10-28] The pet the player picked with `!pet` (services/pets.ts): a pet name or "off". Absent = the default pet. */
+    petChoice?: string;
 }
+
+export type RuntimeChannelChoice = "stable" | "test";
 
 export interface LauncherConsentRecord {
     termsVersion: string;
@@ -83,6 +97,16 @@ export interface LauncherDeletionRecord {
     requestedAt: string;
     /** requestedAt plus the hold (retentionPolicy.ts DELETION_HOLD_DAYS). */
     scheduledFor: string;
+}
+
+export interface AccessStateChanges {
+    approvalStatus?: AccountApprovalStatus;
+    status?: AccountOperationalStatus;
+    approvalUpdatedAt: string;
+    approvalUpdatedBy: string;
+    approvalReason?: string;
+    /** [2026-10-18] Written when given. */
+    approvalSource?: AccountApprovalSource;
 }
 
 export interface LauncherAccountRepository {
@@ -117,6 +141,12 @@ export interface LauncherAccountRepository {
     /** [2026-10-15] Replaces the password hash (a password reset by code). */
     setPasswordHash(userId: string, passwordHash: string): Promise<void>;
 
+    /** [2026-10-17] Records which runtime channel a test-channel account chose (services/runtimeChannelChoice.ts). */
+    setRuntimeChannelChoice(userId: string, choice: RuntimeChannelChoice): Promise<void>;
+
+    /** [2026-10-28] Records the pet the player picked with `!pet` (services/pets.ts). */
+    setPetChoice(userId: string, choice: string): Promise<void>;
+
     /**
      * [2026-10-15] Launcher accounts whose email is still unverified and whose registration has been pending since before
      * `pendingBeforeIso` (oldest first, at most `limit`). Accounts that never were pending (existing accounts) are never listed.
@@ -132,20 +162,20 @@ export interface LauncherAccountRepository {
     listForAdmin(filters: {
         approvalStatus?: AccountApprovalStatus;
         status?: AccountOperationalStatus;
+        /** Only accounts that hold this role (for example the dashboard's Testers filter); [2026-10-19] "none" = no tester, staff or admin role. */
+        role?: string;
+        /** [2026-10-18] Only accounts approved this way (the role sync's pass over the accounts it approved). */
+        approvalSource?: AccountApprovalSource;
         search?: string;
+        /** [2026-10-26] Accounts that match the search through their Discord identity (searchByDiscord): matched as well. */
+        searchUserIds?: string[];
         skip: number;
         limit: number;
     }): Promise<{ accounts: LauncherAccountRecord[]; total: number }>;
 
     setAccessState(
         userId: string,
-        changes: {
-            approvalStatus?: AccountApprovalStatus;
-            status?: AccountOperationalStatus;
-            approvalUpdatedAt: string;
-            approvalUpdatedBy: string;
-            approvalReason?: string;
-        }
+        changes: AccessStateChanges
     ): Promise<LauncherAccountRecord | undefined>;
 
     /** The only write path for roles — see controllers/admin.ts#UpdatePlayerRoles. */

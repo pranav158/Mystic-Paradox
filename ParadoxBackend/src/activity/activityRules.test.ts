@@ -9,6 +9,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+    HuntPresenceMinutes,
+    SummarizeHuntPlaytime,
     ACTIVITY_HUNT_GRACE_MS,
     ACTIVITY_HUNT_MAX_MS,
     ACTIVITY_SESSION_GAP_MS,
@@ -16,6 +18,7 @@ import {
     ActivityTtlAt,
     AdvancePlaytime,
     ClassifyLauncherBuild,
+    ConvertedItemKindOf,
     DailyFlagCandidates,
     DayOf,
     DayStartMs,
@@ -230,3 +233,87 @@ test("a launcher build is official when Guard pins its hash, outdated on an olde
     assert.equal(ClassifyLauncherBuild(undefined, Pinned, "0.1.64"), "unknown");
     assert.equal(ClassifyLauncherBuild(Report("0.1.64", "ff".repeat(32)), undefined, "0.1.64"), "unknown");
 });
+
+test("[2026-10-26] a staff or operator grant counts under staffGranted only: no items, currency or kills a flag reads", () => {
+    for (const source of ["OPERATOR", "OPERATOR_TEST"]) {
+        const Totals = InventoryIncrements({ source, granted: [{ catalogId: "ITEM_A", quantity: 3 }, { catalogId: "TOKEN_KILL_COUNT_TEST", quantity: 2 }],
+            currencyCredits: [{ catalogId: "CURRENCY_TEST", amount: 500 }], currencyDebits: [] });
+        assert.deepEqual(Totals, { increments: { "staffGranted.items": 5, "staffGranted.currency.CURRENCY_TEST": 500 }, kills: 0, rewards: 0 }, source);
+    }
+    const Game = InventoryIncrements({ source: "INVENTORY_HOST", granted: [{ catalogId: "ITEM_A", quantity: 3 }], currencyCredits: [], currencyDebits: [] });
+    assert.equal(Game.increments["itemsGained.INVENTORY_HOST"], 3, "a game write is counted as before");
+});
+
+// [2026-10-27] Crafting, refills, opening, exchanges and progression claims
+// are not loot: listed under itemsConverted, left out of the reward rate.
+test("[2026-10-27] a host transaction's own label names converted items; they are not counted as rewards", () => {
+    assert.equal(ConvertedItemKindOf("quickslot"), "refill");
+    assert.equal(ConvertedItemKindOf("cellrecipe"), "crafting");
+    assert.equal(ConvertedItemKindOf("Core_Opener"), "opening");
+    assert.equal(ConvertedItemKindOf("ExchangeVendor"), "exchange");
+    assert.equal(ConvertedItemKindOf("Progression Track season43 Claim Rewards"), "claim");
+    assert.equal(ConvertedItemKindOf("Progression_Track_season43_Claim_Rewards"), "claim");
+    assert.equal(ConvertedItemKindOf("PlayerLoot"), undefined);
+    assert.equal(ConvertedItemKindOf(undefined), undefined);
+    const crafted = InventoryIncrements({ source: "INVENTORY_HOST", gameSource: "itemrecipe", granted: [{ catalogId: "POTION_A", quantity: 12 }],
+        currencyCredits: [], currencyDebits: [] });
+    assert.equal(crafted.rewards, 0);
+    assert.equal(crafted.increments["itemsGained.INVENTORY_HOST"], 12, "still on the Activity page");
+    assert.equal(crafted.increments["itemsConverted.crafting"], 12);
+    const loot = InventoryIncrements({ source: "INVENTORY_HOST", gameSource: "PlayerLoot", granted: [{ catalogId: "BREAK_HIDE", quantity: 3 }],
+        currencyCredits: [], currencyDebits: [] });
+    assert.equal(loot.rewards, 3);
+    assert.equal(loot.increments["itemsConverted.crafting"], undefined);
+});
+
+// [2026-10-30] A player's own minutes in a hunt, and the playtime from hunt rows.
+test("hunt presence: connections clipped to the hunt and to the return to town, a reconnect's overlap counted once", () => {
+    const S = "2026-10-30T10:00:00.000Z";
+    const E = "2026-10-30T11:00:00.000Z";
+    assert.equal(HuntPresenceMinutes([], S, E), undefined, "nothing measured: the caller uses the hunt's length");
+    assert.equal(HuntPresenceMinutes([{ admittedAt: "2026-10-30T09:58:00.000Z" }], S, E), 60, "open until the end, from the hunt's start");
+    assert.equal(HuntPresenceMinutes([{ admittedAt: "2026-10-30T10:10:00.000Z", disconnectedAt: "2026-10-30T10:30:00.000Z" },
+        { admittedAt: "2026-10-30T10:25:00.000Z", disconnectedAt: "2026-10-30T10:40:00.000Z" }], S, E), 30, "the overlap once");
+    assert.equal(HuntPresenceMinutes([{ admittedAt: "2026-10-30T10:10:00.000Z" }], S, E, "2026-10-30T10:25:00.000Z"), 15, "until back to town");
+    assert.equal(HuntPresenceMinutes([{ admittedAt: "2026-10-30T11:10:00.000Z" }], S, E), 0);
+});
+
+test("hunt playtime: measured presence first, else the hunt's length; host rows count nothing; by the day each hunt ended", () => {
+    const NOW = Date.parse("2026-10-30T12:00:00.000Z");
+    const Play = SummarizeHuntPlaytime([
+        { role: "participant", startedAt: "2026-10-30T10:00:00.000Z", endedAt: "2026-10-30T11:00:00.000Z", presenceMinutes: 20 },
+        { role: "host", startedAt: "2026-10-30T10:00:00.000Z", endedAt: "2026-10-30T11:00:00.000Z" },
+        { role: "participant", startedAt: "2026-10-25T10:00:00.000Z", endedAt: "2026-10-25T10:30:00.000Z" },
+        { role: "participant", startedAt: "2026-10-01T10:00:00.000Z", endedAt: "2026-10-01T10:45:00.000Z" },
+        { role: "participant", startedAt: "2026-06-01T10:00:00.000Z", endedAt: "2026-06-01T10:10:00.000Z" }
+    ], NOW);
+    assert.deepEqual(Play, { totalMinutes: 105, todayMinutes: 20, last24hMinutes: 20, days7Minutes: 50, days30Minutes: 95, days180Minutes: 105, hunts: 4,
+        betaMinutes: 0, betaHunts: 0, firstDay: "2026-06-01", lastHuntAt: "2026-10-30T11:00:00.000Z" });
+});
+
+// [2026-11-01]
+test("hunt playtime with a beta end: hunts that ended before it are beta only; every other figure counts the play since; 24 h is rolling", () => {
+    const NOW = Date.parse("2026-11-01T12:00:00.000Z");
+    const BETA_END = Date.parse("2026-10-31T19:33:32.000Z");
+    const Rows = [
+        { role: "participant", startedAt: "2026-11-01T10:00:00.000Z", endedAt: "2026-11-01T10:30:00.000Z", presenceMinutes: 30 },
+        { role: "participant", startedAt: "2026-10-31T20:00:00.000Z", endedAt: "2026-10-31T20:40:00.000Z", presenceMinutes: 40 },
+        { role: "participant", startedAt: "2026-10-31T18:00:00.000Z", endedAt: "2026-10-31T19:00:00.000Z", presenceMinutes: 60 },
+        { role: "participant", startedAt: "2026-10-20T10:00:00.000Z", endedAt: "2026-10-20T11:00:00.000Z", presenceMinutes: 50 },
+        { role: "host", startedAt: "2026-10-20T10:00:00.000Z", endedAt: "2026-10-20T11:00:00.000Z" }
+    ];
+    const Play = SummarizeHuntPlaytime(Rows, NOW, BETA_END);
+    assert.equal(Play.betaMinutes, 110, "the 31 Oct hunt that ended before the cut-off and the 20 Oct one");
+    assert.equal(Play.betaHunts, 2);
+    assert.equal(Play.totalMinutes, 70, "only the play since the beta");
+    assert.equal(Play.hunts, 2);
+    assert.equal(Play.todayMinutes, 30);
+    assert.equal(Play.last24hMinutes, 70, "the evening of 31 Oct is within 24 hours of 1 Nov noon");
+    assert.equal(Play.days7Minutes, 70, "the 7 days leave out the beta hours of 31 Oct");
+    assert.equal(Play.days30Minutes, 70);
+    assert.equal(Play.firstDay, "2026-10-20", "the first hunt ever");
+    const NoBeta = SummarizeHuntPlaytime(Rows, NOW);
+    assert.equal(NoBeta.totalMinutes, 180);
+    assert.equal(NoBeta.betaMinutes, 0);
+});
+

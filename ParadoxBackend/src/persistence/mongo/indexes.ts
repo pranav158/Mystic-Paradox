@@ -53,6 +53,7 @@ export async function EnsureMongoIndexes(Db: Db): Promise<void> {
     );
 
     await Db.collection(Collections.Characters).createIndex({ userId: 1 });
+    await Db.collection(Collections.WeaponTrackers).createIndex({ userId: 1 });   // [2026-11-07] the deletion cascade
     await Db.collection(Collections.Inventories).createIndex({ userId: 1 });
     await Db.collection(Collections.Loadouts).createIndex({ userId: 1 });
     await Db.collection(Collections.Breadcrumbs).createIndex({ userId: 1 });
@@ -98,6 +99,33 @@ export async function EnsureMongoIndexes(Db: Db): Promise<void> {
     // Durable per-account/per-season Escalation progress. The composite string _id is already
     // unique; this secondary index supports account audits and future admin views.
     await Db.collection(Collections.EscalationProgress).createIndex({ userId: 1, seasonId: 1 });
+
+    // [2026-10-18] Gauntlet progress: account audits, and the season leaderboard (highest level, then most time left, then earliest).
+    await Db.collection(Collections.GauntletProgress).createIndex({ userId: 1, seasonId: 1 });
+    await Db.collection(Collections.GauntletProgress).createIndex({ seasonId: 1, highestLevel: -1, bestRemainingSec: -1, bestAt: 1 });
+
+    // [2026-10-23] The won trials: a week's board (fastest first), and account audits and deletion.
+    await Db.collection(Collections.TrialsRuns).createIndex({ trialRow: 1, completionMs: 1, at: 1 });
+    await Db.collection(Collections.TrialsRuns).createIndex({ userId: 1 });
+
+    // [2026-10-24] Support a Creator: codes and supports per creator, supporters per creator (newest first) and per account
+    // (deletion), the claims list (newest first, per creator) and the claims an account received or caused.
+    await Db.collection(Collections.Creators).createIndex({ userId: 1 }, { sparse: true });
+    await Db.collection(Collections.CreatorCodes).createIndex({ creatorId: 1 });
+    await Db.collection(Collections.CreatorSupports).createIndex({ creatorId: 1 });
+    await Db.collection(Collections.CreatorSupporters).createIndex({ creatorId: 1, firstAt: -1 });
+    await Db.collection(Collections.CreatorSupporters).createIndex({ userId: 1 });
+    await Db.collection(Collections.CreatorClaims).createIndex({ createdAt: -1 });
+    await Db.collection(Collections.CreatorClaims).createIndex({ creatorId: 1, createdAt: -1 });
+    await Db.collection(Collections.CreatorClaims).createIndex({ recipientUserId: 1 });
+    await Db.collection(Collections.CreatorClaims).createIndex({ supporterUserId: 1 });
+    // [2026-10-27] Pack deliveries: an account's (its pending ones are paid at its first character or Play), the newest first, a
+    // fresh start's; the fresh start backups by run and account, removed after 180 days (ttlAt).
+    await Db.collection(Collections.PackDeliveries).createIndex({ userId: 1, status: 1 });
+    await Db.collection(Collections.PackDeliveries).createIndex({ queuedAt: -1 });
+    await Db.collection(Collections.PackDeliveries).createIndex({ runId: 1 }, { sparse: true });
+    // [2026-10-30] The few deliveries whose line the player's game still owes (services/packNotices.ts); the field goes once it is sent.
+    await Db.collection(Collections.PackDeliveries).createIndex({ noticeOwed: 1, userId: 1 }, { sparse: true });
 
     // --- Launcher auth (Plans/LAUNCHER_BACKEND_AUTH_REQUIREMENTS.md) ---
     //
@@ -157,6 +185,15 @@ export async function EnsureMongoIndexes(Db: Db): Promise<void> {
     await Db.collection(Collections.PartyOutbox).createIndex({ state: 1, createdAt: 1 });
     await Db.collection(Collections.PartyOutbox).createIndex({ partyId: 1, partyRevision: 1 });
 
+    // [2026-10-21] Guild names and nameplates are unique in any letter case; one invite per guild and account.
+    await Db.collection(Collections.Guilds).createIndex({ nameNormalized: 1 }, { unique: true });
+    await Db.collection(Collections.Guilds).createIndex({ nameplateNormalized: 1 }, { unique: true });
+    await Db.collection(Collections.Guilds).createIndex({ "members.accountId": 1 });
+    await Db.collection(Collections.GuildMemberships).createIndex({ guildId: 1 });
+    await Db.collection(Collections.GuildInvites).createIndex({ guildId: 1, accountId: 1 }, { unique: true });
+    await Db.collection(Collections.GuildInvites).createIndex({ accountId: 1, createdAt: 1 });
+    await Db.collection(Collections.GuildInvites).createIndex({ inviterAccountId: 1 });
+
     // TTL cleanup for the three short-lived launcher-auth collections. Every business-logic
     // expiry check above compares the ISO-string expiresAt/completionExpiresAt fields directly
     // (Mongo TTL only deletes in the background on its own schedule, it must never be the thing
@@ -181,6 +218,12 @@ export async function EnsureMongoIndexes(Db: Db): Promise<void> {
     await Db.collection(Collections.ActivityHunts).createIndex({ ttlAt: 1 }, { expireAfterSeconds: 0 });
     await Db.collection(Collections.ActivityHunts).createIndex({ userId: 1, kind: 1, startedAt: -1 });
     await Db.collection(Collections.ActivityHunts).createIndex({ userId: 1, startedAt: -1 });
+    // [2026-10-26] The hunts of a time range.
+    await Db.collection(Collections.ActivityHunts).createIndex({ startedAt: -1 });
+    // [2026-10-30] The players of given hunts (a profile's "played with"), and the play sessions of an account.
+    await Db.collection(Collections.ActivityHunts).createIndex({ huntRef: 1 });
+    await Db.collection(Collections.ActivitySessions).createIndex({ ttlAt: 1 }, { expireAfterSeconds: 0 });
+    await Db.collection(Collections.ActivitySessions).createIndex({ userId: 1, startedAt: -1 });
     await Db.collection(Collections.SlayersPathUnlocks).createIndex({ ttlAt: 1 }, { expireAfterSeconds: 0 });
     await Db.collection(Collections.SlayersPathUnlocks).createIndex({ userId: 1, unlockedAt: -1 });
     await Db.collection(Collections.ActivityFlags).createIndex({ ttlAt: 1 }, { expireAfterSeconds: 0 });

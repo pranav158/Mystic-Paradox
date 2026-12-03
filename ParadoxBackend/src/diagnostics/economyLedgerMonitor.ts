@@ -39,6 +39,8 @@ export type EconomySource = (typeof ECONOMY_SOURCES)[number];
 /** Where a transaction came from. `storeSkuId` is the store purchase's SKU (named as `for=`); the P2P fields name a player-host transaction. */
 export interface EconomyScope {
     source: EconomySource;
+    /** [2026-10-27] A host-written transaction's own label (the game's source), for the activity monitor. Monitoring only. */
+    gameSource?: string;
     storeSkuId?: string;
     p2pSessionId?: string;
     hostAccountId?: string;

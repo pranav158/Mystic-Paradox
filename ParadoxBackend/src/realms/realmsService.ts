@@ -59,7 +59,8 @@ import {
 export interface RealmPublicInfo {
     realmId: string;
     name: string;
-    host: { displayName: string | null };
+    /** [2026-10-23] avatarUrl: the host's Discord picture, when the account is linked to Discord. */
+    host: { displayName: string | null; avatarUrl?: string };
     /** Not a secret: the launcher keeps the key the player agreed to and compares it later (ownership change). */
     hostPublicKey: string;
     joinPolicy: RealmJoinPolicy;
@@ -82,6 +83,20 @@ export interface RealmPublicInfo {
     invited: boolean;
     /** Only present when the caller sent the host key it knew: true when this name now belongs to a different host key. */
     ownershipChanged?: boolean;
+    /** [2026-10-26] The operator features this realm on Discover (absent = not featured). */
+    featured?: boolean;
+    /** [2026-10-26] Minutes the realm served with someone playing in it (its "Hosted" time). */
+    hostedMinutes: number;
+}
+
+/** [2026-10-26] A listed realm on the manager's Discover page: what players see, plus the host account and the operator's marks. */
+export interface RealmAdminListedView extends RealmPublicInfo {
+    hostAccountId: string;
+    hidden: boolean;
+    curatedAt: string | null;
+    curatedBy: string | null;
+    curationReason: string | null;
+    lastOnlineAt: string | null;
 }
 
 /** The host's view of their own realm: public info plus the people and the dates the host manages. */
@@ -91,12 +106,13 @@ export interface RealmHostView extends RealmPublicInfo {
     onlineUntil: string | null;
     /** When the name would be freed for someone else if the host stays away. */
     nameReleaseAt: string | null;
-    members: Array<{ accountId: string; displayName: string | null; role: RealmMemberRole; joinedAt: string }>;
-    bans: Array<{ accountId: string; displayName: string | null; reason: string | null; at: string }>;
+    // [2026-10-23] avatarUrl on each person: their Discord picture, when the account is linked to Discord.
+    members: Array<{ accountId: string; displayName: string | null; avatarUrl?: string; role: RealmMemberRole; joinedAt: string }>;
+    bans: Array<{ accountId: string; displayName: string | null; avatarUrl?: string; reason: string | null; at: string }>;
     /** [2026-10-15] Players waiting for the host's approval (GET .../mine/requests lists them). */
     joinRequestCount: number;
     /** [2026-10-16] Players the host invited by username who have not answered yet, newest first. */
-    playerInvites: Array<{ accountId: string; displayName: string | null; at: string }>;
+    playerInvites: Array<{ accountId: string; displayName: string | null; avatarUrl?: string; at: string }>;
 }
 
 /** [2026-10-16] One invite the caller received, as the player's launcher lists it. */
@@ -109,6 +125,7 @@ export interface PlayerInviteView {
 export interface JoinRequestView {
     accountId: string;
     displayName: string | null;
+    avatarUrl?: string;
     at: string;
 }
 
@@ -191,9 +208,14 @@ export interface RealmsServiceDeps {
      * exact), or undefined when no account has it. Used only by the host's "add player" route. Absent = no username is found.
      */
     resolveUsername?: (username: string) => Promise<string | undefined>;
+    /** [2026-10-23] The Discord picture address of each account that has one (best effort, like the names). Absent = no pictures. */
+    avatars?: (accountIds: string[]) => Promise<Map<string, string>>;
 }
 
 export type RealmsService = ReturnType<typeof CreateRealmsService>;
+
+/** [2026-10-26] The longest gap between two host heartbeats (30 s apart) that still counts as hosted time. */
+const HOSTED_GAP_MAX_MS = 120_000;
 
 export function CreateRealmsService(deps: RealmsServiceDeps) {
     const repo = deps.repository;
@@ -228,6 +250,43 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
         }
     }
 
+    async function AvatarsFor(accountIds: string[]): Promise<Map<string, string>> {
+        if (deps.avatars === undefined || accountIds.length === 0) return new Map();
+        try {
+            return await deps.avatars(accountIds);
+        } catch (error) {
+            // Pictures are decoration: a failed lookup leaves the initials.
+            logger.warn(`[Realms] avatar lookup failed: ${error}`);
+            return new Map();
+        }
+    }
+
+    /** [2026-10-23] A person's picture as an optional field (absent when the account has none). */
+    function AvatarField(avatars: Map<string, string>, accountId: string): { avatarUrl?: string } {
+        const Url = avatars.get(accountId);
+        return Url === undefined ? {} : { avatarUrl: Url };
+    }
+
+    /**
+     * [2026-10-26] At each host heartbeat (every
+     * 30 s), the time since the last one counts when the realm was serving and someone is in it now; a gap over 2 minutes (the host
+     * was away) does not count. Best effort: a failure never fails the heartbeat.
+     */
+    async function AccrueHosted(realm: RealmRecord, nowMs: number): Promise<void> {
+        try {
+            const last = realm.hostedAccruedAt === undefined ? Number.NaN : Date.parse(realm.hostedAccruedAt);
+            const gapMs = nowMs - last;
+            let add = 0;
+            if (Number.isFinite(gapMs) && gapMs > 0 && gapMs <= HOSTED_GAP_MAX_MS && IsRealmServing(realm, nowMs)) {
+                const players = (await PlayerCounts([realm.realmId])).get(realm.realmId) ?? 0;
+                if (players > 0) add = Math.round(gapMs / 1000);
+            }
+            await repo.accrueHosted(realm.realmId, add, Iso(nowMs));
+        } catch (error) {
+            logger.warn(`[Realms] hosted time not counted realmId=${realm.realmId}: ${error}`);
+        }
+    }
+
     async function PlayerCounts(realmIds: string[]): Promise<Map<string, number>> {
         try {
             return await presenceRepo.countActiveByRealm(realmIds, Iso(Now()));
@@ -247,13 +306,14 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
         viewerId: string,
         names: Map<string, string>,
         counts: Map<string, number>,
-        knownHostKey?: string
+        knownHostKey?: string,
+        avatars: Map<string, string> = new Map()
     ): RealmPublicInfo {
         const nowMs = Now();
         const info: RealmPublicInfo = {
             realmId: realm.realmId,
             name: realm.name,
-            host: { displayName: names.get(realm.hostAccountId) ?? null },
+            host: { displayName: names.get(realm.hostAccountId) ?? null, ...AvatarField(avatars, realm.hostAccountId) },
             hostPublicKey: realm.hostPublicKey,
             joinPolicy: realm.joinPolicy,
             listed: realm.listed,
@@ -267,20 +327,24 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             memberCount: realm.members.length,
             membership: MembershipOf(realm, viewerId),
             requested: (realm.joinRequests ?? []).some((request) => request.accountId === viewerId),
-            invited: (realm.playerInvites ?? []).some((invite) => invite.accountId === viewerId)
+            invited: (realm.playerInvites ?? []).some((invite) => invite.accountId === viewerId),
+            hostedMinutes: Math.floor((realm.hostedSeconds ?? 0) / 60)
         };
         if (knownHostKey !== undefined) {
             info.ownershipChanged = DetectOwnershipChange({ name: realm.name, hostPublicKey: knownHostKey }, realm);
         }
+        if (realm.curation?.featured === true) info.featured = true;
         return info;
     }
 
     async function PublicInfos(realms: RealmRecord[], viewerId: string, knownHostKey?: string): Promise<RealmPublicInfo[]> {
-        const [names, counts] = await Promise.all([
-            NamesFor(realms.map((realm) => realm.hostAccountId)),
-            PlayerCounts(realms.map((realm) => realm.realmId))
+        const hosts = realms.map((realm) => realm.hostAccountId);
+        const [names, counts, avatars] = await Promise.all([
+            NamesFor(hosts),
+            PlayerCounts(realms.map((realm) => realm.realmId)),
+            AvatarsFor(hosts)
         ]);
-        return realms.map((realm) => ToPublicInfo(realm, viewerId, names, counts, knownHostKey));
+        return realms.map((realm) => ToPublicInfo(realm, viewerId, names, counts, knownHostKey, avatars));
     }
 
     async function ToHostView(realm: RealmRecord, viewerId: string): Promise<RealmHostView> {
@@ -291,10 +355,10 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             ...realm.bans.map((ban) => ban.accountId),
             ...invites.map((invite) => invite.accountId)
         ];
-        const [names, counts] = await Promise.all([NamesFor(ids), PlayerCounts([realm.realmId])]);
+        const [names, counts, avatars] = await Promise.all([NamesFor(ids), PlayerCounts([realm.realmId]), AvatarsFor(ids)]);
         const releaseAt = RealmNameReleaseAt(realm);
         return {
-            ...ToPublicInfo(realm, viewerId, names, counts),
+            ...ToPublicInfo(realm, viewerId, names, counts, undefined, avatars),
             createdAt: realm.createdAt,
             lastOnlineAt: realm.lastOnlineAt ?? null,
             onlineUntil: realm.onlineUntil ?? null,
@@ -302,12 +366,14 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             members: realm.members.map((member) => ({
                 accountId: member.accountId,
                 displayName: names.get(member.accountId) ?? null,
+                ...AvatarField(avatars, member.accountId),
                 role: member.role,
                 joinedAt: member.joinedAt
             })),
             bans: realm.bans.map((ban) => ({
                 accountId: ban.accountId,
                 displayName: names.get(ban.accountId) ?? null,
+                ...AvatarField(avatars, ban.accountId),
                 reason: ban.reason ?? null,
                 at: ban.at
             })),
@@ -315,6 +381,7 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             playerInvites: invites.map((invite) => ({
                 accountId: invite.accountId,
                 displayName: names.get(invite.accountId) ?? null,
+                ...AvatarField(avatars, invite.accountId),
                 at: invite.at
             }))
         };
@@ -453,6 +520,31 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
         InvalidatePresence(accountId);
     }
 
+    /**
+     * [2026-10-21] An account that plays in this
+     * realm goes back to the realm it hosts when that realm is serving: its next Ramsgate request lands there, as if it had chosen
+     * it at login. Otherwise (it hosts none, its realm is not running, or it plays elsewhere) the presence in this realm goes, as
+     * before. A failure here falls back to that.
+     */
+    async function MovePresenceAfterRemoval(accountId: string, realmId: string): Promise<void> {
+        try {
+            const own = (await PresenceOf(accountId))?.realmId === realmId ? await repo.findByHost(accountId) : undefined;
+            if (own !== undefined && own.realmId !== realmId && IsRealmServing(own, Now())) {
+                await BindPresence(accountId, own.realmId);
+                logger.info(`[Realms] presence returned to the account's own realm realmId=${own.realmId} after removal from realmId=${realmId}`);
+                return;
+            }
+        } catch (error) {
+            logger.warn(`[Realms] own realm not checked after removal from realmId=${realmId}: ${error}`);
+        }
+        await DropPresenceInRealm(accountId, realmId);
+    }
+
+    /** [2026-10-21] The realm's name and the host's reason (when given) on a kick or ban event, for the removed player's notice. */
+    function RemovalNotice(realmName: string, reasonText: string | undefined): { realmName: string; reasonText?: string } {
+        return reasonText === undefined ? { realmName } : { realmName, reasonText };
+    }
+
     /** After a release: every row of the realm goes. */
     async function DropPresenceOfRealm(realmId: string): Promise<void> {
         try {
@@ -580,6 +672,26 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
     }
 
     return {
+        /**
+         * [2026-10-20] The host's username changed (a new name after staff rejected the old one, or any other change): its realm, named
+         * after the old username, takes the new one, so players find it by the name they know. A realm with a name of its own (claimed
+         * through the API) keeps it, and a name another realm holds is left alone. Hub room ids come from the realm id, so running hubs
+         * are not affected; launchers that listed the realm by its old name find it again by the host's new username.
+         */
+        async renameForUsername(accountId: string, oldUsername: string, newUsername: string): Promise<"RENAMED" | "UNCHANGED" | "NAME_TAKEN"> {
+            const realm = await repo.findByHost(accountId);
+            const from = RealmNameForUsername(oldUsername);
+            const to = RealmNameForUsername(newUsername);
+            if (realm === undefined || to === undefined || realm.name !== from || realm.name === to) return "UNCHANGED";
+            const result = await repo.renameRealm(realm.realmId, accountId, to);
+            if (result === "RENAMED") {
+                logger.info(`[Realms] realm renamed realmId=${realm.realmId} from=${realm.name} to=${to} (the host's username changed)`);
+                return "RENAMED";
+            }
+            logger.warn(`[Realms] realm rename refused realmId=${realm.realmId} to=${to}: ${result}`);
+            return result === "NAME_TAKEN" ? "NAME_TAKEN" : "UNCHANGED";
+        },
+
         /** Claims a realm name for the caller's account (one realm per host account). */
         async createRealm(accountId: string, input: CreateRealmInput): Promise<{ realm: RealmHostView }> {
             Throttle("create", accountId);
@@ -665,6 +777,56 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             const listed = (await repo.listListed(page.limit, page.offset))
                 .filter((realm) => realm.joinPolicy !== "SOLO" || realm.hostAccountId === accountId);
             return { realms: await PublicInfos(listed, accountId) };
+        },
+
+        /**
+         * [2026-10-26] The manager's Discover page: every listed realm (hidden ones too), featured first, as a player sees it (viewed by
+         * nobody: no membership) plus the host account and the operator's marks. At most 200.
+         */
+        async adminListListed(): Promise<{ realms: RealmAdminListedView[] }> {
+            const listed = await repo.listListed(200, 0, { includeHidden: true });
+            const infos = await PublicInfos(listed, "");
+            return {
+                realms: listed.map((realm, index) => ({
+                    ...infos[index],
+                    hostAccountId: realm.hostAccountId,
+                    hidden: realm.curation?.hidden === true,
+                    curatedAt: realm.curation?.at ?? null,
+                    curatedBy: realm.curation?.by ?? null,
+                    curationReason: realm.curation?.reason ?? null,
+                    lastOnlineAt: realm.lastOnlineAt ?? null
+                }))
+            };
+        },
+
+        /** [2026-10-26] The hosting leaderboard: the realms that served the longest with someone playing (listed or not), at most 100. */
+        async adminTopHosted(): Promise<{ realms: RealmAdminListedView[] }> {
+            const top = await repo.listTopHosted(100);
+            const infos = await PublicInfos(top, "");
+            return {
+                realms: top.map((realm, index) => ({
+                    ...infos[index],
+                    hostAccountId: realm.hostAccountId,
+                    hidden: realm.curation?.hidden === true,
+                    curatedAt: realm.curation?.at ?? null,
+                    curatedBy: realm.curation?.by ?? null,
+                    curationReason: realm.curation?.reason ?? null,
+                    lastOnlineAt: realm.lastOnlineAt ?? null
+                }))
+            };
+        },
+
+        /** [2026-10-26] Sets the operator's featured / hidden marks on a realm (both false removes them). */
+        async adminSetCuration(realmId: string, marks: { featured: boolean; hidden: boolean; reason?: string }, actorId: string):
+            Promise<{ realmId: string; featured: boolean; hidden: boolean }> {
+            const realm = await repo.findById(realmId);
+            if (realm === undefined) throw new LauncherApiError("REALM_NOT_FOUND", "That realm does not exist.");
+            const curation = marks.featured || marks.hidden
+                ? { featured: marks.featured, hidden: marks.hidden, at: Iso(Now()), by: actorId, ...(marks.reason ? { reason: marks.reason } : {}) }
+                : null;
+            if (!(await repo.setCuration(realmId, curation))) throw new LauncherApiError("REALM_NOT_FOUND", "That realm does not exist.");
+            logger.info(`[Realms] curation realmId=${realmId} featured=${marks.featured} hidden=${marks.hidden} actor=${actorId}`);
+            return { realmId, featured: marks.featured, hidden: marks.hidden };
         },
 
         async updateSettings(accountId: string, settings: RealmSettingsInput): Promise<{ realm: RealmHostView }> {
@@ -828,7 +990,8 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             return { left: true };
         },
 
-        async kick(accountId: string, targetAccountId: string): Promise<{ accountId: string; status: "KICKED" }> {
+        /** [2026-10-21] `reason` (optional, as for a ban) is passed on to the kicked player's notice; a kick stores nothing. */
+        async kick(accountId: string, targetAccountId: string, reason?: string): Promise<{ accountId: string; status: "KICKED" }> {
             Throttle("write", accountId);
             const realm = await RequireHostedRealm(accountId);
             if (targetAccountId === accountId) throw new LauncherApiError("REALM_INVALID_TARGET", "You cannot remove yourself from your own realm.");
@@ -836,8 +999,8 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
                 throw new LauncherApiError("REALM_NOT_MEMBER", "That account is not a member of your realm.");
             }
             logger.info(`[Realms] member kicked realmId=${realm.realmId}`);
-            await DropPresenceInRealm(targetAccountId, realm.realmId);
-            await Emit({ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: targetAccountId, reason: "KICK" });
+            await MovePresenceAfterRemoval(targetAccountId, realm.realmId);
+            await Emit({ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: targetAccountId, reason: "KICK", ...RemovalNotice(realm.name, reason) });
             return { accountId: targetAccountId, status: "KICKED" };
         },
 
@@ -855,8 +1018,8 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             if (result === "FULL") throw new LauncherApiError("REALM_FULL", "The ban list is full; lift a ban first.");
             if (result === "BANNED") {
                 logger.info(`[Realms] account banned realmId=${realm.realmId}`);
-                await DropPresenceInRealm(targetAccountId, realm.realmId);
-                await Emit({ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: targetAccountId, reason: "BAN" });
+                await MovePresenceAfterRemoval(targetAccountId, realm.realmId);
+                await Emit({ type: "MEMBER_REMOVED", realmId: realm.realmId, accountId: targetAccountId, reason: "BAN", ...RemovalNotice(realm.name, reason) });
             }
             return { accountId: targetAccountId, status: "BANNED", changed: result === "BANNED" };
         },
@@ -878,11 +1041,13 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             Throttle("read", accountId);
             const realm = await RequireHostedRealm(accountId);
             const requests = SortJoinRequestsNewestFirst(realm.joinRequests ?? []);
-            const names = await NamesFor(requests.map((request) => request.accountId));
+            const ids = requests.map((request) => request.accountId);
+            const [names, avatars] = await Promise.all([NamesFor(ids), AvatarsFor(ids)]);
             return {
                 requests: requests.map((request) => ({
                     accountId: request.accountId,
                     displayName: names.get(request.accountId) ?? null,
+                    ...AvatarField(avatars, request.accountId),
                     at: request.at
                 }))
             };
@@ -1051,6 +1216,7 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
             if (!(await repo.recordHeartbeat(realm.realmId, accountId, update))) {
                 throw new LauncherApiError("REALM_NOT_FOUND", "You do not host a realm.");
             }
+            await AccrueHosted(realm, Now());
             if (input.hosting !== undefined) {
                 // Only the three host-chosen fields: the hub fields belong to the p2p module and are never self-reported.
                 await repo.patchHosting(
@@ -1156,6 +1322,36 @@ export function CreateRealmsService(deps: RealmsServiceDeps) {
         async isBanned(realmId: string, accountId: string): Promise<boolean> {
             const realm = await repo.findById(realmId);
             return realm !== undefined && realm.bans.some((ban) => ban.accountId === accountId);
+        },
+
+        /**
+         * [2026-10-21] A party member who plays in another
+         * realm follows its party into this one when the party's hunt or Training starts here. A ban or a SOLO realm (not its host)
+         * refuses; a member is in already. [2026-10-21] A non-member becomes a member only when
+         * the realm is PUBLIC or its host is in the party (the host chose to play with it); an allowlisted realm otherwise answers
+         * REALM_NOT_ALLOWLISTED, so no other member can put an account on the host's list. A new member is added as a join would add
+         * it (the member cap applies; a waiting join request goes). The p2p module moves its presence here (bindPresence) once the hunt
+         * or Training exists.
+         */
+        async followParty(realmId: string, accountId: string, options: { hostInParty?: boolean } = {}): Promise<{ ok: true; joined: boolean }
+            | { ok: false; reason: "REALM_NOT_FOUND" | "REALM_SOLO" | "REALM_BANNED" | "REALM_FULL" | "REALM_NOT_ALLOWLISTED" }> {
+            const realm = await repo.findById(realmId);
+            if (realm === undefined) return { ok: false, reason: "REALM_NOT_FOUND" };
+            if (realm.bans.some((ban) => ban.accountId === accountId)) return { ok: false, reason: "REALM_BANNED" };
+            if (realm.joinPolicy === "SOLO" && realm.hostAccountId !== accountId) return { ok: false, reason: "REALM_SOLO" };
+            if (realm.members.some((member) => member.accountId === accountId)) return { ok: true, joined: false };
+            if (realm.joinPolicy !== "PUBLIC" && options.hostInParty !== true) return { ok: false, reason: "REALM_NOT_ALLOWLISTED" };
+            const added = await repo.addMember(realmId, { accountId, role: "MEMBER", joinedAt: Iso(Now()) }, Limits.maxMembers);
+            switch (added) {
+                case "BANNED": return { ok: false, reason: "REALM_BANNED" };
+                case "FULL": return { ok: false, reason: "REALM_FULL" };
+                case "NOT_FOUND": return { ok: false, reason: "REALM_NOT_FOUND" };
+            }
+            if (added === "ADDED") {
+                await repo.removeJoinRequest(realmId, accountId);
+                logger.info(`[Realms] member joined realmId=${realmId} via=PARTY`);
+            }
+            return { ok: true, joined: added === "ADDED" };
         },
 
         /**

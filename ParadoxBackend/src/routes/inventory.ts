@@ -12,14 +12,18 @@
 import { Router } from "express";
 import { HasParadoxBackendAuth } from "../middleware/HasParadoxBackendAuth";
 import { logger } from "../logger";
-import { GetInventoryForUserIdAndCharacterId, RunInventoryTransaction, UpdateInstancedItem, InventoryTransactionConflictError, InventoryTransactionMismatchError, InsufficientStackedItemError } from "../controllers/inventory";
-import { InsufficientBalanceError, InsufficientPrestigeProgressError, IsPrestigeGatedReward } from "../controllers/wallet";
+import { GetInventoryForUserIdAndCharacterId, RunInventoryTransaction, UpdateInstancedItem, InventoryTransactionConflictError, InventoryTransactionMismatchError, InsufficientStackedItemError, IsWeaponTrackerApplySource } from "../controllers/inventory";
+import { BOUNTY_CLAIM_SOURCE, InsufficientBalanceError, InsufficientPrestigeProgressError, IsHuntPassClaimSource, IsPrestigeGatedReward } from "../controllers/wallet";
 import { MonitorGrant, MonitorInventoryOutcome, MonitorInventoryRequest, MonitorSourceOf } from "../diagnostics/economyMonitor";
 import { IsChallengeRewardGrant, WaitForFundableSeasonClaim } from "../controllers/challengeRewards";
+import { DropUnpaidSurge, IsPowerSurgeCharge } from "../controllers/powerSurge";
 import { ValidateInventoryTransactionBody, InventoryBodyHasGrantOrSpend, ValidateInstancedItemUpdateBody } from "../validation";
 import { CaptureInventoryTransaction, CaptureEvent } from "../diagnostics/capture";
 import { GetCharactersForUid } from "../controllers/character";
 import { ExtensionInventoryTransaction, GetP2PExtension } from "../extensions/p2p";
+import { HasStaffAccess, StaffOnlyItemsIn } from "../staffOnlyContent";
+import { IsTestServer } from "../config/serverInstance";
+import { GetRepositories } from "../persistence";
 
 export const inventoryRouter = Router();
 
@@ -211,6 +215,18 @@ inventoryRouter.post("/inventory", HasParadoxBackendAuth, async (req: any, res) 
     // `source` string when it sends one) - see diagnostics/economyMonitor.ts.
     MonitorGrant(req.AuthData, UserId, TransactionId, req.body);
 
+    // [2026-11-07] Staff-only items (staffOnlyContent.ts; none since 8 Nov) reaching an account without the staff role are logged, not
+    // refused (a refused write during an inventory load can return the player to the menu). Looked up only when such an item is added.
+    const StaffOnlyAdds = StaffOnlyItemsIn(StackedItemsToAdd);
+    if (StaffOnlyAdds.length > 0 && UserId !== NO_PLAYER_SENTINEL && !IsTestServer()) {
+        void GetRepositories().launcherAccounts.findByUserId(UserId).then((Account) => {
+            if (!HasStaffAccess(Account?.roles)) {
+                logger.warn(`[StaffOnlyItem] ${UserId} (no staff role) received [${StaffOnlyAdds.join(", ")}] transaction=${TransactionId}`
+                    + ` source=${JSON.stringify(String(req.body?.source ?? "")).slice(0, 80)} via=${MonitorSourceOf(req.AuthData)}`);
+            }
+        }).catch(() => undefined);
+    }
+
     // [diagnostics 2026-10-10] Always-on [PrestigeMon]/[DraftMon] lines for the few catalog ids they watch.
     const MonitorFlags = MonitorInventoryRequest({
         transactionId: TransactionId,
@@ -274,21 +290,34 @@ inventoryRouter.post("/inventory", HasParadoxBackendAuth, async (req: any, res) 
     // same way: only from one claimed, uncredited challenge, at most 1,000, credit recorded in the same transaction. The
     // module's grant policy lets the coin through only in that shape (p2p/security/hostGrantPolicy.ts).
     const FundsChallengeRewards = IsDedicatedServer || ExtensionTransaction != undefined;
-    if (FundsChallengeRewards && Array.isArray(StackedItemsToAdd)
+    // [2026-10-30] A Hunt Pass track claim is never funded by a season challenge's credit (wallet.ts huntPassClaimFunding), so it does not wait for one.
+    const HuntPassClaim = IsHuntPassClaimSource(req.body?.source);
+    if (FundsChallengeRewards && !HuntPassClaim && Array.isArray(StackedItemsToAdd)
         && StackedItemsToAdd.some((Item: any) => IsChallengeRewardGrant(Item?.catalogId, Item?.quantity))) {
         const Ready = await WaitForFundableSeasonClaim(UserId);
         if (!Ready) logger.warn(`transactionId ${TransactionId}: challenge-reward currency with no claimed, uncredited season challenge after 1.5 s`);
     }
+
+    // [2026-11-04] A Power Surge charge pays for the level raise its save asked for (controllers/powerSurge.ts); a refused one drops it.
+    const SurgeCharge = IsPowerSurgeCharge(req.body?.source, StackedItemsToRemove, InstancedItemsToAdd);
 
     let TransactionResult: any;
     try {
         ExtensionTransaction?.report?.("applying");
         TransactionResult = await RunInventoryTransaction(UserId, CharacterId, TransactionId, InstancedItemsToAdd, StackedItemsToAdd, InstancedItemsToRemove, StackedItemsToRemove, InstancedItemsToSave,
             { ...(ExtensionTransaction?.options ?? {}), allowChallengeRewardFunding: FundsChallengeRewards,
+                // [2026-10-17] A game server's bounty claim pays its own Vault Coins (controllers/wallet.ts BOUNTY_CLAIM_VAULT_COINS).
+                bountyClaimFunding: FundsChallengeRewards && req.body?.source === BOUNTY_CLAIM_SOURCE,
+                // [2026-10-30] A Hunt Pass track claim pays its coins from banked prestige, never from a season challenge's credit.
+                huntPassClaimFunding: HuntPassClaim,
+                powerSurgeCharge: SurgeCharge,
+                // [2026-11-08] The consume that follows applying a weapon tracker keeps the (durable) tracker part (controllers/inventory.ts).
+                keepWeaponTrackerParts: IsWeaponTrackerApplySource(req.body?.source),
                 // [diagnostics 2026-10-14] The economy ledger's source: a host's options name their session (p2p/security/p2pInventoryAuthorization.ts);
                 // a dedicated server is the game server; anything else is OTHER.
                 economy: ExtensionTransaction?.options?.economy ?? { source: IsDedicatedServer ? "INVENTORY_GAMESERVER" : "OTHER" } });
     } catch (Err) {
+        if (SurgeCharge) DropUnpaidSurge(UserId, (Err as Error)?.name ?? "error");
         CaptureInventoryTransaction({
             phase: "error",
             userId: UserId,
@@ -364,7 +393,7 @@ inventoryRouter.post("/inventory", HasParadoxBackendAuth, async (req: any, res) 
         });
         MonitorInventoryOutcome(MonitorFlags, TransactionId, TransactionResult);
 
-        logger.info(`Ran transactionId ${TransactionId} for userId ${UserId} and characterId ${CharacterId}`);
+        logger.debug(`Ran transactionId ${TransactionId} for userId ${UserId} and characterId ${CharacterId}`);
 
         res.status(200);
         res.json(TransactionResult);
@@ -373,6 +402,7 @@ inventoryRouter.post("/inventory", HasParadoxBackendAuth, async (req: any, res) 
     }
     else{
         ExtensionTransaction?.report?.("failed");
+        if (SurgeCharge) DropUnpaidSurge(UserId, "failed");
         logger.error(`transactionId ${TransactionId} for userId ${UserId} and characterId ${CharacterId} FAILED!`);
 
         res.status(400);

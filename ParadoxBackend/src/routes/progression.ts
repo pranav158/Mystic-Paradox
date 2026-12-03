@@ -15,16 +15,24 @@ import { loadGameData } from "../gameData/loader";
 import { WidenHuntPassWindows } from "./system";
 import { HasParadoxBackendAuth } from "../middleware/HasParadoxBackendAuth";
 import { logger } from "../logger";
-import { AddEncounteredContent, GetBreadcrumbsForCharacterIdAndUserId, GetPlayerJourney, QueryEncounteredContent, SavePlayerJourney, SetBreadcrumbsForCharacterIdAndUserId, GrantProgressionXp, GetPersistedProgressionForUser, CaptureProgressionObjectiveEvent, GetPersistedObjectivesForUser, ConfirmPublicProgressionRank, IsAuthorizedProgressionReader, IsAuthorizedProgressionReporter, IsApprovedXpProgressionTrack, IsValidProgressionGrantId, ProgressionGrantConflictError, IsCharacterOwnedByUser, DescribeUnapprovedXpTrack, IsHuntPassXpTrack, RankForProgress, ServedHuntPassProgressionId, IsHostRuntimeAuth, RefuseUnauthorizedHostWrite, TagHostWrite, SummarizeObjectiveReport, CheckHostXpGrant, DescribeHostGrantRefusal, HostGrantLimitDenial, HostGrantLimitError, MAX_PROGRESSION_GRANT_AMOUNT, ACTIVE_HUNTPASS_PROGRESSION_ID, IsAuthoritativeServerFor, HostLimitOnlyLogs } from "../controllers/progression";
+import { AddEncounteredContent, GetBreadcrumbsForCharacterIdAndUserId, GetPlayerJourney, QueryEncounteredContent, SavePlayerJourney, SetBreadcrumbsForCharacterIdAndUserId, GrantProgressionXp, GetPersistedProgressionForUser, CaptureProgressionObjectiveEvent, GetPersistedObjectivesForUser, ConfirmPublicProgressionRank, ConfirmPremiumProgressionRank, IsAuthorizedProgressionReader, IsAuthorizedProgressionReporter, IsApprovedXpProgressionTrack, IsValidProgressionGrantId, ProgressionGrantConflictError, IsCharacterOwnedByUser, DescribeUnapprovedXpTrack, IsHuntPassXpTrack, RankForProgress, ServedHuntPassProgressionId, IsHostRuntimeAuth, RefuseUnauthorizedHostWrite, TagHostWrite, SummarizeObjectiveReport, CheckHostXpGrant, DescribeHostGrantRefusal, HostGrantLimitDenial, HostGrantLimitError, MAX_PROGRESSION_GRANT_AMOUNT, ACTIVE_HUNTPASS_PROGRESSION_ID, StoredTrackIdForRead, IsAuthoritativeServerFor, HostLimitOnlyLogs } from "../controllers/progression";
 import { ApplyMasteryReport, ApplyMasteryReportWithPlan, HostMasteryLimits, MASTERY_PERSISTENCE, SummarizeMasteryPlan } from "../controllers/masteryReport";
 import { ClassifyReforgeGrant, ExperienceTrackForPrestige, FinishStaleReforgesForUser, IsReforgeableTrack, PlanPurchaseRestore, ReforgeConflictError, ReforgeGrantHook, ReforgeGrantPlan, ReforgeReset } from "../controllers/reforge";
 import { GetRepositories } from "../persistence";
 import {
-    GetUnlockedNodeIds, GrantSlayersPathRewards, HostJourneyPlan, MaskJourneyNodesForPlayer, PlanHostPlayerJourney, RestoreJourneyNodesShownLocked
+    GetUnlockedNodeIds, GrantSlayersPathRewards, HostJourneyPlan, JourneyNodesShownLocked, MaskJourneyNodesForPlayer, PlanHostPlayerJourney,
+    RestoreJourneyNodesShownLocked
 } from "../controllers/slayersPath";
 import { IsPrestigeSourceTrack } from "../controllers/wallet";
+import { DescribeCraftables, GetTrackedObjectives, ParseTrackedObjectives, SaveTrackedObjectives, TrackedObjectivesPayload } from "../controllers/trackedObjectives";
 import { MonitorHuntPassGrant, MonitorProgressionReport, MonitorProgressionServed, MonitorSourceOf } from "../diagnostics/economyMonitor";
 import type { HostWriteKind } from "../extensions/p2p";
+import { SLAYERS_CLUB_WEAPON_XP_FACTOR, SlayersClubScaledXpAmount, SlayersClubXpTrack } from "../services/slayersClubXp";
+import { DoesUserHoldEntitlement, SLAYERS_CLUB_ENTITLEMENT } from "../controllers/entitlements";
+import { GetOperationsPolicy } from "../services/operationsPolicy";
+import { SlayerLinkHuntPassXp, SlayerLinkTrackProgress, SLAYER_LINK_TRACK } from "../services/slayerLink";
+import { ApplyTrackerAdd, ApplyTrackerSave, ChangeWeaponTrackers, DescribeTrackers, ReadWeaponTrackers, ValidWeaponId, WeaponTrackerRequestError,
+    WeaponTrackersAnswer } from "../controllers/weaponTrackers";
 
 // Game data from ParadoxBackend/game-data (gameData/loader.ts; the loader also strips a UTF-8 BOM).
 // [1.12.0] The Slayer's Path graph was captured from production.
@@ -327,7 +335,7 @@ progressionRouter.get("/breadcrumbs/:characterId", HasParadoxBackendAuth, async 
     const RequestedCharacterId = req.params.characterId;
     const RequestorUserId = req.AuthData.userId;
 
-    logger.info(`Requested breadcrumbs for characterId ${RequestedCharacterId}`);
+    logger.debug(`Requested breadcrumbs for characterId ${RequestedCharacterId}`);
 
     if(RequestorUserId === undefined){
         res.status(200);
@@ -483,8 +491,8 @@ progressionRouter.post("/progression/:userId/:progressionId/:amount", HasParadox
     let HostWriteAs: HostWriteKind = "XP";
     if(IsHost){
         // [2026-10-16] The kinds are tried quietly (probe) in order, so a grant the session takes as REFORGE or HUNT_PASS_XP is
-        // tagged as that kind; only when none fits does the plain XP call below decide (and log). In the module's observe mode
-        // (MYSTICPARADOX_HOST_POLICY) that last call lets a kind the session does not take through as XP, logged.
+        // tagged as that kind; only when none fits does the plain XP call below decide (and log). That last call lets a kind the
+        // session does not take through as XP, logged (the host policy is monitor only since 17 Oct).
         const Probe = { probe: true };
         let Denial = await RefuseUnauthorizedHostWrite(req, "XP", RequestedUserId, undefined, Probe);
         if(Denial !== undefined && ExperienceTrackForPrestige(ProgressionId) !== undefined
@@ -510,7 +518,7 @@ progressionRouter.post("/progression/:userId/:progressionId/:amount", HasParadox
         // authorization check above, so a host that may not write this player learns nothing about the limits; before any
         // read of the player's tracks. 403, like the module's own refusals: the request is well formed, this host may not
         // write it. Never clamped: a clamped grant would still be recorded under its grant id.
-        // [2026-10-17] Dedicated parity: an over-ceiling amount only logs in observe mode (HostLimitOnlyLogs); GrantProgressionXp
+        // [2026-10-17] Dedicated parity: an over-ceiling amount only logs (HostLimitOnlyLogs); GrantProgressionXp
         // logs it once. The reforge rules (a prestige grant that is not +1, MasteryTrack_) are refused here in both modes.
         const Refusal = CheckHostXpGrant(ProgressionId, Amount);
         if(Refusal !== undefined && !HostLimitOnlyLogs(Refusal)){
@@ -547,9 +555,29 @@ progressionRouter.post("/progression/:userId/:progressionId/:amount", HasParadox
         }
     }
 
+    let StoredAmount = Amount;
+
+    // [2026-11-02] The Slayers Club's weapon perk (services/slayersClubXp.ts): a member's weapon XP grant is stored 20 % higher, on top of
+    // the hunt's or the town's factors. Never a reforge's grant (its +1 or its banked restore).
+    if(HostWriteAs !== "REFORGE" && ReforgePlan.kind === "normal" && SlayersClubXpTrack(ProgressionId)){
+        try{
+            if(await DoesUserHoldEntitlement(RequestedUserId, SLAYERS_CLUB_ENTITLEMENT)){
+                const Raised = SlayersClubScaledXpAmount(StoredAmount);
+                if(Raised !== StoredAmount){
+                    logger.info(`[ClubXp] user=${LogSafe(RequestedUserId)} track=${LogSafe(ProgressionId)} amount=${StoredAmount} -> ${Raised}`
+                        + ` (Slayers Club x${SLAYERS_CLUB_WEAPON_XP_FACTOR}) grant=${LogSafe(GrantId)}`);
+                    StoredAmount = Raised;
+                }
+            }
+        }
+        catch(ErrorValue){
+            logger.warn(`[ClubXp] not raised (the amount so far is stored): ${ErrorValue instanceof Error ? ErrorValue.message : String(ErrorValue)}`);
+        }
+    }
+
     let GrantResult;
     try{
-        GrantResult = await GrantProgressionXp(RequestedUserId, ProgressionId, Amount, GrantId, undefined,
+        GrantResult = await GrantProgressionXp(RequestedUserId, ProgressionId, StoredAmount, GrantId, undefined,
             ReforgeGrantHook(RequestedUserId, ReforgePlan), IsHost ? "host" : "gameserver");
     }
     catch(ErrorValue){
@@ -579,7 +607,7 @@ progressionRouter.post("/progression/:userId/:progressionId/:amount", HasParadox
     // belongs to the request that stored it (its tag exists); tagging it again would attribute it to this host session too.
     // [2026-10-14 realms S4] A prestige +1 authorized as REFORGE is tagged as one, with its reforge (for reversal).
     if(IsHost && !GrantResult.replayed){
-        const Grant = { track: ProgressionId, amount: Amount, grantId: GrantId };
+        const Grant = { track: ProgressionId, amount: StoredAmount, grantId: GrantId };
         await TagHostWrite(req, HostWriteAs, RequestedUserId, HostWriteAs === "REFORGE" && ReforgePlan.kind === "prestige"
             ? { route: "xp", ...Grant, reforgeId: ReforgePlan.reforge.reforgeId }
             : Grant);
@@ -589,13 +617,18 @@ progressionRouter.post("/progression/:userId/:progressionId/:amount", HasParadox
         MonitorHuntPassGrant({
             userId: RequestedUserId,
             progressionId: ProgressionId,
-            amount: Amount,
+            amount: StoredAmount,
             newProgress: Number(Updated.progress),
             confirmedFremiumRank: Updated.confirmedFremiumRank,
             confirmedPremiumRank: Updated.confirmedPremiumRank,
             replayed: GrantResult.replayed,
             grantId: GrantId,
         }, (Progress) => RankForProgress(ProgressionId, Progress));
+        // [2026-11-04] Slayer Link: Hunt Pass XP earned while partied with a linked Slayer charges that link (services/slayerLink.ts).
+        if(!GrantResult.replayed){
+            SlayerLinkHuntPassXp(RequestedUserId, StoredAmount).catch((ErrorValue) =>
+                logger.warn(`[SlayerLink] xp not applied for ${LogSafe(RequestedUserId)}: ${ErrorValue instanceof Error ? ErrorValue.message : String(ErrorValue)}`));
+        }
     }
 
     res.status(200);
@@ -728,7 +761,16 @@ progressionRouter.post("/progression/:userId", HasParadoxBackendAuth, async (req
 // (hostWrites RANK_CONFIRM: a hunt's admitted member, a realm's Ramsgate hub's present member; a Training hub refuses). Its
 // confirm is tagged only when the confirmed rank rises. Until now a hunt's rank-ups never confirmed; the dedicated path is
 // unchanged.
-progressionRouter.post("/progression/:userId/:progressionId/:rank/confirm/public", HasParadoxBackendAuth, async (req: any, res) => {
+// [2026-10-29] The game's confirm URL ends in /confirm/{kind}: "public" (above) or "premium", which a Hunt Pass claim sends for the
+// premium ranks it paid (ConfirmPremiumProgressionRank). "premium" had no route and 404'd, so confirmedPremiumRank never rose and
+// every later claim paid the premium ranks again. Any other kind is still unknown (404).
+progressionRouter.post("/progression/:userId/:progressionId/:rank/confirm/:kind", HasParadoxBackendAuth, async (req: any, res) => {
+    const Kind = req.params.kind;
+    if(Kind !== "public" && Kind !== "premium"){
+        res.status(404).end();
+        return;
+    }
+    const IsPremium = Kind === "premium";
     const IsHost = IsHostRuntimeAuth(req.AuthData);
     if(!IsHost && req.AuthData?.IsGameserver !== true){
         logger.warn(`Rejected rank confirm attempt without gameserver auth (userId=${req.params.userId}, track=${req.params.progressionId})`);
@@ -766,26 +808,29 @@ progressionRouter.post("/progression/:userId/:progressionId/:rank/confirm/public
     }
     // The confirmed rank before this confirm, so a host's confirm is tagged only when it actually raised the rank (the store
     // keeps the higher of the two, so the record after it cannot tell). Read for a host only; the dedicated path is unchanged.
-    const PreviousRank = IsHost
-        ? (await GetRepositories().progressionTracks.get(RequestedUserId, ProgressionId))?.confirmedFremiumRank ?? DEFAULT_CONFIRMED_RANK
-        : undefined;
+    const ConfirmedOf = (Row: { confirmedFremiumRank: number; confirmedPremiumRank: number }) =>
+        IsPremium ? Row.confirmedPremiumRank : Row.confirmedFremiumRank;
+    const StoredTrack = IsHost ? await GetRepositories().progressionTracks.get(RequestedUserId, ProgressionId) : undefined;
+    const PreviousRank = IsHost ? (StoredTrack === undefined ? undefined : ConfirmedOf(StoredTrack)) ?? DEFAULT_CONFIRMED_RANK : undefined;
 
     // [2026-10-15] Only a host or a dedicated server reaches this point, so both may use the bounded mastery sync (ConfirmRankOptions).
-    const Result = await ConfirmPublicProgressionRank(RequestedUserId, ProgressionId, Rank, { boundedMasterySync: true });
+    const Result = IsPremium
+        ? await ConfirmPremiumProgressionRank(RequestedUserId, ProgressionId, Rank)
+        : await ConfirmPublicProgressionRank(RequestedUserId, ProgressionId, Rank, { boundedMasterySync: true });
 
     if(!Result.ok){
-        const StatusByReason = { unknown_track: 400, rank_out_of_range: 400, insufficient_xp: 409 } as const;
+        const StatusByReason = { unknown_track: 400, rank_out_of_range: 400, insufficient_xp: 409, no_premium_track: 400, no_premium_pass: 403 } as const;
         res.status(StatusByReason[Result.reason]);
         res.json({ code: null, message: `Rejected: ${Result.reason}`, payload: {} });
         return;
     }
 
     const Updated = Result.record;
-    logger.info(`Confirm public progression rank ${Rank} for userId ${RequestedUserId} track ${ProgressionId} - progress preserved at ${Updated.progress}`);
+    logger.info(`Confirm ${Kind} progression rank ${Rank} for userId ${RequestedUserId} track ${ProgressionId} - progress preserved at ${Updated.progress}`);
 
-    if(IsHost && PreviousRank !== undefined && Updated.confirmedFremiumRank > PreviousRank){
+    if(IsHost && PreviousRank !== undefined && ConfirmedOf(Updated) > PreviousRank){
         await TagHostWrite(req, "RANK_CONFIRM", RequestedUserId, {
-            track: ProgressionId, rank: Rank, previousRank: PreviousRank, confirmedRank: Updated.confirmedFremiumRank
+            track: ProgressionId, ...(IsPremium ? { kind: Kind } : {}), rank: Rank, previousRank: PreviousRank, confirmedRank: ConfirmedOf(Updated)
         });
     }
 
@@ -847,6 +892,18 @@ progressionRouter.get("/progression/:userId", HasParadoxBackendAuth, async (req:
         logger.error(`[Reforge] stale-reforge recovery failed for ${RequestorAccountId}: ${error instanceof Error ? error.message : String(error)}`);
     }
     const Payload = await GetPersistedProgressionForUser(RequestorAccountId, DEFAULT_PROGRESSION_IDS);
+    // [2026-11-04] Slayer Link: the Linked_Slayer_Slot_N rows are the links' own XP (services/slayerLink.ts), never a stored total, and
+    // all three are listed (the game's link screen reads each slot's level from them).
+    for(const Row of Payload as any[]){
+        if(typeof Row?.progression_id === "string" && SLAYER_LINK_TRACK.test(Row.progression_id)){
+            Row.progress = (await SlayerLinkTrackProgress(RequestorAccountId, Row.progression_id)) ?? 0;
+        }
+    }
+    for(const Slot of [1, 2, 3]){
+        const TrackId = `Linked_Slayer_Slot_${Slot}`;
+        if((Payload as any[]).some((Row) => Row?.progression_id === TrackId)) continue;
+        (Payload as any[]).push(SingleTrackPayload(RequestorAccountId, TrackId, { progress: (await SlayerLinkTrackProgress(RequestorAccountId, TrackId)) ?? 0 }));
+    }
 
     logger.info(`Progression fetched for userId ${RequestorAccountId} (${Payload.length} tracks, persisted)`);
     MonitorProgressionServed(RequestorAccountId, Payload, IsPrestigeSourceTrack, [ServedHuntPassProgressionId()]);
@@ -900,7 +957,8 @@ progressionRouter.get("/pjm/:userId", HasParadoxBackendAuth, async (req: any, re
 
         logger.info(`Player journey map fetched for userId ${RequestedUserId} (persisted: ${Object.keys(Saved.nodes).length} nodes, v${Saved.update_version})`);
         // [2026-10-16] Gauntlet_Unlock is served Locked while Gauntlet is off (controllers/slayersPath.ts); the stored map is unchanged.
-        res.status(200).json({ code: null, message: "OK", payload: { ...Saved, nodes: MaskJourneyNodesForPlayer(Saved.nodes) } });
+        res.status(200).json({ code: null, message: "OK", payload: { ...Saved,
+            nodes: MaskJourneyNodesForPlayer(Saved.nodes, JourneyNodesShownLocked(process.env, RequestedUserId)) } });
         return;
     }
     logger.info(`Player journey map fetched for userId ${RequestedUserId} (no save yet - empty baseline)`);
@@ -918,13 +976,62 @@ progressionRouter.get("/pjm/:userId", HasParadoxBackendAuth, async (req: any, re
 //                                                                        (Archon_structs.hpp:7502)
 // Same {code,message,payload} envelope as the rest of this surface; an empty TrackersInfo array is a
 // valid "no tracker data for this item" answer and lets the loader complete.
+// [2026-11-07] Now the real thing (controllers/weaponTrackers.ts): the game reads `weapon_trackers` at the root of the answer, each
+// {slot, progress, tracker_id}; the empty `TrackersInfo` stub above never matched it, and the add (POST) and save (PUT) had no route.
 progressionRouter.get("/weapon_tracker/:userId/:itemId", HasParadoxBackendAuth, async (req: any, res) => {
     const RequestedUserId = String(req.params.userId);
     const ItemId = String(req.params.itemId);
     if (!RequireProgressionRead(req, res, RequestedUserId)) return;
+    const Record = ValidWeaponId(ItemId) && RequestedUserId !== NO_PLAYER_SENTINEL ? await ReadWeaponTrackers(RequestedUserId, ItemId) : undefined;
+    logger.info(`[WeaponTracker] read user=${RequestedUserId} weapon=${ItemId} trackers=${Record ? DescribeTrackers(Record) : "none"}`);
+    res.status(200).json(WeaponTrackersAnswer(Record));
+});
 
-    logger.info(`Weapon trackers for userId ${RequestedUserId} item ${ItemId} (1.14.7 stub)`);
-    res.status(200).json({ code: null, message: "OK", payload: { TrackersInfo: [] } });
+// [2026-11-07] Who may write a player's trackers: the servers only, as on Phoenix's backend - the gameserver key, or a realm hub or hunt
+// that may save that player's items (ITEM_SAVE: the same check as POST /inventory/instanceditem). A player's own token may not.
+async function RequireWeaponTrackerWrite(req: any, res: any, userId: string): Promise<boolean> {
+    if (req.AuthData?.IsGameserver === true) return true;
+    if (IsHostRuntimeAuth(req.AuthData)) {
+        const Denial = await RefuseUnauthorizedHostWrite(req, "ITEM_SAVE", userId);
+        if (Denial === undefined) return true;
+        res.status(Denial.status).json(Denial.body);
+        return false;
+    }
+    logger.warn(`[WeaponTracker] refused a write without server auth actor=${req.AuthData?.userId ?? "unknown"} target=${userId}`);
+    res.status(403).json({ code: null, message: "Forbidden", payload: {} });
+    return false;
+}
+
+async function WriteWeaponTrackers(req: any, res: any, what: string, change: Parameters<typeof ChangeWeaponTrackers>[2]): Promise<void> {
+    const RequestedUserId = String(req.params.userId);
+    const ItemId = String(req.params.itemId);
+    if (RequestedUserId === NO_PLAYER_SENTINEL || !ValidWeaponId(ItemId)) {
+        logger.warn(`[WeaponTracker] ${what} refused user=${RequestedUserId} weapon=${ItemId.slice(0, 80)}: not a player's weapon`);
+        res.status(400).json({ code: "invalid_request", message: "Not a player's weapon.", payload: {} });
+        return;
+    }
+    if (!(await RequireWeaponTrackerWrite(req, res, RequestedUserId))) return;
+    try {
+        const Saved = await ChangeWeaponTrackers(RequestedUserId, ItemId, change);
+        if (IsHostRuntimeAuth(req.AuthData)) await TagHostWrite(req, "ITEM_SAVE", RequestedUserId, { weaponTracker: what, weapon: ItemId });
+        logger.info(`[WeaponTracker] ${what} user=${RequestedUserId} weapon=${ItemId} trackers=${DescribeTrackers(Saved)}`);
+        res.status(200).json(WeaponTrackersAnswer(Saved));
+    } catch (error) {
+        if (error instanceof WeaponTrackerRequestError) {
+            logger.warn(`[WeaponTracker] ${what} refused user=${RequestedUserId} weapon=${ItemId}: ${error.message}`);
+            res.status(400).json({ code: "invalid_request", message: error.message, payload: {} });
+            return;
+        }
+        throw error;
+    }
+}
+
+progressionRouter.post("/weapon_tracker/:userId/:itemId/:slotId", HasParadoxBackendAuth, async (req: any, res) => {
+    await WriteWeaponTrackers(req, res, `add slot=${String(req.params.slotId)}`, (before) => ApplyTrackerAdd(before, req.params.slotId, req.body));
+});
+
+progressionRouter.put("/weapon_tracker/:userId/:itemId", HasParadoxBackendAuth, async (req: any, res) => {
+    await WriteWeaponTrackers(req, res, "save", (before) => ApplyTrackerSave(before, req.body));
 });
 
 progressionRouter.post("/pjm/:userId", HasParadoxBackendAuth, async (req: any, res) => {
@@ -964,7 +1071,7 @@ progressionRouter.post("/pjm/:userId", HasParadoxBackendAuth, async (req: any, r
     // [2026-10-16] Both writers first get back the stored entry of a node served Locked while Gauntlet is off (they saw the masked status;
     // a stored unlock is kept and is not a re-lock). Runs again on a compare-and-swap retry; the plan of the attempt that stored is kept.
     const Saved = await SavePlayerJourney(RequestedUserId, Nodes, UpdateVersion, (StoredNodes, MergedNodes) => {
-        const Restored = RestoreJourneyNodesShownLocked(StoredNodes, MergedNodes);
+        const Restored = RestoreJourneyNodesShownLocked(StoredNodes, MergedNodes, JourneyNodesShownLocked(process.env, RequestedUserId));
         if(!IsHost) return Restored;
         const Planned = PlanHostPlayerJourney(StoredNodes, Restored);
         HostVerdict.plan = Planned;
@@ -1001,7 +1108,8 @@ progressionRouter.post("/pjm/:userId", HasParadoxBackendAuth, async (req: any, r
     res.status(200).json({
         code: null,
         message: "OK",
-        payload: { nodes: MaskJourneyNodesForPlayer(Saved.nodes), update_version: Saved.update_version }
+        payload: { nodes: MaskJourneyNodesForPlayer(Saved.nodes, JourneyNodesShownLocked(process.env, RequestedUserId)),
+            update_version: Saved.update_version }
     });
 });
 
@@ -1022,7 +1130,8 @@ progressionRouter.get("/pjm", HasParadoxBackendAuth, async (req: any, res) => {
         const Saved = await GetPlayerJourney(UserId);
         if(Saved != undefined){
             logger.info(`GET /pjm — returning persisted map for ${UserId} (${Object.keys(Saved.nodes).length} nodes, v${Saved.update_version})`);
-            res.status(200).json({ code: null, message: "OK", payload: { ...Saved, nodes: MaskJourneyNodesForPlayer(Saved.nodes) } });
+            res.status(200).json({ code: null, message: "OK", payload: { ...Saved,
+                nodes: MaskJourneyNodesForPlayer(Saved.nodes, JourneyNodesShownLocked(process.env, UserId)) } });
             return;
         }
     }
@@ -1031,41 +1140,30 @@ progressionRouter.get("/pjm", HasParadoxBackendAuth, async (req: any, res) => {
     res.json(SLAYERS_PATH_PAYLOAD);
 });
 
-// [1.12.0] Tracked Objectives. GET returns the currently-tracked quest set for the account;
-// POST updates it. Bootstrap implementation returns a well-formed empty state — not fatal
-// if omitted (client falls back to local settings), but adds noise in the log and blocks
-// POST migration. Full shape per:
-//   DauntlessEndpointDocumentation/Progression/GetTrackedObjectives.md
-//   DauntlessEndpointDocumentation/Progression/PostTrackedObjectives.md
-// TODO: persist tracked_quests / tracked_craftables / current_set per account.
-progressionRouter.get("/progression/tracked_objectives/:phxAccountId", HasParadoxBackendAuth, (req: any, res) => {
+// [1.12.0] Tracked Objectives. GET returns the tracked quest and craftable set for the account; POST replaces it. Shape per
+// GetTrackedObjectives.md / PostTrackedObjectives.md (endpoint documentation).
+// [2026-10-20] Stored per account (controllers/trackedObjectives.ts): GET answered an empty set and POST discarded the update, so a
+// tracked craftable or quest was lost each time the game read the set again.
+progressionRouter.get("/progression/tracked_objectives/:phxAccountId", HasParadoxBackendAuth, async (req: any, res) => {
     const PhxAccountId = req.params.phxAccountId;
     if(!RequireProgressionRead(req, res, PhxAccountId)) return;
-    logger.info(`GET tracked objectives for phx_account_id=${PhxAccountId} (bootstrap)`);
-    res.status(200);
-    res.json({
-        code: null,
-        message: "OK",
-        payload: {
-            current_set: "quest_slayer_links",
-            omitted_quests: [],
-            phx_account_id: PhxAccountId,
-            tracked_craftables: [],
-            tracked_quests: []
-        }
-    });
+    const Stored = PhxAccountId === NO_PLAYER_SENTINEL ? undefined : await GetTrackedObjectives(PhxAccountId);
+    res.status(200).json({ code: null, message: "OK", payload: TrackedObjectivesPayload(PhxAccountId, Stored) });
 });
 
-progressionRouter.post("/progression/tracked_objectives/:phxAccountId", HasParadoxBackendAuth, (req: any, res) => {
+progressionRouter.post("/progression/tracked_objectives/:phxAccountId", HasParadoxBackendAuth, async (req: any, res) => {
     const PhxAccountId = req.params.phxAccountId;
     if(!RequireProgressionRead(req, res, PhxAccountId)) return;
-    logger.info(`POST tracked objectives for phx_account_id=${PhxAccountId} (bootstrap, discarding update)`);
-    res.status(200);
-    res.json({
-        code: null,
-        message: "OK",
-        payload: null
-    });
+    if(PhxAccountId === NO_PLAYER_SENTINEL || PhxAccountId === "INVALID" || typeof PhxAccountId !== "string" || PhxAccountId.length > 64){
+        res.status(200).json({ code: null, message: "OK", payload: null });
+        return;
+    }
+    const Record = ParseTrackedObjectives(PhxAccountId, req.body, new Date().toISOString());
+    await SaveTrackedObjectives(Record);
+    logger.info(`[TrackedObjectives] saved user=${PhxAccountId} set=${Record.currentSet} quests=${Record.trackedQuests.length}`
+        + ` omitted=${Record.omittedQuests.length} craftables=${Record.trackedCraftables.length} (${DescribeCraftables(Record.trackedCraftables)})`
+        + `${req.AuthData?.IsGameserver === true ? " by=server" : ""}`);
+    res.status(200).json({ code: null, message: "OK", payload: null });
 });
 
 
@@ -1097,8 +1195,14 @@ progressionRouter.get("/progression/:userId/:progressionId", (req: any, res, nex
         res.status(200).json({ code: null, message: "OK", payload: SingleTrackPayload(RequestedUserId, String(ProgressionId), undefined) });
         return;
     }
-    const Row = await GetRepositories().progressionTracks.get(RequestedUserId, ProgressionId);
-    logger.info(`Progression track fetched user=${RequestedUserId} track=${ProgressionId} progress=${Row?.progress ?? 0}${Row?.reforge ? ` reforge=${Row.reforge.status}` : ""}`);
+    // [2026-11-04] Slayer Link: a Linked_Slayer_Slot_N read is the link's own XP (services/slayerLink.ts); the game shows its level from it.
+    const LinkProgress = await SlayerLinkTrackProgress(RequestedUserId, ProgressionId);
+    // [2026-11-05] After a rank-skip purchase the game reads its pass back as
+    // `selected_huntpass` (the SKUs' symbolic id). The skip itself is stored on the served pass (store.ts, ResolveProgressionTrackId), so
+    // read that row; this read answered 0 and the Hunt Pass screen stayed on the old rank.
+    const StoredTrackId = StoredTrackIdForRead(ProgressionId);
+    const Row = LinkProgress !== undefined ? { progress: LinkProgress } : await GetRepositories().progressionTracks.get(RequestedUserId, StoredTrackId);
+    logger.info(`Progression track fetched user=${RequestedUserId} track=${ProgressionId} progress=${Row?.progress ?? 0}${(Row as any)?.reforge ? ` reforge=${(Row as any).reforge.status}` : ""}`);
     res.status(200).json({ code: null, message: "OK", payload: SingleTrackPayload(RequestedUserId, ProgressionId, Row) });
 });
 

@@ -13,14 +13,34 @@
 /** A launcher session id: hex and dashes, 8 to 64 characters. */
 export const LAUNCHER_LOG_SESSION_ID_PATTERN = /^[a-f0-9-]{8,64}$/i;
 
-// Exactly the files the launcher's launch::logs module writes into a session folder - see ParadoxLauncher/src-tauri/src/launch/logs.rs.
+// Exactly the files the launcher's log upload sends - see ParadoxLauncher/src-tauri/src/launch/log_upload.rs.
 // Anything else is rejected before it reaches disk (upload) and is never listed or read (admin).
-const ALLOWED_EXACT_FILENAMES = new Set(["metadata.json", "launcher.log"]);
-const ALLOWED_FILENAME_PATTERN = /^runtime-mysticparadox_dll_port\d+\.log$/i;
+// [2026-10-17] The wider upload adds the realm host log, the launcher's exit log, the game's settings files, the connection
+// logs (`p2p-<name>.log`) and the upload's manifest.
+const ALLOWED_EXACT_FILENAMES = new Set([
+    "metadata.json",
+    "launcher.log",
+    "realm-host.log",
+    "launcher-exit.log",
+    "config-Game.ini",
+    "config-Engine.ini",
+    "config-GameUserSettings.ini",
+    "upload-manifest.json",
+    // [2026-10-22] Settings' connection check (launch/connection_check.rs): clock, relay, firewall, Defender, game files.
+    "connection-check.log",
+    // [2026-11-01] The launcher's runtime and pak downloads: each attempt, where it resumed, why it stopped (launcher 0.1.100+,
+    // install/download.rs).
+    "runtime-update.log",
+]);
+const ALLOWED_FILENAME_PATTERNS = [/^runtime-mysticparadox_dll_port\d+\.log$/i, /^p2p-[A-Za-z0-9._-]{1,120}\.log$/,
+    // [2026-11-01] The game's own log, its previous run's, and the newest
+    // crash report's error, diagnostics and log copy (launcher 0.1.100+, launch/log_upload.rs GAME_LOG_NAME / CRASH_FILES).
+    /^game-Archon(-backup)?\.log$/, /^crash-(CrashContext\.runtime-xml|Diagnostics\.txt|Archon\.log)$/];
 
-/** True for the exact names the launcher writes into a session folder (the upload marker `.uploaded-at.json` is not one of them). */
+/** True for the exact names the launcher uploads (the upload marker `.uploaded-at.json` is not one of them). */
 export function isAllowedLauncherLogFileName(name: string): boolean {
-    return ALLOWED_EXACT_FILENAMES.has(name) || ALLOWED_FILENAME_PATTERN.test(name);
+    if (name.includes("..")) return false;
+    return ALLOWED_EXACT_FILENAMES.has(name) || ALLOWED_FILENAME_PATTERNS.some((pattern) => pattern.test(name));
 }
 
 /** A single path segment that cannot leave its folder: letters, digits, '.', '_' and '-', and neither '.' nor '..'. */

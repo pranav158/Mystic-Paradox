@@ -69,6 +69,15 @@ export function P2PAccountDeletionSteps(): AccountDeletionStep[] {
             match: (c) => ({ $or: [{ targetUserId: c.userId }, { hostAccountId: c.userId }] })
         },
         { kind: "delete", collection: P2PCollections.P2PHuntXpSummaries, description: "per-hunt XP summaries", match: (c) => ({ member: c.userId }) },
+        // [2026-10-17] The per-host report's policy events and the reversal records name accounts in their tags and lines.
+        {
+            kind: "delete", collection: P2PCollections.P2PHostPolicyEvents, description: "host policy events about the account",
+            match: (c) => ({ $or: [{ targetUserId: c.userId }, { detail: { $regex: EscapeRegex(c.userId) } }] })
+        },
+        {
+            kind: "delete", collection: P2PCollections.P2PHostReversals, description: "reversal records of, by or naming the account",
+            match: (c) => ({ $or: [{ hostAccountId: c.userId }, { operator: c.userId }, { "results.line": { $regex: EscapeRegex(c.userId) } }] })
+        },
         { kind: "delete", collection: P2PCollections.P2PSteamLinks, description: "transport identity links", match: (c) => ({ _id: c.userId }) },
         { kind: "delete", collection: P2PCollections.P2PHostCapabilities, description: "host capabilities", match: (c) => ({ hostAccountId: c.userId }) },
         { kind: "delete", collection: P2PCollections.P2PAdmissionTickets, description: "admission tickets", match: (c) => ({ accountId: c.userId }) },

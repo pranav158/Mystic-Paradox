@@ -9,7 +9,8 @@
 // Roles the admin dashboard is allowed to grant/revoke via PATCH /admin/v1/players/:userId/roles.
 // "player" and "admin" are assigned elsewhere (registration, bootstrap script) and are
 // intentionally excluded so this endpoint can't be used to self-promote or demote admins.
-export const ASSIGNABLE_ROLES: readonly string[] = ["tester"];
+// [2026-10-19] "staff": a staff account, set here.
+export const ASSIGNABLE_ROLES: readonly string[] = ["tester", "staff"];
 
 /**
  * [2026-10-16, owner] The tester role unlocks the launcher log upload (routes/launcherLogs.ts) and nothing else: a tester plays the

@@ -7,7 +7,7 @@ import {
     P2PHostCapabilityScope,
     P2PHuntSessionRecord
 } from "../persistence";
-import { HubRuntimeRoster } from "./hubAuthorization";
+import { DEPARTED_MEMBER_GRACE_MS, HubPresenceRowServed, HubRuntimeRoster, HuntRosterRowServed } from "./hubAuthorization";
 import { LauncherApiError, SendLauncherError } from "./p2pErrors";
 
 const OPAQUE_CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
@@ -84,10 +84,34 @@ export function InvalidateHubPresence(sessionId: string): void {
     HubPresence.invalidate(sessionId);
 }
 
-/** The accounts present (ADMITTED) in the hub generation, through the cache. */
+// [2026-10-17] The accounts of each hub generation that are served only because they departed within the grace (for the
+// [HostParity] departed-member line in hostWrites.ts); refreshed with every presence load.
+const RecentlyDeparted = new Map<string, Set<string>>();
+
+/**
+ * The accounts the hub generation's server acts for, through the cache: the members present (ADMITTED) and, since 17 Oct, the
+ * members who departed (LEFT, LOST) within DEPARTED_MEMBER_GRACE_MS, whose last saves a dedicated hub accepted too.
+ */
 export async function ListHubPresentAccounts(sessionId: string, generation: number): Promise<string[]> {
-    return HubPresence.listPresent(sessionId, generation, async () =>
-        (await GetP2PRepositories().realmHub.listByState(sessionId, generation, ["ADMITTED"], 256)).map((row) => row.accountId));
+    return HubPresence.listPresent(sessionId, generation, async () => {
+        const repos = GetP2PRepositories().realmHub;
+        const nowMs = Date.now();
+        const present = (await repos.listByState(sessionId, generation, ["ADMITTED"], 256)).map((row) => row.accountId);
+        const departed = (await repos.listDepartedSince(sessionId, generation,
+            new Date(nowMs - DEPARTED_MEMBER_GRACE_MS).toISOString(), 64))
+            .filter((row) => HubPresenceRowServed(row, nowMs) && !present.includes(row.accountId))
+            .map((row) => row.accountId);
+        const key = `${sessionId}:${generation}`;
+        if (departed.length > 0) RecentlyDeparted.set(key, new Set(departed));
+        else RecentlyDeparted.delete(key);
+        if (RecentlyDeparted.size > 512) RecentlyDeparted.clear();
+        return [...present, ...departed];
+    });
+}
+
+/** [2026-10-17] Whether the hub served `accountId` at its last presence load only because it departed within the grace. */
+export function IsRecentlyDepartedHubMember(sessionId: string, generation: number, accountId: string): boolean {
+    return RecentlyDeparted.get(`${sessionId}:${generation}`)?.has(accountId) === true;
 }
 
 /** What ResolveActiveHostRuntimeContext reads (replaceable in tests). */
@@ -105,7 +129,10 @@ const DEFAULT_CONTEXT_DEPENDENCIES: HostRuntimeContextDependencies = {
 
 // [2026-10-15] A drained hunt's server keeps serving the players still in it until it ends; its capability is not revoked
 // (BeginDrainPartySession). No new admission needs this state: TICKETABLE_STATES (p2pAdmission.ts) still refuses it.
-const HUNT_RUNTIME_STATES = ["STARTING", "HOST_READY", "ADMITTING", "RUNNING", "DRAINING"];
+// [2026-10-17] A hunt in SUSPECT (a missed lease) keeps its runtime as a hub does: the server is still running, and refusing its
+// requests lost its players' saves while the hunt was trying to recover. Its writes follow SessionServesPlayerSaves
+// (hubAuthorization.ts); a recovery revokes this generation's capability.
+const HUNT_RUNTIME_STATES = ["STARTING", "HOST_READY", "ADMITTING", "RUNNING", "DRAINING", "SUSPECT"];
 // A hub keeps serving through a missed lease (SUSPECT): its members are still connected, and the lifecycle monitor ends it
 // after the suspect window if the host does not come back.
 const HUB_RUNTIME_STATES = ["STARTING", "HOST_READY", "ADMITTING", "RUNNING", "SUSPECT"];
@@ -146,6 +173,14 @@ export function ResolvePlayerHostRuntimeRequestIdentity(
     if ((path === "/inventory" || path === "/inventory/instanceditem" || path === "/character") &&
         request.body != null && typeof request.body === "object" && !Array.isArray(request.body)) {
         const value = (request.body as Record<string, unknown>).accountId;
+        if (typeof value === "string" && value.trim().length > 0) return value.trim();
+    }
+    // [2026-10-22] The game creates a guild from the hub server (ServerCreateGuild), which
+    // names the player as `leader_account_id`: without this the host write was refused as naming no player (403
+    // P2P_HOST_WRITE_NEEDS_PLAYER). The roster check still applies (BuildPlayerHostRuntimeAuthData), and the guild route checks it again.
+    if ((path === "/guild" || path === "/guild/validate") &&
+        request.body != null && typeof request.body === "object" && !Array.isArray(request.body)) {
+        const value = (request.body as Record<string, unknown>).leader_account_id;
         if (typeof value === "string" && value.trim().length > 0) return value.trim();
     }
     return undefined;
@@ -196,7 +231,9 @@ export async function ResolveActiveHostRuntimeCapability(raw: unknown): Promise<
 export function BuildPlayerHostRuntimeAuthData(
     context: ActiveHostRuntimeContext,
     payload?: JwtPayload,
-    hint: PlayerHostRuntimeIdentityHint = {}
+    hint: PlayerHostRuntimeIdentityHint = {},
+    // [2026-10-30] The clock a hunt member's departure grace is judged by (default: now).
+    now: number = Date.now()
 ): PlayerHostRuntimeAuthData | undefined {
     if (payload != undefined && typeof payload.userId !== "string") return undefined;
     if (hint.requestedUserId != undefined && typeof hint.requestedUserId !== "string") return undefined;
@@ -229,7 +266,9 @@ export function BuildPlayerHostRuntimeAuthData(
         // member only: its own identity (a request with no player context) resolves to it. Its writes stay refused, since it is
         // no roster member (HostWriteDenialReason NOT_A_MEMBER); no other account resolves without a roster row.
         if (context.hunt.hostParticipates !== false || userId !== context.capability.hostAccountId) return undefined;
-    } else if (userId !== context.capability.hostAccountId && participant.admissionState !== "ADMITTED") {
+    } else if (userId !== context.capability.hostAccountId && !HuntRosterRowServed(participant, now)) {
+        // [2026-10-30] A member whose link dropped is served for the departure grace (hubAuthorization.ts HuntRosterRowServed): its
+        // host writes name it through this gate. A member never admitted, or removed by a realm kick or ban, is still refused.
         return undefined;
     }
     return {

@@ -8,8 +8,13 @@ import { OperationsOverviewExtension } from "../../extensions/p2p";
 import { EvidenceBatchSummary, GetAntiCheatExtension } from "../antiCheat";
 import { GetP2PRepositories, LauncherAccountRecord, P2PHuntState, WithP2PTransaction } from "../persistence";
 import { P2PCollections } from "../persistence/mongo/collections";
+import { IsRealmHub } from "../realm/realmHubRules";
+import { CurrentVersionsQuietly, HostVersionsQuietly } from "../observability/hostVersions";
+import { RecentlyActiveAccountIds } from "../../activity/activityMonitor";
+import { sessionRegistry } from "../../realtime/SessionRegistry";
 import {
     GetP2POperationsPolicy,
+    GetP2POperationsPolicyReading,
     IsCoopTransport,
     RewardRolloutState,
     RewardRolloutWeakeningCodes,
@@ -58,24 +63,77 @@ export function MonitorHuntTiming(
 }
 
 /** The module's part of GET /admin/v1/operations/overview. */
+/**
+ * [2026-10-27]
+ * Who is in each monitored session. A realm hub keeps no roster: its players are its ADMITTED hub rows (the host's own panel reads the
+ * same, realmHostingStatus.ts), and its host, who never has a row, only while online and not admitted to a live hunt or another hub.
+ * A live hunt counts the roster members still in it (not returned to a hub); an ended one its whole roster (who played).
+ */
+export async function MonitorSessionPlayers(hunts: ReadonlyArray<any>, online: ReadonlySet<string> = OnlineAccountIds(),
+    listAdmitted: (sessionId: string, generation: number) => Promise<string[]> = async (sessionId, generation) =>
+        (await GetP2PRepositories().realmHub.listByState(sessionId, generation, ["ADMITTED"], 256)).map((row) => row.accountId)): Promise<Map<string, string[]>> {
+    const result = new Map<string, string[]>();
+    const elsewhere = new Set<string>();   // admitted to a live hunt or to some hub
+    const live = (hunt: any) => (ACTIVE_STATES as string[]).includes(hunt.state ?? "") && !hunt.terminalAt;
+    const accountsOf = (entries: any[]) => entries.map((entry: any) => entry?.accountId).filter((id: unknown): id is string => typeof id === "string");
+    const hubRows = new Map<string, string[]>();
+    for (const hunt of hunts) {
+        const key = `${String(hunt.sessionId ?? hunt._id)}:${hunt.generation}`;
+        const roster: any[] = Array.isArray(hunt.roster) ? hunt.roster : [];
+        if (IsRealmHub(hunt)) {
+            if (!live(hunt)) {
+                result.set(key, []);
+                continue;
+            }
+            let admitted: string[] = [];
+            try {
+                admitted = (await listAdmitted(String(hunt.sessionId ?? hunt._id), hunt.generation)).filter((id) => id !== hunt.hostAccountId);
+            } catch {
+                admitted = [];
+            }
+            hubRows.set(key, admitted);
+            for (const id of admitted) elsewhere.add(id);
+        } else if (live(hunt)) {
+            const inHunt = accountsOf(roster.filter((entry) => entry?.returnedToHubAt == undefined && entry?.admissionState !== "PENDING"));
+            result.set(key, inHunt);
+            for (const id of accountsOf(roster.filter((entry) => entry?.returnedToHubAt == undefined && entry?.admissionState === "ADMITTED"))) elsewhere.add(id);
+        } else {
+            result.set(key, accountsOf(roster));
+        }
+    }
+    for (const hunt of hunts) {
+        const key = `${String(hunt.sessionId ?? hunt._id)}:${hunt.generation}`;
+        const admitted = hubRows.get(key);
+        if (admitted === undefined) continue;
+        const host = typeof hunt.hostAccountId === "string" ? hunt.hostAccountId : undefined;
+        const hostHere = host !== undefined && online.has(host) && !elsewhere.has(host);
+        result.set(key, hostHere ? [host, ...admitted] : admitted);
+    }
+    return result;
+}
+
+function OnlineAccountIds(): Set<string> {
+    return new Set([...sessionRegistry.onlineAccountIds(), ...RecentlyActiveAccountIds(60_000)]);
+}
+
 export async function P2POperationsOverview(): Promise<OperationsOverviewExtension> {
     const db = await GetMongoDb();
     const antiCheat = GetAntiCheatExtension();
-    const [activeHunts, recentFindings, rewardReceipts, policy, openAlerts, recentMonitorHunts] = await Promise.all([
+    const [activeHunts, recentFindings, rewardReceipts, policyReading, openAlerts, recentMonitorHunts] = await Promise.all([
         db.collection(P2PCollections.P2PHuntSessions).find({ state: { $in: ACTIVE_STATES } })
             .project({ _id: 1, sessionId: 1, generation: 1, state: 1, partyId: 1, huntDefinitionId: 1, mapPath: 1,
-                hostAccountId: 1, roster: 1, createdAt: 1, leaseExpiresAt: 1,
+                hostAccountId: 1, roster: 1, createdAt: 1, leaseExpiresAt: 1, sessionKind: 1,
                 terminalAt: 1, guardLastSequence: 1, guardEventCount: 1,
                 guardDisposition: 1, guardFindingCount: 1, trustTier: 1, rewardTableVersion: 1 })
             .sort({ createdAt: -1 }).limit(100).toArray(),
         antiCheat.operations.recentFindings(100),
         antiCheat.operations.recentReceipts(100),
-        GetP2POperationsPolicy(),
+        GetP2POperationsPolicyReading(),
         GetP2PRepositories().operationsAlerts.listOpen(100),
         db.collection(P2PCollections.P2PHuntSessions).find({ state: { $nin: ACTIVE_STATES } })
             .project({ _id: 1, sessionId: 1, generation: 1, state: 1, huntDefinitionId: 1, mapPath: 1,
                 hostAccountId: 1, roster: 1, createdAt: 1, terminalAt: 1, guardLastSequence: 1,
-                guardEventCount: 1 })
+                guardEventCount: 1, sessionKind: 1 })
             .sort({ createdAt: -1 }).limit(100).toArray()
     ]);
 
@@ -127,6 +185,10 @@ export async function P2POperationsOverview(): Promise<OperationsOverviewExtensi
         batchesBySession.set(key, rows);
     }
     const batchSampled = activeGuardBatches.length >= 128 || archivedGuardBatches.length >= 128;
+    const players = await MonitorSessionPlayers(monitorHunts);
+    // [2026-10-27] Each live session's host: its launcher and runtime (the live host presence).
+    const hostVersions = await HostVersionsQuietly(monitorHunts.filter((hunt: any) => (ACTIVE_STATES as string[]).includes(hunt.state ?? ""))
+        .map((hunt: any) => String(hunt.hostAccountId ?? "")));
     const monitorSessions = monitorHunts.map((hunt: any) => {
         const sessionId = String(hunt.sessionId ?? hunt._id);
         const receivedBatches = batchesBySession.get(`${sessionId}:${hunt.generation}`) ?? [];
@@ -153,7 +215,9 @@ export async function P2POperationsOverview(): Promise<OperationsOverviewExtensi
         return {
             sessionId, generation: hunt.generation, huntDefinitionId: hunt.huntDefinitionId,
             mapPath: hunt.mapPath ?? null, state: hunt.state, hostUserId: hunt.hostAccountId,
-            participantUserIds: Array.isArray(hunt.roster) ? hunt.roster.map((entry: any) => entry.accountId).filter((id: unknown) => typeof id === "string") : [],
+            sessionKind: hunt.sessionKind ?? null,
+            hostVersions: hostVersions.get(String(hunt.hostAccountId ?? "")) ?? null,
+            participantUserIds: players.get(`${sessionId}:${hunt.generation}`) ?? [],
             startedAt: timing.startedAt, activePlaytimeMs: timing.activePlaytimeMs, endedAt: hunt.terminalAt ?? null,
             sessionCreatedAt: hunt.createdAt ?? null,
             elapsedMs, elapsedBasis: "session-created", lastTelemetryAt,
@@ -164,15 +228,17 @@ export async function P2POperationsOverview(): Promise<OperationsOverviewExtensi
         };
     });
     const recentAdditions = inventoryLedgers.map((entry: any) => ({ ...entry, kind: "item" }));
+    const policy = policyReading.policy;
     return {
         policy: { p2pEmergencyStop: policy.p2pEmergencyStop, rewardRollout: policy.rewardRollout,
             coopTransport: policy.coopTransport },
+        settingWarnings: policyReading.settingWarnings,
         sections: {
             activeHunts: activeHunts.map(({ _id, ...entry }) => ({ ...entry, sessionId: String(_id) })),
             recentFindings,
             rewardReceipts,
             antiCheatLoaded: antiCheat.loaded,
-            p2pMonitor: { observedAt: new Date().toISOString(), sessions: monitorSessions, recentAdditions },
+            p2pMonitor: { observedAt: new Date().toISOString(), sessions: monitorSessions, recentAdditions, currentVersions: CurrentVersionsQuietly() },
             openAlerts
         }
     };

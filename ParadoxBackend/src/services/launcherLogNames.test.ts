@@ -21,6 +21,42 @@ test("the launcher's own file names are allowed, and the upload marker and other
     }
 });
 
+// [2026-10-17] The wider upload (launch/log_upload.rs): connection logs, the realm host and exit logs, the game's settings files, the manifest.
+test("the wider upload's names are allowed, and session keys, paths and unknown names are not", () => {
+    for (const name of [
+        "realm-host.log",
+        "launcher-exit.log",
+        "connection-check.log",
+        "runtime-update.log",
+        "config-Game.ini",
+        "config-Engine.ini",
+        "config-GameUserSettings.ini",
+        "upload-manifest.json",
+        "p2p-4f6a2d1e-0000-4000-8000-000000000001-3-host-a1b2c3.log",
+        `p2p-${"a".repeat(120)}.log`,
+    ]) {
+        assert.equal(isAllowedLauncherLogFileName(name), true, name);
+    }
+    for (const name of [
+        "p2p-sessions",
+        "p2p-.log",
+        "p2p-a b.log",
+        "p2p-a/b.log",
+        "p2p-a..b.log",
+        `p2p-${"a".repeat(121)}.log`,
+        "p2p-x.txt",
+        "config-Input.ini",
+        "config-game.ini.bak",
+        "servers.json",
+        "session.dpapi",
+        "log-offsets.json",
+        "host-log-offsets.json",
+        "Game.ini",
+    ]) {
+        assert.equal(isAllowedLauncherLogFileName(name), false, name);
+    }
+});
+
 test("a path segment is letters, digits, dots, underscores and dashes, and is never a dot segment", () => {
     for (const value of ["4f6a2d1e-0000-4000-8000-000000000001", "launcher.log", "a_b-c.d"]) {
         assert.equal(isSafeSegment(value), true, value);
@@ -36,4 +72,14 @@ test("a launcher session id is 8 to 64 hex characters and dashes", () => {
     assert.equal(LAUNCHER_LOG_SESSION_ID_PATTERN.test("abcdef1"), false, "seven characters are too few");
     assert.equal(LAUNCHER_LOG_SESSION_ID_PATTERN.test("not-a-session!"), false);
     assert.equal(LAUNCHER_LOG_SESSION_ID_PATTERN.test(`${"a".repeat(65)}`), false);
+});
+
+// [2026-11-01] The game's own log and its crash report (launcher 0.1.100+).
+test("the game log, its backup and the crash report files are allowed; other crash files and the minidump are not", () => {
+    for (const name of ["game-Archon.log", "game-Archon-backup.log", "crash-CrashContext.runtime-xml", "crash-Diagnostics.txt", "crash-Archon.log"]) {
+        assert.equal(isAllowedLauncherLogFileName(name), true, name);
+    }
+    for (const name of ["crash-UE4Minidump.dmp", "game-Archon-backup-2026.11.01.log", "crash-../Archon.log", "game-Other.log"]) {
+        assert.equal(isAllowedLauncherLogFileName(name), false, name);
+    }
 });

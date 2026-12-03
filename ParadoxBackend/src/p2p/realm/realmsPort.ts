@@ -58,6 +58,15 @@ export interface RealmsPort {
     presenceOf(accountId: string): Promise<RealmPresenceView | undefined>;
     isMember(realmId: string, accountId: string): Promise<boolean>;
     isBanned(realmId: string, accountId: string): Promise<boolean>;
+    /**
+     * [2026-10-21] A party member who plays in another realm follows its party here: a member is in; a non-member becomes one when
+     * the realm is PUBLIC or its host is in the party (`hostInParty`), unless banned, the realm is SOLO or its member list is full
+     * (the reason then; an allowlisted realm without its host in the party answers REALM_NOT_ALLOWLISTED). Its presence is not moved:
+     * bindPresence does that.
+     */
+    followParty(realmId: string, accountId: string, options: { hostInParty: boolean }): Promise<{ ok: true; joined: boolean } | { ok: false; reason: string }>;
+    /** [2026-10-21] Moves the account's realm presence to this realm (what a login into it does). */
+    bindPresence(accountId: string, realmId: string): Promise<void>;
     setHosting(realmId: string, patch: RealmHostingPatch): Promise<void>;
     /** The hub is gone: the realm is not serving until the host starts it again. */
     markOffline(realmId: string): Promise<void>;
@@ -73,7 +82,7 @@ type RealmsServiceType = ReturnType<RealmsModule["GetRealmsService"]>;
 /** The port over the real realms service: the one place the p2p module touches the realms API (besides the event sink below). */
 export function AdaptRealmsService(
     service: Pick<RealmsServiceType, "getRealmByHost" | "getRealm" | "getMine" | "presenceOf" | "isMember" | "isBanned" | "setHosting" |
-        "markOffline" | "findByHubRoomId">,
+        "markOffline" | "findByHubRoomId" | "followParty" | "bindPresence">,
     hubRoomIdOf: (realmId: string, hubKind: RealmHubKind) => string
 ): RealmsPort {
     const summarize = (realm: Awaited<ReturnType<RealmsServiceType["getRealmByHost"]>>): RealmSummary | undefined => {
@@ -117,6 +126,12 @@ export function AdaptRealmsService(
         async isBanned(realmId, accountId) {
             return service.isBanned(realmId, accountId);
         },
+        async followParty(realmId, accountId, options) {
+            return service.followParty(realmId, accountId, options);
+        },
+        async bindPresence(accountId, realmId) {
+            await service.bindPresence(accountId, realmId);
+        },
         async setHosting(realmId, patch) {
             // false means the realm is gone (released); an invalid patch throws and is a bug of the caller.
             await service.setHosting(realmId, patch);
@@ -133,7 +148,7 @@ export function AdaptRealmsService(
 
 /** What the realms module tells this module about (its RealmEvent): members removed, a realm released, a host that went offline. */
 export type RealmEventLike =
-    | { type: "MEMBER_REMOVED"; realmId: string; accountId: string; reason: "KICK" | "BAN" | "LEAVE" }
+    | { type: "MEMBER_REMOVED"; realmId: string; accountId: string; reason: "KICK" | "BAN" | "LEAVE"; realmName?: string; reasonText?: string }
     | { type: "REALM_RELEASED"; realmId: string; hostAccountId: string }
     | { type: "HOST_OFFLINE"; realmId: string; hostAccountId: string };
 

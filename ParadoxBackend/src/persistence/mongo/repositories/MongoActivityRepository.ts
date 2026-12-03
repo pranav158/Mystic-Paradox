@@ -7,22 +7,25 @@
  */
 
 import type { ActivityDailyKey, ActivityFlagRecord, ActivityFlagStatus, ActivityHuntRecord, ActivityHuntResult, ActivityRepository,
-    SlayersPathUnlockRecord } from "../../contracts/ActivityRepository";
+    ActivitySessionRecord, SlayersPathUnlockRecord } from "../../contracts/ActivityRepository";
 import { GetMongoDb } from "../client";
 import { Collections } from "../collections";
 
 // [2026-10-14] Activity monitor storage (src/activity). Inserts that must happen once use an upsert with $setOnInsert, so a repeated
 // call inserts nothing (upsertedCount 0) instead of failing on a duplicate key.
 export class MongoActivityRepository implements ActivityRepository {
-    async addToDaily(key: ActivityDailyKey, increments: Record<string, number>, ttlAt: Date): Promise<Record<string, any>> {
+    async addToDaily(key: ActivityDailyKey, increments: Record<string, number>, ttlAt: Date, lastPlayedAt?: string): Promise<Record<string, any>> {
         const Db = await GetMongoDb();
         const Id = `${key.userId}:${key.day}`;
         const Result = await Db.collection(Collections.PlayerActivityDaily).findOneAndUpdate(
             { _id: { $eq: Id as any } },
             {
-                $inc: increments as any,
+                // An empty $inc is refused by MongoDB: a batch with only a game touch carries no counters.
+                ...(Object.keys(increments).length > 0 ? { $inc: increments as any } : {}),
                 $set: { ttlAt },
-                $setOnInsert: { userId: key.userId, day: key.day }
+                $setOnInsert: { userId: key.userId, day: key.day },
+                // ISO strings of one format order as their times.
+                ...(lastPlayedAt !== undefined ? { $max: { lastPlayedAt } } : {})
             },
             { upsert: true, returnDocument: "after" }
         );
@@ -106,6 +109,47 @@ export class MongoActivityRepository implements ActivityRepository {
             .sort({ startedAt: -1 })
             .limit(limit)
             .toArray() as unknown as Promise<ActivityHuntRecord[]>;
+    }
+
+    async findHuntsInRange(filter: { fromIso: string; toIso: string }, limit: number): Promise<ActivityHuntRecord[]> {
+        const Db = await GetMongoDb();
+        return Db.collection(Collections.ActivityHunts)
+            .find({ startedAt: { $gte: filter.fromIso, $lt: filter.toIso } })
+            .sort({ startedAt: -1 })
+            .limit(limit)
+            .toArray() as unknown as Promise<ActivityHuntRecord[]>;
+    }
+
+    async findHuntsByRefs(huntRefs: readonly string[], limit: number): Promise<ActivityHuntRecord[]> {
+        if (huntRefs.length === 0) return [];
+        const Db = await GetMongoDb();
+        return Db.collection(Collections.ActivityHunts)
+            .find({ huntRef: { $in: huntRefs.map(String) } })
+            .sort({ startedAt: -1 })
+            .limit(limit)
+            .toArray() as unknown as Promise<ActivityHuntRecord[]>;
+    }
+
+    async upsertSession(record: ActivitySessionRecord): Promise<void> {
+        const Db = await GetMongoDb();
+        await Db.collection(Collections.ActivitySessions).updateOne(
+            { _id: { $eq: record._id as any } },
+            {
+                $setOnInsert: { userId: record.userId, startedAt: record.startedAt },
+                $max: { lastSeenAt: record.lastSeenAt, minutes: record.minutes },
+                $set: { ttlAt: record.ttlAt }
+            } as any,
+            { upsert: true }
+        );
+    }
+
+    async findSessionsForAccount(userId: string, limit: number): Promise<ActivitySessionRecord[]> {
+        const Db = await GetMongoDb();
+        return Db.collection(Collections.ActivitySessions)
+            .find({ userId })
+            .sort({ startedAt: -1 })
+            .limit(limit)
+            .toArray() as unknown as Promise<ActivitySessionRecord[]>;
     }
 
     async insertUnlockIfAbsent(record: SlayersPathUnlockRecord): Promise<boolean> {

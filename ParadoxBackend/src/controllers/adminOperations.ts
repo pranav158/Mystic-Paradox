@@ -4,7 +4,15 @@ import { LauncherAccountRecord } from "../persistence";
 import { GetSqliteDirectAccess, GetUnitOfWork } from "../persistence";
 import { GetMongoDb } from "../persistence/mongo/client";
 import { Collections } from "../persistence/mongo/collections";
-import { GetOperationsPolicy, OperationsPolicyWeakeningCodes, SetOperationsPolicy } from "../services/operationsPolicy";
+import {
+    GetOperationsPolicy,
+    MergeSettingWarnings,
+    OperationsPolicyWeakeningCodes,
+    ReadOperationsPolicyRecord,
+    ResolveOperationsPolicy,
+    SetOperationsPolicy,
+    SettingWarning
+} from "../services/operationsPolicy";
 import { ApplyDiagnosticsLogProfile } from "../logger";
 import { VerifyTotp } from "../security/totp";
 import { IsRateLimited } from "../security/rateLimit";
@@ -12,17 +20,22 @@ import { GetP2PExtension } from "../extensions/p2p";
 
 export async function GetOperationsOverview(_req: Request, res: Response): Promise<void> {
     const Sqlite = GetSqliteDirectAccess();
-    const [launcherGuard, policy, extension] = await Promise.all([
+    const [launcherGuard, record, extension] = await Promise.all([
         Sqlite ? Sqlite.listLauncherGuardSessions(100) : (await GetMongoDb()).collection(Collections.LauncherGuardSessions).find({})
             .project({ _id: 1, accountId: 1, launcherVersion: 1, manifestSequence: 1, status: 1,
                 riskScore: 1, lastHeartbeatAt: 1, expiresAt: 1, lastSignals: 1 })
             .sort({ createdAt: -1 }).limit(100).toArray(),
-        GetOperationsPolicy(),
+        ReadOperationsPolicyRecord(),
         GetP2PExtension().operations.overview()
     ]);
+    // [2026-10-30] The stored settings used as a fallback, for the staff pages only (never a launcher or game route).
+    const settingWarnings: SettingWarning[] = [];
+    const policy = ResolveOperationsPolicy(record, undefined, settingWarnings);
+    MergeSettingWarnings(settingWarnings, extension.settingWarnings ?? []);
     res.json({
         observedAt: new Date().toISOString(),
         policy: { ...policy, ...extension.policy },
+        settingWarnings,
         launcherGuard: launcherGuard.map(({ _id, ...entry }) => ({ ...entry, guardSessionId: String(_id) })),
         ...extension.sections
     });

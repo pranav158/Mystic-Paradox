@@ -88,6 +88,50 @@ test("the list is newest first across accounts, with only the launcher's files a
     }
 });
 
+// [2026-11-08] The list says which session an upload is: an earlier one sent today must not read as the latest.
+test("each session carries its details from the upload: when it was played, latest or older, the note and the reference", () => {
+    const Root = NewTestDirectory("player-logs-details");
+    try {
+        WriteSession(Root, ACCOUNT, OLD_SESSION, T_NEW, {
+            "metadata.json": JSON.stringify({ launchSessionId: OLD_SESSION, startedAt: "2026-10-01T09:00:00.000Z", exitedAt: "2026-10-01T09:42:00.000Z",
+                exitCode: 3221225477, channel: "stable", serverName: "Tempest's Realm", runtimeVersion: "0.2.325", accountId: ACCOUNT }),
+            "upload-manifest.json": JSON.stringify({ schema: 2, uploadKind: "play", selection: "older", newerSessions: 3, launcherVersion: "0.1.105",
+                sessionStartedAt: "2026-10-01T09:00:00.000Z", playerNote: "  crashed at Valomyr\n", sendCount: 2, gameRunning: false }),
+        });
+        // An older launcher's upload: no manifest fields of its own, a metadata.json only.
+        WriteSession(Root, OTHER, NEW_SESSION, T_OLD, {
+            "metadata.json": JSON.stringify({ startedAt: "2026-05-31T20:00:00.000Z", channel: "dev" }),
+            "upload-manifest.json": "{ not json",
+        });
+        // A host-only upload, and a session whose files are not objects.
+        WriteSession(Root, OTHER, SAME_A, T_SAME, { "metadata.json": JSON.stringify({ uploadKind: "host", startedAt: "2026-09-01T09:00:00.000Z" }) });
+        WriteSession(Root, OTHER, SAME_B, T_SAME, { "metadata.json": "[1,2]", "launcher.log": "x\n" });
+
+        const ById = new Map(ListPlayerLogSessions(Root, { limit: 50 }).sessions.map((session) => [session.launchSessionId, session.details]));
+        assert.deepEqual(ById.get(OLD_SESSION), {
+            reference: "AAAA-AAAA",
+            playedAt: "2026-10-01T09:00:00.000Z",
+            endedAt: "2026-10-01T09:42:00.000Z",
+            exitCode: 3221225477,
+            channel: "stable",
+            serverName: "Tempest's Realm",
+            launcherVersion: "0.1.105",
+            runtimeVersion: "0.2.325",
+            uploadKind: "play",
+            selection: "older",
+            newerSessions: 3,
+            note: "crashed at Valomyr",
+            sendCount: 2,
+            gameRunning: false,
+        });
+        assert.deepEqual(ById.get(NEW_SESSION), { reference: "BBBB-BBBB", playedAt: "2026-05-31T20:00:00.000Z", channel: "dev" });
+        assert.deepEqual(ById.get(SAME_A), { reference: "CCCC-CCCC", playedAt: "2026-09-01T09:00:00.000Z", uploadKind: "host" });
+        assert.deepEqual(ById.get(SAME_B), { reference: "DDDD-DDDD" });
+    } finally {
+        RemoveTestDirectory(Root);
+    }
+});
+
 test("the userId filter reads one account only, and an unsafe account id lists nothing", () => {
     const Root = NewTestDirectory("player-logs-filter");
     try {
@@ -154,6 +198,27 @@ test("reading returns the bytes as text, and metadata.json as JSON", () => {
         const Meta = AsFile(ReadPlayerLogFile(Root, ACCOUNT, OLD_SESSION, "metadata.json"));
         assert.equal(Meta.contentType, "application/json; charset=utf-8");
         assert.equal(Meta.name, "metadata.json");
+    } finally {
+        RemoveTestDirectory(Root);
+    }
+});
+
+// [2026-10-17] The wider upload: the manifest is JSON, settings and connection logs are text, and all of them are listed.
+test("the wider upload's files are listed and read: the manifest as JSON, the rest as text", () => {
+    const Root = NewTestDirectory("player-logs-wider");
+    try {
+        WriteSession(Root, ACCOUNT, OLD_SESSION, T_OLD, {
+            "upload-manifest.json": "{\"schema\":1}",
+            "config-Game.ini": "[x]\nA=1\n",
+            "p2p-hub-1-host-aa.log": "c\n",
+            "realm-host.log": "r\n",
+            "log-offsets.json": "not uploaded",
+        });
+        const Names = ListPlayerLogSessions(Root, { limit: 50 }).sessions[0].files.map((file) => file.name);
+        assert.deepEqual(Names, ["config-Game.ini", "p2p-hub-1-host-aa.log", "realm-host.log", "upload-manifest.json"]);
+        assert.equal(AsFile(ReadPlayerLogFile(Root, ACCOUNT, OLD_SESSION, "upload-manifest.json")).contentType, "application/json; charset=utf-8");
+        assert.equal(AsFile(ReadPlayerLogFile(Root, ACCOUNT, OLD_SESSION, "config-Game.ini")).contentType, "text/plain; charset=utf-8");
+        Expect(ReadPlayerLogFile(Root, ACCOUNT, OLD_SESSION, "log-offsets.json"), 400, "PLAYER_LOG_NAME_REFUSED");
     } finally {
         RemoveTestDirectory(Root);
     }

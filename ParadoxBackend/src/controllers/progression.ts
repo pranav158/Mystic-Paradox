@@ -15,6 +15,7 @@ import { GetRepositories, GetUnitOfWork, PlayerJourneyRepository, ProgressionGra
 import { logger } from "../logger";
 import { loadGameData } from "../gameData/loader";
 import { ComputeNewlyUnlockedNodeIds } from "./slayersPath";
+import { DoesUserHoldEntitlement } from "./entitlements";
 import { GetP2PExtension } from "../extensions/p2p";
 import type { ExtensionHttpResponse, HostWriteAuthorizeOptions, HostWriteKind } from "../extensions/p2p";
 import crypto from "node:crypto";
@@ -28,7 +29,8 @@ import { ClientSession } from "mongodb";
 // prestigeXpPerLevel: the path's `prestige.xp_per_level`, when it has one. Past maxRank a track keeps ranking up by one
 // prestige level per that much progress (the game's rank maths, FUN_140E53760); PrestigeTrack_Weapon_* has a single
 // 0-XP requirement and xp_per_level 1, so its rank IS its progress (the weapon's reforge count).
-type TrackCurve = { maxRank: number; cumulativeXpForRank: Map<number, number>; prestigeXpPerLevel?: number };
+// [2026-10-29] premiumGate: the path's `premium_gating_entitlement` (a Hunt Pass's premium pass); only a track with one has premium ranks.
+type TrackCurve = { maxRank: number; cumulativeXpForRank: Map<number, number>; prestigeXpPerLevel?: number; premiumGate?: string };
 
 function BuildTrackCurves(): Map<string, TrackCurve> {
     const Curves = new Map<string, TrackCurve>();
@@ -48,10 +50,12 @@ function BuildTrackCurves(): Map<string, TrackCurve> {
         }
 
         const PrestigeXpPerLevel = Number(Path?.prestige?.xp_per_level);
+        const PremiumGate = Path?.premium_gating_entitlement;
         Curves.set(ProgressionId, {
             maxRank: Sorted[Sorted.length - 1].rank_id,
             cumulativeXpForRank: CumulativeXpForRank,
             prestigeXpPerLevel: Number.isFinite(PrestigeXpPerLevel) && PrestigeXpPerLevel > 0 ? PrestigeXpPerLevel : undefined,
+            premiumGate: typeof PremiumGate === "string" && PremiumGate.length > 0 ? PremiumGate : undefined,
         });
     }
 
@@ -85,6 +89,11 @@ export const SELECTED_HUNTPASS_TRACK_ALIAS = "selected_huntpass";
 export function ResolveProgressionTrackId(progressionId: string): string | undefined {
     if (progressionId === SELECTED_HUNTPASS_TRACK_ALIAS) return ACTIVE_HUNTPASS_PROGRESSION_ID;
     return TrackCurves().has(progressionId) ? progressionId : undefined;
+}
+
+/** [2026-11-05] The stored track a single-track read answers from: `selected_huntpass` is the pass a rank skip wrote to (above). */
+export function StoredTrackIdForRead(progressionId: string): string {
+    return progressionId === SELECTED_HUNTPASS_TRACK_ALIAS ? ACTIVE_HUNTPASS_PROGRESSION_ID : progressionId;
 }
 
 // [2026-10-10] The pass GET /huntpass serves. Same expression as routes/system.ts GetServedHuntPassId (system.ts imports
@@ -219,21 +228,21 @@ export interface HostGrantRefusal {
 }
 
 /**
- * [2026-10-17] Dedicated parity: whether a host limit only logs. A dedicated
- * server had neither of these, so in the host policy's observe mode (the default) they log `[HostPolicyObserve] would refuse xp ...` and
- * the grant is applied as a dedicated server's would be:
+ * [2026-10-17] Dedicated parity: whether a host limit only logs. A dedicated server had neither of these, so they log
+ * `[HostPolicyObserve] would refuse xp ...` and the grant is applied as a dedicated server's would be (one rule set since 17 Oct: there is
+ * no enforce mode any more):
  *   - amount_over_ceiling: a grant above the per-track ceiling (big Escalation and bounty Hunt Pass rewards may exceed 200);
  *   - track_full: a grant to a full player level track (the game sends player XP with every weapon grant, also at the top level).
- * The reforge rules stay refused in both modes, as the game itself applies them: a prestige grant that is not +1 (amount_not_one) and
- * any MasteryTrack_ grant (track_not_writable; mastery arrives in the progression report). enforce refuses all of them as before.
+ * The reforge rules stay refused, as the game itself applies them: a prestige grant that is not +1 (amount_not_one) and any
+ * MasteryTrack_ grant (track_not_writable; mastery arrives in the progression report).
  */
-export function HostLimitOnlyLogs(refusal: HostGrantRefusal, hostPolicy = GetP2PExtension().hostPolicy): boolean {
-    return (refusal.reason === "amount_over_ceiling" || refusal.reason === "track_full") && !hostPolicy.refuses();
+export function HostLimitOnlyLogs(refusal: HostGrantRefusal): boolean {
+    return refusal.reason === "amount_over_ceiling" || refusal.reason === "track_full";
 }
 
-/** Applies a host limit: throws HostGrantLimitError, or (observe, HostLimitOnlyLogs) logs it once and lets the grant through. */
+/** Applies a host limit: throws HostGrantLimitError, or (HostLimitOnlyLogs) logs it once and lets the grant through. */
 function ApplyHostLimit(refusal: HostGrantRefusal, userId: string, grantId: string, hostPolicy = GetP2PExtension().hostPolicy): void {
-    if (!HostLimitOnlyLogs(refusal, hostPolicy)) throw new HostGrantLimitError(refusal);
+    if (!HostLimitOnlyLogs(refusal)) throw new HostGrantLimitError(refusal);
     hostPolicy.noteWouldRefuse("xp", `user=${userId} ${DescribeHostGrantRefusal(refusal)} grant=${grantId.slice(0, 96)}`);
 }
 
@@ -338,7 +347,7 @@ export async function GrantProgressionXp(
     }
     // [2026-10-13 realms S3 limits] A host's per-grant ceilings (CheckHostXpGrant). Needs no stored state, so it is the same
     // answer for a retry of a grant that was accepted; the route checks it too, ahead of its own reads.
-    // [2026-10-17] In observe mode an over-ceiling amount only logs (ApplyHostLimit, HostLimitOnlyLogs).
+    // [2026-10-17] An over-ceiling amount only logs (ApplyHostLimit, HostLimitOnlyLogs; logged again on a retry, applied once).
     if(source === "host") {
         const Refusal = CheckHostXpGrant(progressionId, amount);
         if(Refusal !== undefined) ApplyHostLimit(Refusal, userId, grantId);
@@ -361,7 +370,7 @@ export async function GrantProgressionXp(
                 // [2026-10-13 realms S3 limits] A host may not add to a player level track that is already full. Read inside
                 // the transaction and after the replay branch above, so a retry of the grant that filled the track still
                 // replays instead of being refused.
-                // [2026-10-17] In observe mode a full track only logs and the grant is applied, as a dedicated server's is.
+                // [2026-10-17] A full track only logs and the grant is applied, as a dedicated server's is.
                 if (source === "host" && HostTrackTotalCap(progressionId) !== undefined) {
                     const Current = await repos.progressionTracks.get(userId, progressionId, session);
                     const Full = CheckHostTrackTotal(progressionId, Current?.progress ?? 0, amount);
@@ -387,7 +396,7 @@ export async function GrantProgressionXp(
                 return { record: After, replayed: false };
             });
             // [2026-10-14] The activity monitor counts an applied grant's XP by track (a replay is not counted again).
-            if (!Granted.replayed && !IsIgnoredActivitySource(economySource)) RecordXpActivity(userId, progressionId, amount);
+            if (!Granted.replayed && !IsIgnoredActivitySource(economySource)) RecordXpActivity(userId, progressionId, amount, Date.now(), economySource);
             return Granted;
         } catch (ErrorValue) {
             if (!IsDuplicateKeyError(ErrorValue) || attempt === maxAttempts) throw ErrorValue;
@@ -538,7 +547,7 @@ export async function RefuseUnauthorizedHostWrite(
 /**
  * [2026-10-17] Dedicated parity: whether this request is the authoritative server
  * for `targetUserId`, as a dedicated server is for its players - the gameserver key, or a realm hub or hunt whose session holds the player
- * (hostWrites.authorize with `parity`: who may write only, the host policy's observe mode only). For the backend's own work for a player
+ * (hostWrites.authorize with `parity`: who may write only). For the backend's own work for a player
  * that only a dedicated server's request used to start: finishing an interrupted reforge at the load, the Slayer's Path catch-up at
  * login. A realm server's accepted check sets the session context, so TagHostWrite can tag what the work did.
  */
@@ -618,9 +627,10 @@ export async function GetPersistedObjectivesForUser(userId: string){
 //      rank, per the same 1.12 curve GET /progression/config serves.
 //   3. Persistence uses monotonic $max (ProgressionTrackRepository.setConfirmedFremiumRank),
 //      so a stale/replayed confirm can never LOWER an already-higher confirmed rank either.
+type RankConfirmRefusal = "unknown_track" | "rank_out_of_range" | "insufficient_xp";
 export type ConfirmRankResult =
     | { ok: true; record: ProgressionTrackRecord }
-    | { ok: false; reason: "unknown_track" | "rank_out_of_range" | "insufficient_xp" };
+    | { ok: false; reason: RankConfirmRefusal };
 
 const MAX_PRESTIGE_RANKS = 100_000;
 
@@ -661,6 +671,43 @@ export interface ConfirmRankOptions {
 }
 
 export async function ConfirmPublicProgressionRank(userId: string, progressionId: string, rank: number, options: ConfirmRankOptions = {}): Promise<ConfirmRankResult> {
+    const Checked = await CheckRankConfirm(userId, progressionId, rank, options);
+    if (!Checked.ok) return Checked;
+
+    const Record = await GetRepositories().progressionTracks.setConfirmedFremiumRank(userId, progressionId, rank);
+    return { ok: true, record: Record };
+}
+
+// [2026-10-29] The premium rank confirm. The game's confirm URL is .../{rank}/confirm/{kind} with kind "public" or "premium"
+// (ConfirmProgressionEndpoint); a Hunt Pass reward claim (FOnlineProgressionPhoenix::GrantUnclaimedRewardsInTrack) pays the
+// unclaimed premium ranks and then confirms them as "premium". That kind had no route (404), so confirmedPremiumRank never rose
+// and every later claim paid the premium ranks again. Same checks as the public confirm, plus: the track has premium ranks
+// (premium_gating_entitlement) and the player holds that pass.
+export type ConfirmPremiumRankResult =
+    | { ok: true; record: ProgressionTrackRecord }
+    | { ok: false; reason: RankConfirmRefusal | "no_premium_track" | "no_premium_pass" };
+
+export async function ConfirmPremiumProgressionRank(userId: string, progressionId: string, rank: number): Promise<ConfirmPremiumRankResult> {
+    const Checked = await CheckRankConfirm(userId, progressionId, rank, {});
+    if (!Checked.ok) return Checked;
+
+    const Gate = Checked.curve.premiumGate;
+    if (Gate === undefined) {
+        logger.warn(`Rejected premium rank confirm: track ${progressionId} has no premium ranks (user=${userId})`);
+        return { ok: false, reason: "no_premium_track" };
+    }
+    if (!(await DoesUserHoldEntitlement(userId, Gate))) {
+        logger.warn(`Rejected premium rank confirm: user=${userId} track=${progressionId} rank ${rank} without ${Gate}`);
+        return { ok: false, reason: "no_premium_pass" };
+    }
+
+    const Record = await GetRepositories().progressionTracks.setConfirmedPremiumRank(userId, progressionId, rank);
+    return { ok: true, record: Record };
+}
+
+/** The checks both confirms share (1 and 2 of the list above ConfirmRankResult); a mastery confirm with boundedMasterySync may raise the progress on the way. */
+async function CheckRankConfirm(userId: string, progressionId: string, rank: number, options: ConfirmRankOptions):
+    Promise<{ ok: true; curve: TrackCurve } | { ok: false; reason: RankConfirmRefusal }> {
     const Curve = TrackCurves().get(progressionId);
     if (Curve === undefined) {
         logger.warn(`Rejected rank confirm: unknown track '${progressionId}' has no rank curve (user=${userId})`);
@@ -691,8 +738,7 @@ export async function ConfirmPublicProgressionRank(userId: string, progressionId
         }
     }
 
-    const Record = await GetRepositories().progressionTracks.setConfirmedFremiumRank(userId, progressionId, rank);
-    return { ok: true, record: Record };
+    return { ok: true, curve: Curve };
 }
 
 export async function QueryEncounteredContent(userId: string, characterId: string, categoriesToQuery: number[]){

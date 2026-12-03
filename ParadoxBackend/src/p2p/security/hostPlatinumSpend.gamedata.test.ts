@@ -14,7 +14,7 @@ import { AuthorizeP2PInventoryTransaction } from "./p2pInventoryAuthorization";
 import { DeriveIcePeerId } from "./transportPeerIds";
 
 // [2026-10-14 owner decision] A host may spend a player's Platinum (a stacked removal) in a hunt and in a realm's Ramsgate hub.
-// It may never grant Platinum, and a Training hub or a no-reward hunt refuses every spend. The spend is logged by the economy
+// [2026-10-17] A Platinum grant is logged by the grant rule, not refused (one rule set); a Training hub or a no-reward hunt authorizes a spend as a Ramsgate hub does. The spend is logged by the economy
 // ledger with the host's session and host (diagnostics/economyLedgerMonitor.ts). The authorization runs for real, against the
 // hub test kit (hubs) and an in-memory hunt repository (hunts); the transaction runs against a temporary SQLite realm.
 
@@ -92,15 +92,15 @@ test("a host's Platinum spend in a Ramsgate hub is authorized, and its transacti
     });
 });
 
-test("a host's Platinum grant in a Ramsgate hub stays refused", async () => {
+// [2026-10-17] One rule set: the class deny list (Platinum is PREMIUM_CURRENCY) is logged as [HostPolicyObserve], and the grant is authorized.
+test("a host's Platinum grant in a Ramsgate hub is logged by the grant rule and authorized, not refused (2026-10-17)", async () => {
     await WithHub("RAMSGATE", async ({ kit, hub }) => {
         await Admit(kit, hub, MEMBER);
         const req = await HubRequest(hub, MEMBER, { characterId: "character-member",
             addStackedItems: [{ catalogId: "CURRENCY_PLATINUM", quantity: 1000 }], transactionId: "hub-grant-1" });
         const result = await AuthorizeP2PInventoryTransaction(req, { userId: MEMBER, characterId: "character-member", transactionId: "hub-grant-1" });
-        assert.ok(!("options" in result));
-        assert.equal(result.status, 403);
-        assert.equal((result.body as { code?: string }).code, "P2P_HOST_GRANT_DENIED");
+        assert.ok("options" in result, "the grant is authorized");
+        assert.deepEqual(result.options.economy, { source: "INVENTORY_HOST", p2pSessionId: hub.sessionId, hostAccountId: HOST });
     });
 });
 
@@ -146,7 +146,8 @@ function HuntRequest(body: Record<string, unknown>): any {
     return { AuthData: { IsPlayerHostRuntime: true, IsGameserver: false, userId: MEMBER, p2pSessionId: HUNT_ID, p2pGeneration: 1 }, body };
 }
 
-test("a host's Platinum spend in a hunt is authorized, and a Platinum grant in the same hunt is still refused", async () => {
+// [2026-10-17] One rule set: the hunt's Platinum grant is logged by the grant rule and authorized, as the Ramsgate one is.
+test("a host's Platinum spend in a hunt is authorized, and a Platinum grant in the same hunt is logged and authorized too (2026-10-17)", async () => {
     await WithHunt("END_OF_HUNT", async () => {
         const Spend = await AuthorizeP2PInventoryTransaction(HuntRequest({ characterId: "character-member", ...SPEND, transactionId: "h-1" }),
             { userId: MEMBER, characterId: "character-member", transactionId: "h-1" });
@@ -155,18 +156,17 @@ test("a host's Platinum spend in a hunt is authorized, and a Platinum grant in t
         const Grant = await AuthorizeP2PInventoryTransaction(HuntRequest({ characterId: "character-member",
             addStackedItems: [{ catalogId: "CURRENCY_PLATINUM", quantity: 1000 }], transactionId: "h-2" }),
             { userId: MEMBER, characterId: "character-member", transactionId: "h-2" });
-        assert.ok(!("options" in Grant));
-        assert.equal(Grant.status, 403);
-        assert.equal((Grant.body as { code?: string }).code, "P2P_HOST_GRANT_DENIED");
+        assert.ok("options" in Grant, "the grant is authorized (logged, not refused)");
     });
 });
 
-test("a no-reward hunt (a hosted Training hunt) refuses a Platinum spend", async () => {
+// [2026-10-17] One rule set: a no-reward session (NO_REWARD_SESSION) is logged as a would-be refusal, and the spend goes through.
+test("a no-reward hunt (a hosted Training hunt) authorizes a Platinum spend: the no-reward class is logged, not refused (2026-10-17)", async () => {
     await WithHunt("NO_COMPLETION", async () => {
         const Result = await AuthorizeP2PInventoryTransaction(HuntRequest({ characterId: "character-member", ...SPEND, transactionId: "h-3" }),
             { userId: MEMBER, characterId: "character-member", transactionId: "h-3" });
-        assert.ok(!("options" in Result));
-        assert.equal(Result.status, 403);
+        assert.ok("options" in Result, "the spend is authorized");
+        assert.deepEqual(Result.options.economy, { source: "INVENTORY_HOST", p2pSessionId: HUNT_ID, hostAccountId: HOST });
     });
 });
 

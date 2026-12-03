@@ -157,7 +157,7 @@ export class MongoRealmHubRepository implements RealmHubRepository {
         for (let attempt = 0; attempt < 5; attempt++) {
             const existingDoc = await rows.findOne({ _id: _id as any }, { session });
             const existing = Optional(existingDoc);
-            const decision = DecideEntryRequest(existing, input.now);
+            const decision = DecideEntryRequest(existing, input.now, input.generation);
             if (decision === "CREATE") {
                 const fresh = {
                     sessionId: input.sessionId, generation: input.generation, realmId: input.realmId,
@@ -178,6 +178,8 @@ export class MongoRealmHubRepository implements RealmHubRepository {
                 if (reused != undefined) return { record: ToRecord(reused), outcome: "REUSED" };
                 continue;
             }
+            // [2026-10-18] An admitted entry with its route up stays as it is; nothing is written (see DecideEntryRequest).
+            if (decision === "KEEP") return { record: existing!, outcome: "KEPT" };
             const restarted = await rows.findOneAndUpdate(
                 { _id: _id as any, entryEpoch: existing!.entryEpoch },
                 {
@@ -245,6 +247,16 @@ export class MongoRealmHubRepository implements RealmHubRepository {
         session?: ClientSession): Promise<RealmHubPresenceRecord[]> {
         const docs = await (await this.rows()).find({ sessionId, generation, state: { $in: [...states] } }, { session })
             .sort({ requestedAt: 1 }).limit(limit).toArray();
+        return docs.map(ToRecord);
+    }
+
+    async listDepartedSince(sessionId: string, generation: number, since: string, limit: number,
+        session?: ClientSession): Promise<RealmHubPresenceRecord[]> {
+        // leftAt / lostAt are ISO-8601 strings, so a string comparison orders them.
+        const docs = await (await this.rows()).find({
+            sessionId, generation,
+            $or: [{ state: "LEFT", leftAt: { $gte: since } }, { state: "LOST", lostAt: { $gte: since } }]
+        }, { session }).limit(limit).toArray();
         return docs.map(ToRecord);
     }
 

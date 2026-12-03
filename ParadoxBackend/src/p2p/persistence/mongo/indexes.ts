@@ -24,6 +24,8 @@ export async function EnsureP2PDatabase(Db: Db): Promise<void> {
         { activeAdmissionKey: 1 },
         { unique: true, partialFilterExpression: { activeAdmissionKey: { $type: "string" } } }
     );
+    // [2026-10-30] A hunt's connections at its end (each player's own time in it).
+    await Db.collection(P2PCollections.P2PPeerAdmissions).createIndex({ sessionId: 1, accountId: 1 });
     await Db.collection(P2PCollections.P2PControlMessages).createIndex({ accountId: 1, sequence: 1 }, { unique: true });
     await Db.collection(P2PCollections.P2PControlMessages).createIndex({ expiresAt: 1 });
     // [2026-10-14] Control messages are deleted by TTL once expired. A TTL index needs a BSON date, and expiresAt is ISO text
@@ -51,6 +53,13 @@ export async function EnsureP2PDatabase(Db: Db): Promise<void> {
     // [2026-10-14 realms S4] A realm's host writes over time (the realm dashboard, per-realm analysis). Only realm sessions
     // carry realmId; an official hunt's rows index as null here.
     await Db.collection(P2PCollections.P2PHostWrites).createIndex({ realmId: 1, at: -1 });
+    // [2026-10-17] The per-host report: host writes by time, the policy events by session and time (purged after 90 days), and a
+    // host session's inventory transactions on the core ledger (only host transactions carry p2pMonitor).
+    await Db.collection(P2PCollections.P2PHostWrites).createIndex({ at: -1 });
+    await Db.collection(P2PCollections.P2PHostPolicyEvents).createIndex({ sessionId: 1, at: -1 });
+    await Db.collection(P2PCollections.P2PHostPolicyEvents).createIndex({ at: -1 });
+    await Db.collection(P2PCollections.P2PHostPolicyEvents).createIndex({ ttlAt: 1 }, { expireAfterSeconds: 0 });
+    await Db.collection("inventoryTransactions").createIndex({ "p2pMonitor.sessionId": 1 }, { sparse: true });
     // [2026-10-14] Per-hunt XP summaries: by hunt, by member over time, and the TTL purge (about 400 days).
     await Db.collection(P2PCollections.P2PHuntXpSummaries).createIndex({ sessionId: 1 });
     await Db.collection(P2PCollections.P2PHuntXpSummaries).createIndex({ member: 1, endedAt: -1 });

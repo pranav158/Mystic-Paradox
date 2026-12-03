@@ -81,10 +81,15 @@ export function AddDailyCounters(into: Totals, row: Record<string, any>): Totals
         const Target: Totals = into[Group] ?? (into[Group] = { dedicated: 0, realm: 0, playerHosted: 0 });
         for (const Kind of HUNT_KINDS) Target[Kind] = (Target[Kind] ?? 0) + (Number(row[Group]?.[Kind]) || 0);
     }
-    for (const Group of ["kills", "xp", "itemsGained", "platinumSpendsByItem"]) {
+    for (const Group of ["kills", "xp", "itemsGained", "platinumSpendsByItem", "paradox"]) {
         const Target: Totals = into[Group] ?? (into[Group] = {});
         for (const [Key, Value] of Object.entries(row[Group] ?? {})) Target[Key] = (Target[Key] ?? 0) + (Number(Value) || 0);
     }
+    // [2026-10-26] Staff and operator grants, kept apart from what flags read.
+    const Staff: Totals = into.staffGranted ?? (into.staffGranted = { items: 0, xp: 0, currency: {} });
+    Staff.items += Number(row.staffGranted?.items) || 0;
+    Staff.xp += Number(row.staffGranted?.xp) || 0;
+    for (const [Id, Amount] of Object.entries(row.staffGranted?.currency ?? {})) Staff.currency[Id] = (Staff.currency[Id] ?? 0) + (Number(Amount) || 0);
     const Currency: Totals = into.currency ?? (into.currency = {});
     for (const [Id, Entry] of Object.entries(row.currency ?? {})) {
         const Target: Totals = Currency[Id] ?? (Currency[Id] = { credited: 0, debited: 0 });

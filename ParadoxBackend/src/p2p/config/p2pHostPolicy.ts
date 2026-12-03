@@ -5,8 +5,8 @@ import {
     P2PHostScoreBreakdown
 } from "../persistence";
 import { VersionAtLeast } from "../../security/launcherVersion";
+import { RuntimeChannelForAccount } from "../../security/runtimeAuthorization";
 import { logger } from "../../logger";
-import { GuardRequiredByEnvironment } from "../../services/guardMode";
 
 const SHA256 = /^[a-f0-9]{64}$/i;
 
@@ -39,18 +39,29 @@ export interface P2PArtifactSources {
 }
 
 const ARTIFACT_SOURCE_CACHE_MS = 5_000;
-let ArtifactSourceCache: { channel: string; at: number; sources: P2PArtifactSources } | undefined;
+// [2026-10-17] One entry per channel (stable, and the test channel while test accounts host).
+const ArtifactSourceCache = new Map<string, { at: number; sources: P2PArtifactSources }>();
 
 function RuntimeChannel(environment: NodeJS.ProcessEnv): string {
     const value = environment.P2P_RUNTIME_CHANNEL?.trim() ?? "";
     return /^[A-Za-z0-9._-]{1,64}$/.test(value) ? value : "stable";
 }
 
-/** The feed's current runtime manifest and Guard artifacts for P2P_RUNTIME_CHANNEL, cached for a few seconds. */
-export function ReadP2PArtifactSources(environment: NodeJS.ProcessEnv = process.env, now = Date.now()): P2PArtifactSources {
-    const channel = RuntimeChannel(environment);
-    if (ArtifactSourceCache != undefined && ArtifactSourceCache.channel === channel && now - ArtifactSourceCache.at < ARTIFACT_SOURCE_CACHE_MS) {
-        return ArtifactSourceCache.sources;
+/**
+ * [2026-10-17] The channel a host's artifacts are checked against: the test channel for an operator's test account
+ * (security/runtimeAuthorization.ts RuntimeChannelForAccount), else P2P_RUNTIME_CHANNEL (default stable).
+ */
+export function P2PRuntimeChannelForAccount(accountId: string | undefined, environment: NodeJS.ProcessEnv = process.env): string {
+    const own = RuntimeChannelForAccount(accountId, environment);
+    return own !== "stable" ? own : RuntimeChannel(environment);
+}
+
+/** The feed's current runtime manifest and Guard artifacts for a channel (default P2P_RUNTIME_CHANNEL), cached for a few seconds. */
+export function ReadP2PArtifactSources(environment: NodeJS.ProcessEnv = process.env, now = Date.now(),
+    channel: string = RuntimeChannel(environment)): P2PArtifactSources {
+    const cached = ArtifactSourceCache.get(channel);
+    if (cached != undefined && now - cached.at < ARTIFACT_SOURCE_CACHE_MS) {
+        return cached.sources;
     }
     // Loaded on first use: the feed layout belongs to the launcher update routes.
     const feed = require("../../routes/launcherUpdates") as typeof import("../../routes/launcherUpdates");
@@ -58,7 +69,7 @@ export function ReadP2PArtifactSources(environment: NodeJS.ProcessEnv = process.
         runtimeManifest: feed.ReadPublishedRuntimeManifest("client", channel),
         guardArtifacts: feed.ReadPublishedGuardArtifacts(channel)
     };
-    ArtifactSourceCache = { channel, at: now, sources };
+    ArtifactSourceCache.set(channel, { at: now, sources });
     return sources;
 }
 
@@ -211,17 +222,19 @@ export function HostIneligibilityReason(
     reliability: P2PHostReliabilityRecord | undefined,
     activeHostSessions: number,
     policy: P2PHostEligibilityPolicy,
-    // [2026-10-14] Default: enforce mode and P2P_LAUNCHER_GUARD_REQUIRED (observe mode never requires a verified Guard).
-    guardRequired = GuardRequiredByEnvironment(),
+    // presence.guardVerified is stored with the presence (SubmitHostPresence); false skips the check.
+    guardRequired = true,
     now = Date.now()
 ): string | undefined {
     if (!presence.consentToHost) return "HOST_CONSENT_REQUIRED";
     if (!VersionAtLeast(presence.launcherVersion, policy.minimumLauncherVersion)) return "HOST_LAUNCHER_OUTDATED";
     if (!presence.artifactsVerified || !presence.runtimeSupported || !presence.steamRuntimeReady) return "HOST_RUNTIME_UNVERIFIED";
-    if (guardRequired && !presence.guardVerified) return "HOST_GUARD_UNVERIFIED";
+    if (guardRequired && presence.guardVerified === false) return "HOST_GUARD_UNVERIFIED";
     if (Date.parse(presence.expiresAt) <= now || now - Date.parse(presence.observedAt) > policy.presenceMaximumAgeMs) return "HOST_PRESENCE_STALE";
     if (presence.freePhysicalMemoryMiB < policy.minimumFreeMemoryMiB || presence.commitHeadroomMiB < policy.minimumCommitHeadroomMiB) return "HOST_MEMORY_LOW";
-    if (presence.logicalCpuCount < policy.minimumLogicalCpuCount || presence.cpuLoadPercent > policy.maximumCpuLoadPercent || presence.powerSaver) return "HOST_CPU_UNSUITABLE";
+    // [2026-10-22] Power saver no longer refuses a
+    // host: a PC it really slows down shows it in the load, which stays checked. The launcher still reports it.
+    if (presence.logicalCpuCount < policy.minimumLogicalCpuCount || presence.cpuLoadPercent > policy.maximumCpuLoadPercent) return "HOST_CPU_UNSUITABLE";
     if (presence.worstPeerRttMs > policy.maximumWorstPeerRttMs || presence.jitterMs > policy.maximumJitterMs || presence.packetLossPercent > policy.maximumPacketLossPercent) return "HOST_NETWORK_UNSUITABLE";
     if (activeHostSessions > 0) return "HOST_ALREADY_ACTIVE";
     if (reliability?.cooldownUntil != undefined && Date.parse(reliability.cooldownUntil) > now) return "HOST_COOLDOWN";

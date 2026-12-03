@@ -13,12 +13,16 @@ import { ClientSession } from "mongodb";
 import { GetMongoDb } from "../client";
 import { Collections } from "../collections";
 import {
+    ADMIN_LIST_ROLES,
+    AccessStateChanges,
+    AccountApprovalSource,
     AccountApprovalStatus,
     AccountOperationalStatus,
     LauncherAccountRepository,
     LauncherAccountRecord,
     LauncherConsentRecord,
-    LauncherDeletionRecord
+    LauncherDeletionRecord,
+    RuntimeChannelChoice
 } from "../../contracts/LauncherAccountRepository";
 
 // Reads/writes the SAME `accounts` collection as MongoAccountRepository (see
@@ -38,6 +42,7 @@ function ToRecord(Doc: any): LauncherAccountRecord {
         approvalUpdatedAt: Doc.approvalUpdatedAt ?? undefined,
         approvalUpdatedBy: Doc.approvalUpdatedBy ?? undefined,
         approvalReason: Doc.approvalReason ?? undefined,
+        approvalSource: Doc.approvalSource === "operator" || Doc.approvalSource === "discord-role" ? Doc.approvalSource : undefined,
         roles: Doc.roles ?? ["player"],
         rolesUpdatedAt: Doc.rolesUpdatedAt ?? undefined,
         rolesUpdatedBy: Doc.rolesUpdatedBy ?? undefined,
@@ -47,7 +52,9 @@ function ToRecord(Doc: any): LauncherAccountRecord {
         consent: Doc.consent ?? undefined,
         deletion: Doc.deletion ?? undefined,
         emailVerifiedAt: Doc.emailVerifiedAt ?? undefined,
-        emailVerificationPendingSince: Doc.emailVerificationPendingSince ?? undefined
+        emailVerificationPendingSince: Doc.emailVerificationPendingSince ?? undefined,
+        runtimeChannelChoice: Doc.runtimeChannelChoice === "stable" || Doc.runtimeChannelChoice === "test" ? Doc.runtimeChannelChoice : undefined,
+        petChoice: typeof Doc.petChoice === "string" ? Doc.petChoice : undefined
     };
 }
 
@@ -114,6 +121,24 @@ export class MongoLauncherAccountRepository implements LauncherAccountRepository
         await Db.collection(Collections.Accounts).updateOne(
             { _id: userId as any, displayNameNormalized: { $exists: true } },
             { $set: { emailVerifiedAt: verifiedAt }, $unset: { emailVerificationPendingSince: "" } }
+        );
+    }
+
+    // [2026-10-17] The launcher's channel switch (test-channel accounts only; services/runtimeChannelChoice.ts).
+    async setRuntimeChannelChoice(userId: string, choice: RuntimeChannelChoice): Promise<void> {
+        const Db = await GetMongoDb();
+        await Db.collection(Collections.Accounts).updateOne(
+            { _id: userId as any, displayNameNormalized: { $exists: true } },
+            { $set: { runtimeChannelChoice: choice } }
+        );
+    }
+
+    // [2026-10-28] The pet picked with `!pet` (services/pets.ts).
+    async setPetChoice(userId: string, choice: string): Promise<void> {
+        const Db = await GetMongoDb();
+        await Db.collection(Collections.Accounts).updateOne(
+            { _id: userId as any, displayNameNormalized: { $exists: true } },
+            { $set: { petChoice: choice } }
         );
     }
 
@@ -197,12 +222,17 @@ export class MongoLauncherAccountRepository implements LauncherAccountRepository
     async listForAdmin(filters: {
         approvalStatus?: AccountApprovalStatus;
         status?: AccountOperationalStatus;
+        /** Only accounts that hold this role (for example the dashboard's Testers filter). */
+        role?: string;
+        approvalSource?: AccountApprovalSource;
         search?: string;
+        searchUserIds?: string[];
         skip: number;
         limit: number;
     }): Promise<{ accounts: LauncherAccountRecord[]; total: number }> {
         const Db = await GetMongoDb();
         const And: any[] = [{ displayNameNormalized: { $exists: true } }];
+        if (filters.approvalSource != undefined) And.push({ approvalSource: filters.approvalSource });
 
         if (filters.approvalStatus === "approved") {
             And.push({ $or: [{ approvalStatus: "approved" }, { approvalStatus: { $exists: false } }] });
@@ -212,10 +242,16 @@ export class MongoLauncherAccountRepository implements LauncherAccountRepository
         if (filters.status != undefined) {
             And.push({ status: filters.status });
         }
+        if (filters.role === "none") {
+            And.push({ roles: { $nin: [...ADMIN_LIST_ROLES] } });
+        } else if (filters.role != undefined) {
+            And.push({ roles: filters.role });
+        }
         if (filters.search) {
             const Escaped = filters.search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             const Pattern = new RegExp(Escaped, "i");
-            And.push({ $or: [{ displayName: Pattern }, { email: Pattern }, { userId: Pattern }] });
+            And.push({ $or: [{ displayName: Pattern }, { email: Pattern }, { userId: Pattern },
+                ...(filters.searchUserIds && filters.searchUserIds.length > 0 ? [{ userId: { $in: filters.searchUserIds } }] : [])] });
         }
 
         const Query = { $and: And };
@@ -230,13 +266,7 @@ export class MongoLauncherAccountRepository implements LauncherAccountRepository
 
     async setAccessState(
         userId: string,
-        changes: {
-            approvalStatus?: AccountApprovalStatus;
-            status?: AccountOperationalStatus;
-            approvalUpdatedAt: string;
-            approvalUpdatedBy: string;
-            approvalReason?: string;
-        }
+        changes: AccessStateChanges
     ): Promise<LauncherAccountRecord | undefined> {
         const Db = await GetMongoDb();
         const Set: Record<string, unknown> = {
@@ -246,6 +276,7 @@ export class MongoLauncherAccountRepository implements LauncherAccountRepository
         };
         if (changes.approvalStatus != undefined) Set.approvalStatus = changes.approvalStatus;
         if (changes.status != undefined) Set.status = changes.status;
+        if (changes.approvalSource != undefined) Set.approvalSource = changes.approvalSource;
 
         const Result = await Db.collection(Collections.Accounts).findOneAndUpdate(
             { _id: userId as any, displayNameNormalized: { $exists: true } },

@@ -58,14 +58,20 @@ const GrantRepository = {
     findByGrantId: async (GrantId: string) => Grants.get(GrantId),
     insertApplied: async (Record: any) => { Grants.set(Record.grantId, Record); },
 };
-const Repositories = { progressionTracks: TrackRepository, progressionGrants: GrantRepository };
+// [2026-11-02] Held entitlements by user (the Slayers Club weapon perk).
+const Entitlements = new Map<string, { name: string; activatedDate?: string; duration?: number }[]>();
+const EntitlementRepository = {
+    findByUserId: async (userId: string) => {
+        const Held = Entitlements.get(userId);
+        return Held === undefined ? undefined : { userId, entitlements: Held };
+    },
+};
+const Repositories = { progressionTracks: TrackRepository, progressionGrants: GrantRepository, entitlements: EntitlementRepository };
 
 const Hooks = {
     authorized: [] as { kind: HostWriteKind; target: string }[],
     records: [] as HostWriteRecordInput[],
     denial: undefined as ExtensionHttpResponse | undefined,
-    // [2026-10-17] The host policy: enforce (true) pins the limits as refusals; observe (false) only logs them (dedicated parity).
-    policyRefuses: true,
     notes: [] as string[],
 };
 
@@ -94,7 +100,6 @@ Replace("../extensions/p2p", {
             record: async (_req: unknown, write: HostWriteRecordInput) => { Hooks.records.push(write); },
         },
         hostPolicy: {
-            refuses: () => Hooks.policyRefuses,
             noteWouldRefuse: (what: string, detail: string) => { Hooks.notes.push(`${what} ${detail}`); },
         },
     }),
@@ -130,11 +135,11 @@ function Reset(): void {
     Tracks.clear();
     Grants.clear();
     Objectives.clear();
+    Entitlements.clear();
     Calls.trackIncrements.length = 0;
     Hooks.authorized.length = 0;
     Hooks.records.length = 0;
     Hooks.denial = undefined;
-    Hooks.policyRefuses = true;
     Hooks.notes.length = 0;
 }
 
@@ -164,20 +169,56 @@ const DENIAL: ExtensionHttpResponse = { status: 403, body: { code: "P2P_HOST_WRI
 
 // ---- XP grants -----------------------------------------------------------------------------------------------------------------
 
-test("a host grant above its ceiling is a 403 with its own code: authorized first, never stored, never tagged", async () => {
+// [2026-10-17] One rule set: a per-track ceiling only logs (HostLimitOnlyLogs). The grant is authorized, stored at its full amount, tagged
+// and logged as [HostPolicyObserve]; the reforge rules (mastery, a prestige grant that is not +1) still refuse.
+test("a host grant above its ceiling is logged, not refused: authorized, stored at its full amount, tagged; a retry replays (2026-10-17)", async () => {
     Reset();
     const Over = await Grant("host", "ExperienceTrack_Weapon_Axe", 1001, "limit-1");
-    assert.equal(Over.status, 403);
-    assert.equal(Over.json.code, LIMIT_CODE);
+    assert.equal(Over.status, 200, JSON.stringify(Over.json));
+    assert.equal(Over.json.payload.progress, 1001);
     assert.deepEqual(Hooks.authorized, [{ kind: "XP", target: "player-1" }]);
-    assert.deepEqual(Hooks.records, []);
-    assert.equal(Tracks.size, 0);
-    assert.equal(Grants.size, 0);
+    assert.deepEqual(Hooks.records.map((Write) => Write.summary), [{ track: "ExperienceTrack_Weapon_Axe", amount: 1001, grantId: "limit-1" }]);
+    assert.equal(Hooks.notes.length, 1, Hooks.notes.join("\n"));
+    assert.ok(Hooks.notes[0].includes("reason=amount_over_ceiling") && Hooks.notes[0].includes("amount=1001"), Hooks.notes.join("\n"));
+    assert.equal(Tracks.get("player-1|ExperienceTrack_Weapon_Axe").progress, 1001);
 
-    // Not clamped: nothing at all is recorded under the grant id, so the same id may still be used for a real grant.
-    const Real = await Grant("host", "ExperienceTrack_Weapon_Axe", 98, "limit-1");
-    assert.equal(Real.status, 200);
-    assert.equal(Real.json.payload.progress, 98);
+    // A retry of the same grant id replays the stored grant: it changes nothing and is not tagged again.
+    const Retry = await Grant("host", "ExperienceTrack_Weapon_Axe", 1001, "limit-1");
+    assert.equal(Retry.status, 200);
+    assert.equal(Retry.json.payload.replayed, true);
+    assert.equal(Tracks.get("player-1|ExperienceTrack_Weapon_Axe").progress, 1001);
+    assert.equal(Hooks.records.length, 1);
+});
+
+// [2026-11-02] The Slayers Club's weapon perk: a member's weapon XP grant is stored 20 % higher (services/slayersClubXp.ts); other tracks,
+// non-members and an ended membership are not raised; a retry of the grant id replays the raised amount.
+test("a Slayers Club member's weapon XP grant is stored 20 % higher; other tracks, other players and an ended membership are not", async () => {
+    Reset();
+    const Running = { name: "ent_boost_vip", activatedDate: new Date(Date.now() - 3_600_000).toISOString(), duration: 24 };
+    Entitlements.set("player-1", [Running]);
+    Entitlements.set("player-2", [{ name: "ent_boost_vip", activatedDate: new Date(Date.now() - 48 * 3_600_000).toISOString(), duration: 24 }]);
+
+    const Weapon = await Grant("host", "ExperienceTrack_Weapon_Repeaters", 13, "club-1");
+    assert.equal(Weapon.status, 200, JSON.stringify(Weapon.json));
+    assert.equal(Weapon.json.payload.progress, 16, "13 x 1.2 = 15.6, rounded");
+    assert.deepEqual(Hooks.records.map((Write) => Write.summary), [{ track: "ExperienceTrack_Weapon_Repeaters", amount: 16, grantId: "club-1" }]);
+
+    const Retry = await Grant("host", "ExperienceTrack_Weapon_Repeaters", 13, "club-1");
+    assert.equal(Retry.status, 200, JSON.stringify(Retry.json));
+    assert.equal(Retry.json.payload.replayed, true);
+    assert.equal(Tracks.get("player-1|ExperienceTrack_Weapon_Repeaters").progress, 16);
+
+    for (const Track of ["ExperienceTrack_PlayerLevel", "season43"]) {
+        const Other = await Grant("host", Track, 13, `club-${Track}`);
+        assert.equal(Other.json.payload.progress, 13, `${Track} is not a weapon track`);
+    }
+    const Dedicated = await Grant("gs", "ExperienceTrack_Weapon_Sword", 100, "club-gs");
+    assert.equal(Dedicated.json.payload.progress, 120, "a dedicated server's grant takes the perk too");
+
+    const Ended = await Grant("gs", "ExperienceTrack_Weapon_Sword", 100, "club-ended", "player-2");
+    assert.equal(Ended.json.payload.progress, 100, "an ended membership");
+    const None = await Grant("gs", "ExperienceTrack_Weapon_Sword", 100, "club-none", "player-3");
+    assert.equal(None.json.payload.progress, 100, "no membership");
 });
 
 test("a host that may not write the player gets the module's denial, not the limit answer", async () => {
@@ -188,7 +229,7 @@ test("a host that may not write the player gets the module's denial, not the lim
     assert.deepEqual(Result.json, DENIAL.body);
 });
 
-test("a host's real-sized grants are stored and tagged: weapon, player level and Hunt Pass at their boundaries", async () => {
+test("a host's real-sized grants are stored and tagged: weapon, player level and Hunt Pass at their boundaries; one over the Hunt Pass ceiling is logged and applied (2026-10-17)", async () => {
     Reset();
     for (const [Track, Amount] of [["ExperienceTrack_Weapon_Sword", 225], ["ExperienceTrack_PlayerLevel", 1000], ["season43", 200]] as [string, number][]) {
         const Result = await Grant("host", Track, Amount, `ok-${Track}`);
@@ -200,10 +241,15 @@ test("a host's real-sized grants are stored and tagged: weapon, player level and
         { track: "ExperienceTrack_PlayerLevel", amount: 1000, grantId: "ok-ExperienceTrack_PlayerLevel" },
         { track: "season43", amount: 200, grantId: "ok-season43" },
     ]);
+    assert.equal(Hooks.notes.length, 0, "the boundaries are within their ceilings");
+    // [2026-10-17] One above the Hunt Pass ceiling: logged as amount_over_ceiling, applied on top of the 200 already stored.
     const Over = await Grant("host", "season43", 201, "ok-season43-over");
-    assert.equal(Over.status, 403);
-    assert.equal(Over.json.code, LIMIT_CODE);
-    assert.equal(Tracks.get("player-1|season43").progress, 200);
+    assert.equal(Over.status, 200, JSON.stringify(Over.json));
+    assert.equal(Over.json.payload.progress, 401);
+    assert.equal(Tracks.get("player-1|season43").progress, 401);
+    assert.equal(Hooks.records.length, 4);
+    assert.equal(Hooks.notes.length, 1, Hooks.notes.join("\n"));
+    assert.ok(Hooks.notes[0].includes("reason=amount_over_ceiling"), Hooks.notes.join("\n"));
 });
 
 test("a host's mastery grant and a prestige grant that is not +1 are refused", async () => {
@@ -236,7 +282,8 @@ test("a dedicated server's grants are not subject to the host limits: the same r
     assert.equal((await Grant("gs", "ExperienceTrack_PlayerLevel", 5000, "gs-player")).status, 200);
 });
 
-test("a host cannot push a full player level track further; the grant that crossed the total replays", async () => {
+// [2026-10-17] One rule set: a grant to a full player level track is logged as track_full and applied, as a dedicated server's is.
+test("a host's grant to a full player level track is logged and applied; the grant that crossed the total replays (2026-10-17)", async () => {
     Reset();
     Tracks.set("player-1|ExperienceTrack_PlayerLevel", { userId: "player-1", progressionId: "ExperienceTrack_PlayerLevel", progress: 141_000, confirmedFremiumRank: 0, confirmedPremiumRank: 0, updatedAt: "2026-10-13T00:00:00.000Z" });
     const Crossing = await Grant("host", "ExperienceTrack_PlayerLevel", 98, "cross-1");
@@ -249,20 +296,20 @@ test("a host cannot push a full player level track further; the grant that cross
     assert.equal(Hooks.records.length, 1);                                                     // and is not tagged twice
 
     const Next = await Grant("host", "ExperienceTrack_PlayerLevel", 98, "cross-2");
-    assert.equal(Next.status, 403);
-    assert.equal(Next.json.code, LIMIT_CODE);
-    assert.equal(Tracks.get("player-1|ExperienceTrack_PlayerLevel").progress, 141_098);
-    assert.equal(Hooks.records.length, 1);
+    assert.equal(Next.status, 200, JSON.stringify(Next.json));
+    assert.equal(Next.json.payload.progress, 141_196);
+    assert.equal(Tracks.get("player-1|ExperienceTrack_PlayerLevel").progress, 141_196);
+    assert.equal(Hooks.records.length, 2);
+    assert.ok(Hooks.notes.some((note) => note.includes("reason=track_full")), Hooks.notes.join("\n"));
 
     // A dedicated server's grant on the same full track still goes through.
     assert.equal((await Grant("gs", "ExperienceTrack_PlayerLevel", 98, "cross-gs")).status, 200);
 });
 
-// [2026-10-17] Dedicated parity (observe, the live default): the ceiling and the full player level only log; the grant is applied and
-// tagged like any other host grant. The reforge rules (MasteryTrack_, a prestige grant that is not +1) still refuse.
-test("observe: a host's over-ceiling grant and a grant to a full player level are applied, tagged and logged", async () => {
+// [2026-10-17] Dedicated parity (one rule set): the ceiling and the full player level only log; the grant is applied and tagged like
+// any other host grant. The reforge rules (MasteryTrack_, a prestige grant that is not +1) still refuse.
+test("a host's over-ceiling grant and a grant to a full player level are applied, tagged and logged", async () => {
     Reset();
-    Hooks.policyRefuses = false;
     const Over = await Grant("host", "season43", 260, "observe-over-1");
     assert.equal(Over.status, 200, JSON.stringify(Over.json));
     assert.equal(Over.json.payload.progress, 260);
@@ -304,7 +351,11 @@ test("a host's mastery report is applied under the limits and tagged with what t
     const Host = await Send("POST", "/progression/player-1", "host", Body);
     assert.equal(Host.status, 200);
     assert.equal(Host.json.payload.objectives.length, 64);
-    assert.ok(Host.json.payload.objectives.every((Row: any) => Row.progress === 100_000_000 && Row.completed_count === 10));
+    // [2026-10-26] A card XP bar's count is its level and is not clamped (the real Axe ids include the card bars); its value is.
+    const { MasteryXpBarCheck } = require("../controllers/masteryReport");
+    const IsBar: (Id: string) => boolean = MasteryXpBarCheck();
+    assert.ok(Host.json.payload.objectives.every((Row: any) =>
+        Row.progress === 100_000_000 && Row.completed_count === (IsBar(Row.objective_id) ? 99 : 10)));
     assert.equal(Objectives.size, 64);
     assert.equal(Objectives.has("Objective_1"), false);
     assert.deepEqual(Calls.trackIncrements.sort(), [["MasteryTrack_PlayerLevel", 64], ["MasteryTrack_Weapon_Axe", 64]]);

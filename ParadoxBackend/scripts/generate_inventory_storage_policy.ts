@@ -64,6 +64,17 @@ for (const SourceFile of SourceFiles) {
         if (Catalog.has(Match[0])) ReferencedIds.add(Match[0]);
     }
 }
+// [2026-10-19] Plus every stackable Behemoth part (catalogue tag "Break"): hunts drop them, and the operator grant route
+// (services/operatorGrants.ts) only grants ids this policy knows, so without them no part could be granted from the dashboard
+// or the Discord bot ("Temporal Fin" from a Chronovore came back as an unknown item).
+for (const [CatalogId, Row] of Catalog) {
+    if (Row.isStackable === true && (Row.tags ?? []).some((Tag) => Tag.toLowerCase() === "break")) ReferencedIds.add(CatalogId);
+}
+// [2026-10-31] Plus every stackable cell (catalogue tag "Cell"), for the same reason: a build's +3 Overpower, Predator or
+// Reuse cell came back as an unknown item from the grant and pack routes, which knew only the few cells the code names.
+for (const [CatalogId, Row] of Catalog) {
+    if (Row.isStackable === true && (Row.tags ?? []).some((Tag) => Tag.toLowerCase() === "cell")) ReferencedIds.add(CatalogId);
+}
 
 const Entries: Record<string, { storage: "instanced" | "stacked"; maxQuantity: number; tags: string[] }> = {};
 for (const CatalogId of [...ReferencedIds].sort()) {

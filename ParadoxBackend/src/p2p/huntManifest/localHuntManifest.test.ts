@@ -22,7 +22,9 @@ import {
     HUNT_MANIFEST_SOURCE_ENV,
     LogHuntManifestSource,
     ReadHuntManifestSource,
-    ResolveLocalHuntLaunchManifest
+    ReadTestHuntMaps,
+    ResolveLocalHuntLaunchManifest,
+    TEST_HUNT_MAPS_ENV
 } from "./localHuntManifest";
 import { SYNTHETIC_HUNT_ID, WithEnvironment, WriteSyntheticHuntTables } from "./huntTablesTestKit";
 
@@ -62,6 +64,28 @@ test("the local manifest of a player-hosted hunt comes from the tables, with the
             { message: "ExpectedPlayers must contain between one and four account IDs" });
     } finally {
         fs.rmSync(Dir, { recursive: true, force: true });
+    }
+});
+
+test("a test map replaces only the named hunt's map path; bad entries are ignored", () => {
+    const Dir = WriteSyntheticHuntTables();
+    try {
+        const Map = "/Game/Maps/islands/adventure/Test_Island/test_island";
+        const Own = ResolveLocalHuntLaunchManifest(SYNTHETIC_HUNT_ID, ["acc-1"], { [HUNT_DATA_DIR_ENV]: Dir });
+        const Tested = ResolveLocalHuntLaunchManifest(SYNTHETIC_HUNT_ID, ["acc-1"],
+            { [HUNT_DATA_DIR_ENV]: Dir, [TEST_HUNT_MAPS_ENV]: ` Adventure_IslandA_Synthetic = ${Map} ; Other_Hunt=/Game/Maps/x/y ` });
+        assert.deepEqual(Tested, { ...Own, mapPath: Map }, "only the map path changes");
+        const Untouched = ResolveLocalHuntLaunchManifest(SYNTHETIC_HUNT_ID, ["acc-1"],
+            { [HUNT_DATA_DIR_ENV]: Dir, [TEST_HUNT_MAPS_ENV]: "Other_Hunt=/Game/Maps/x/y" });
+        assert.deepEqual(Untouched, Own, "another hunt's entry changes nothing");
+    } finally {
+        fs.rmSync(Dir, { recursive: true, force: true });
+    }
+    assert.deepEqual([...ReadTestHuntMaps({})], []);
+    assert.deepEqual([...ReadTestHuntMaps({ [TEST_HUNT_MAPS_ENV]: "A=/Game/Maps/a/b;B=/Game/Maps/c/d" })],
+        [["A", "/Game/Maps/a/b"], ["B", "/Game/Maps/c/d"]]);
+    for (const Bad of ["A=/Game/Maps/a/b?x=1", "A=/Script/Engine.Foo", "A=/Game/a", "A=/Game/../x/y", "=/Game/Maps/a/b", "A b=/Game/Maps/a/b", "A"]) {
+        assert.deepEqual([...ReadTestHuntMaps({ [TEST_HUNT_MAPS_ENV]: Bad })], [], `ignored: ${Bad}`);
     }
 });
 

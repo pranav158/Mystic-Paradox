@@ -27,6 +27,31 @@ import { ProgressionTrackRecord, ProgressionObjectiveEventRecord, ProgressionObj
 // read-modify-write like the wallet/inventory JSON-blob repositories, because two legitimate
 // simultaneous kills granting the identical amount must both land (plan section 7.2: never
 // dedupe by amount+short-time-window).
+
+/**
+ * [2026-10-26] The update of a mastery card XP-bar row (mergeObjectives `xpBar`): one atomic pipeline update that takes the
+ * row's (completedCount, value) when it is later than the stored pair - a higher level, or the same level with a higher value -
+ * and keeps the stored pair otherwise. A missing document reads as level -1, so an upsert always takes the row.
+ */
+export function XpBarMergePipeline(userId: string, row: { objectiveId: string; value: number; completedCount: number }, now: string): object[] {
+    const StoredCount = { $ifNull: ["$completedCount", -1] };
+    const IsLater = {
+        $or: [
+            { $gt: [row.completedCount, StoredCount] },
+            { $and: [{ $eq: [row.completedCount, StoredCount] }, { $gt: [row.value, { $ifNull: ["$value", -1] }] }] }
+        ]
+    };
+    return [{
+        $set: {
+            value: { $cond: [IsLater, row.value, "$value"] },
+            completedCount: { $cond: [IsLater, row.completedCount, "$completedCount"] },
+            userId: { $literal: userId },
+            objectiveId: { $literal: row.objectiveId },
+            updatedAt: { $literal: now }
+        }
+    }];
+}
+
 export class MongoProgressionTrackRepository implements ProgressionTrackRepository {
     private TrackId(userId: string, progressionId: string): string {
         return `${userId}::${progressionId}`;
@@ -46,7 +71,8 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
             createdAt: Doc.createdAt,
             updatedAt: Doc.updatedAt,
             reforge: Doc.reforge ?? undefined,
-            prestigeClaimed: Doc.prestigeClaimed ?? undefined
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
         }));
     }
 
@@ -68,7 +94,8 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
             createdAt: Doc.createdAt,
             updatedAt: Doc.updatedAt,
             reforge: Doc.reforge ?? undefined,
-            prestigeClaimed: Doc.prestigeClaimed ?? undefined
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
         };
     }
 
@@ -112,7 +139,8 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
             createdAt: Doc.createdAt,
             updatedAt: Doc.updatedAt,
             reforge: Doc.reforge ?? undefined,
-            prestigeClaimed: Doc.prestigeClaimed ?? undefined
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
         };
     }
 
@@ -154,7 +182,8 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
             createdAt: Doc.createdAt,
             updatedAt: Doc.updatedAt,
             reforge: Doc.reforge ?? undefined,
-            prestigeClaimed: Doc.prestigeClaimed ?? undefined
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
         };
     }
 
@@ -198,7 +227,49 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
             createdAt: Doc.createdAt,
             updatedAt: Doc.updatedAt,
             reforge: Doc.reforge ?? undefined,
-            prestigeClaimed: Doc.prestigeClaimed ?? undefined
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
+        };
+    }
+
+    // [2026-10-29] The premium side of the same confirm, with the same $max guard (ConfirmPremiumProgressionRank validates first).
+    async setConfirmedPremiumRank(userId: string, progressionId: string, rank: number): Promise<ProgressionTrackRecord> {
+        const Db = await GetMongoDb();
+        const Now = new Date().toISOString();
+        const Id = this.TrackId(userId, progressionId);
+
+        const Result = await Db.collection(Collections.ProgressionTracks).findOneAndUpdate(
+            { _id: Id as any },
+            {
+                $max: { confirmedPremiumRank: rank },
+                $set: { userId, progressionId, updatedAt: Now },
+                $inc: { updateVersion: 1 },
+                $setOnInsert: {
+                    progress: 0,
+                    confirmedFremiumRank: 0,
+                    createdAt: Now
+                }
+            },
+            { upsert: true, returnDocument: "after" }
+        );
+
+        const Doc = Result as any;
+        if (Doc == undefined) {
+            throw new Error(`ProgressionTrack setConfirmedPremiumRank upsert for ${Id} unexpectedly returned no document.`);
+        }
+
+        return {
+            userId: Doc.userId,
+            progressionId: Doc.progressionId,
+            progress: Doc.progress,
+            confirmedFremiumRank: Doc.confirmedFremiumRank,
+            confirmedPremiumRank: Doc.confirmedPremiumRank,
+            updateVersion: Doc.updateVersion,
+            createdAt: Doc.createdAt,
+            updatedAt: Doc.updatedAt,
+            reforge: Doc.reforge ?? undefined,
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
         };
     }
 
@@ -234,7 +305,8 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
             createdAt: Doc.createdAt,
             updatedAt: Doc.updatedAt,
             reforge: Doc.reforge ?? undefined,
-            prestigeClaimed: Doc.prestigeClaimed ?? undefined
+            prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+            prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
         };
     }
 
@@ -279,6 +351,22 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
         return Result == undefined ? undefined : (await this.get(userId, progressionId));
     }
 
+    async lowerTrack(userId: string, progressionId: string, expectedProgress: number, expectedVersion: number,
+        set: { progress: number; confirmedFremiumRank: number; confirmedPremiumRank: number; updatedAt: string }): Promise<ProgressionTrackRecord | undefined> {
+        const Db = await GetMongoDb();
+        const Result = await Db.collection(Collections.ProgressionTracks).findOneAndUpdate(
+            {
+                _id: this.TrackId(userId, progressionId) as any,
+                progress: { $eq: expectedProgress },
+                updateVersion: { $eq: expectedVersion },
+                "reforge.status": { $ne: "open" }
+            },
+            { $set: { ...set }, $inc: { updateVersion: 1 } },
+            { returnDocument: "after" }
+        );
+        return Result == undefined ? undefined : (await this.get(userId, progressionId));
+    }
+
     async updateReforge(userId: string, progressionId: string, reforgeId: string, expected: Partial<WeaponReforgeState>,
         set: Partial<WeaponReforgeState>, session?: ClientSession): Promise<boolean> {
         const Db = await GetMongoDb();
@@ -304,6 +392,24 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
         return Result.modifiedCount === 1;
     }
 
+    async claimPrestigeShares(userId: string, progressionId: string, before: { free: number; premium: number | undefined }, premiumBase: number,
+        add: { free: number; premium: number }, minProgress: number, session?: ClientSession): Promise<boolean> {
+        const Db = await GetMongoDb();
+        const FreeFilter = before.free === 0
+            ? { $or: [{ prestigeClaimed: { $exists: false } }, { prestigeClaimed: { $eq: 0 } }] }
+            : { prestigeClaimed: { $eq: before.free } };
+        const PremiumFilter = before.premium === undefined
+            ? { prestigePremiumClaimed: { $exists: false } }
+            : { prestigePremiumClaimed: { $eq: before.premium } };
+        const Result = await Db.collection(Collections.ProgressionTracks).updateOne(
+            { _id: this.TrackId(userId, progressionId) as any, progress: { $gte: minProgress }, $and: [FreeFilter, PremiumFilter] },
+            { $set: { prestigeClaimed: before.free + add.free, prestigePremiumClaimed: (before.premium ?? premiumBase) + add.premium,
+                updatedAt: new Date().toISOString() } },
+            { session }
+        );
+        return Result.modifiedCount === 1;
+    }
+
     async getObjectives(userId: string, objectiveIds: string[], session?: ClientSession): Promise<ProgressionObjectiveRecord[]> {
         if (objectiveIds.length === 0) return [];
         const Db = await GetMongoDb();
@@ -320,14 +426,14 @@ export class MongoProgressionTrackRepository implements ProgressionTrackReposito
         }));
     }
 
-    async mergeObjectives(userId: string, rows: { objectiveId: string; value: number; completedCount: number }[], session?: ClientSession): Promise<void> {
+    async mergeObjectives(userId: string, rows: { objectiveId: string; value: number; completedCount: number; xpBar?: boolean }[], session?: ClientSession): Promise<void> {
         if (rows.length === 0) return;
         const Db = await GetMongoDb();
         const Now = new Date().toISOString();
         await Db.collection(Collections.ProgressionObjectives).bulkWrite(rows.map((Row) => ({
             updateOne: {
                 filter: { _id: `${userId}::${Row.objectiveId}` as any },
-                update: {
+                update: Row.xpBar === true ? XpBarMergePipeline(userId, Row, Now) : {
                     $max: { value: Row.value, completedCount: Row.completedCount },
                     $set: { userId, objectiveId: Row.objectiveId, updatedAt: Now }
                 },

@@ -74,6 +74,18 @@ export type RealmHostingPatch = Partial<Omit<RealmHosting, "hubSessionId" | "afk
     afkSeconds?: number | null;
 };
 
+/**
+ * [2026-10-26] The operator's say on Discover: a featured realm
+ * comes first, a hidden one is not shown to players (its host's own "listed" switch is left as it is, so unhiding restores it).
+ */
+export interface RealmCuration {
+    featured: boolean;
+    hidden: boolean;
+    at: string;
+    by: string;
+    reason?: string;
+}
+
 export interface RealmRecord {
     realmId: string;
     /** Canonical (lower-case) realm name; unique across the directory. */
@@ -84,6 +96,14 @@ export interface RealmRecord {
     joinPolicy: RealmJoinPolicy;
     /** Shown in the public directory listing (still subject to joinPolicy). */
     listed: boolean;
+    /** [2026-10-26] The operator's featured / hidden marks for Discover (absent = neither). */
+    curation?: RealmCuration;
+    /**
+     * [2026-10-26] Seconds the realm served with
+     * at least one player in it (counted from the host's heartbeats, every 30 s), and when the last heartbeat was counted.
+     */
+    hostedSeconds?: number;
+    hostedAccruedAt?: string;
     /** Includes the host (role HOST) from creation on. */
     members: RealmMember[];
     bans: RealmBan[];
@@ -135,7 +155,11 @@ export interface RealmPresence {
 
 /** What the realms module tells the p2p module about (section 2.4); it never imports p2p. */
 export type RealmEvent =
-    | { type: "MEMBER_REMOVED"; realmId: string; accountId: string; reason: "KICK" | "BAN" | "LEAVE" }
+    | {
+        type: "MEMBER_REMOVED"; realmId: string; accountId: string; reason: "KICK" | "BAN" | "LEAVE";
+        /** [2026-10-21] For a kick or ban: the realm's name and the host's reason, for the removed player's notice. */
+        realmName?: string; reasonText?: string;
+    }
     | { type: "REALM_RELEASED"; realmId: string; hostAccountId: string }
     | { type: "HOST_OFFLINE"; realmId: string; hostAccountId: string };
 

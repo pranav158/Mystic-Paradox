@@ -60,9 +60,7 @@ export function InstallHubTestEnvironment(): () => void {
     delete process.env.P2P_LAUNCHER_GUARD_REQUIRED;
     // [2026-10-14] The Guard mode is the default (observe) unless a test sets it.
     delete process.env.MYSTICPARADOX_GUARD_MODE;
-    // [2026-10-16] The host policy runs in enforce here: these tests pin each rule's refusal. The live default is observe
-    // (hostPolicyMode.ts), which hostPolicyObserve.gamedata.test.ts covers by setting it.
-    process.env.MYSTICPARADOX_HOST_POLICY = "enforce";
+    // [2026-10-17] The host policy is monitor only (one rule set, hostPolicyMode.ts); the kit no longer pins enforce.
     for (const pin of ARTIFACT_PINS) process.env[pin] = "a".repeat(64);
     process.env.LAUNCHER_UPDATE_ROOT = path.join(os.tmpdir(), "paradox-realm-hub-tests-no-feed");
     return () => {
@@ -83,6 +81,8 @@ export class FakeRealms implements RealmsPort {
     readonly hostingPatches: Array<{ realmId: string; patch: RealmHostingPatch }> = [];
     readonly offline: string[] = [];
     failSetHosting = false;
+    /** [2026-10-21] Realms whose member list is full (followParty answers REALM_FULL). */
+    readonly full = new Set<string>();
 
     /** A realm that is online and serving (its hub running) unless the test says otherwise. */
     addRealm(realm: RealmSummary, members: string[] = []): void {
@@ -98,7 +98,7 @@ export class FakeRealms implements RealmsPort {
     }
 
     /** The account's realm context (what the game login bound), as presenceOf answers it. */
-    bindPresence(accountId: string, realmId: string): void {
+    async bindPresence(accountId: string, realmId: string): Promise<void> {
         const at = new Date().toISOString();
         this.presences.set(accountId, { realmId, boundAt: at, lastSeenAt: at, expiresAt: new Date(Date.now() + 120_000).toISOString() });
     }
@@ -122,6 +122,18 @@ export class FakeRealms implements RealmsPort {
     }
     async isMember(realmId: string, accountId: string): Promise<boolean> { return this.members.has(`${realmId}:${accountId}`); }
     async isBanned(realmId: string, accountId: string): Promise<boolean> { return this.bans.has(`${realmId}:${accountId}`); }
+    async followParty(realmId: string, accountId: string, options: { hostInParty: boolean }): Promise<{ ok: true; joined: boolean } | { ok: false; reason: string }> {
+        const realm = this.realms.get(realmId);
+        if (realm === undefined) return { ok: false, reason: "REALM_NOT_FOUND" };
+        if (this.bans.has(`${realmId}:${accountId}`)) return { ok: false, reason: "REALM_BANNED" };
+        if (realm.joinPolicy === "SOLO" && realm.hostAccountId !== accountId) return { ok: false, reason: "REALM_SOLO" };
+        if (this.members.has(`${realmId}:${accountId}`)) return { ok: true, joined: false };
+        // A realm without a join policy here is allowlisted, as a new realm is by default.
+        if (realm.joinPolicy !== "PUBLIC" && !options.hostInParty) return { ok: false, reason: "REALM_NOT_ALLOWLISTED" };
+        if (this.full.has(realmId)) return { ok: false, reason: "REALM_FULL" };
+        this.members.add(`${realmId}:${accountId}`);
+        return { ok: true, joined: true };
+    }
     async setHosting(realmId: string, patch: RealmHostingPatch): Promise<void> {
         if (this.failSetHosting) throw new Error("realms unavailable");
         this.hostingPatches.push({ realmId, patch: { ...patch } });
@@ -150,6 +162,8 @@ export interface HubKit {
     addParty(partyId: string, members: string[], revision?: number): void;
     /** A launcher Guard session of the account that is healthy for `role` (what a presence report's Guard check reads). */
     healthyGuard(accountId: string, guardSessionId: string, role: "client" | "host"): void;
+    /** [2026-10-25] Sets the reasons of a session healthyGuard made (the Guard rules read them). */
+    guardReasons(accountId: string, guardSessionId: string, role: "client" | "host", reasons: string[]): void;
     /** The host's PC reports in as an eligible host. */
     seedHostPresence(accountId?: string, overrides?: Partial<P2PHostPresenceRecord>): void;
     /** The account has a verified transport link, as every launcher that reported in has. */
@@ -177,7 +191,7 @@ export function CreateHubKit(options: { operations?: { p2pEmergencyStop?: boolea
     realms.addRealm({ realmId: REALM_ID, hostAccountId: HOST, name: "friends" }, [MEMBER, FRIEND]);
     const parties = new Map<string, { partyId: string; revision: number; members: string[]; activeHuntSessionId?: string }>();
     const guards = new Map<string, { guardSessionId: string; accountId: string; role: string; manifestSequence: number; lastSequence: number;
-        riskScore: number; status: string }>();
+        riskScore: number; status: string; reasons?: string[]; lastHeartbeatAt?: string; expiresAt?: string }>();
     const provider = {
         p2pHunts: hunts,
         realmHub: presence,
@@ -204,7 +218,9 @@ export function CreateHubKit(options: { operations?: { p2pEmergencyStop?: boolea
         // The launcher Guard sessions a presence report verifies (healthyGuard below marks one healthy).
         launcherGuard: {
             findHealthyForAccount: async (accountId: string, guardSessionId: string, role: string) =>
-                guards.get(`${accountId}:${guardSessionId}:${role}`)
+                guards.get(`${accountId}:${guardSessionId}:${role}`),
+            // [2026-10-25] The Guard rules read each reported session by id (p2pHostLifecycle.ts SubmitHostPresence).
+            find: async (guardSessionId: string) => [...guards.values()].find((entry) => entry.guardSessionId === guardSessionId)
         }
     } as unknown as P2PRepositoryProvider;
     UseP2PPersistenceForTest(provider);
@@ -227,7 +243,12 @@ export function CreateHubKit(options: { operations?: { p2pEmergencyStop?: boolea
         },
         healthyGuard(accountId, guardSessionId, role) {
             guards.set(`${accountId}:${guardSessionId}:${role}`, { guardSessionId, accountId, role, manifestSequence: 1, lastSequence: 1,
-                riskScore: 0, status: "HEALTHY" });
+                riskScore: 0, status: "HEALTHY", reasons: [], lastHeartbeatAt: new Date().toISOString(),
+                expiresAt: new Date(Date.now() + 300_000).toISOString() });
+        },
+        guardReasons(accountId, guardSessionId, role, reasons) {
+            const entry = guards.get(`${accountId}:${guardSessionId}:${role}`);
+            if (entry != undefined) entry.reasons = reasons;
         },
         seedHostPresence(accountId = HOST, overrides = {}) {
             const hash = "a".repeat(64);

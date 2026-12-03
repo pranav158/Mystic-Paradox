@@ -115,7 +115,10 @@ export class MongoInventoryTransactionRepository implements InventoryTransaction
             status: Row.status,
             result: Row.result,
             createdAt: Row.createdAt,
-            completedAt: Row.completedAt
+            completedAt: Row.completedAt,
+            ...(Row.operatorGrant !== undefined ? { operatorGrant: Row.operatorGrant } : {}),
+            ...(Row.operatorGrantRevert !== undefined ? { operatorGrantRevert: Row.operatorGrantRevert } : {}),
+            ...(Row.creatorReward !== undefined ? { creatorReward: Row.creatorReward } : {})
         };
     }
     // [2026-10-14] The admin player timeline: the newest rows of one account, without the stored results.

@@ -30,6 +30,53 @@ export function IsHubRuntimeAccount(hostAccountId: string, presentAccountIds: re
     return accountId === hostAccountId || presentAccountIds.includes(accountId);
 }
 
+/**
+ * [2026-10-17] How long a server keeps acting for a member who departed: a hub's member (LEFT: travel into a realm hunt or a leave;
+ * LOST: the link closed) and, since 30 Oct, a hunt's member whose link dropped (HuntRosterRowServed). The game sends a leaving player's
+ * last saves (Slayer's Path, cooldowns, bounties) a moment after the travel starts, and a dedicated hub accepted them; a realm hub
+ * refused them at its identity check (16 Oct: a POST /pjm 0.39 s and a PUT /cooldown 1.25 s after travel). A kicked or banned member
+ * (REMOVED) gets no grace.
+ */
+export const DEPARTED_MEMBER_GRACE_MS = 60_000;
+
+/** The hub's name for the departed-member grace (the same constant as DEPARTED_MEMBER_GRACE_MS). */
+export const HUB_DEPARTED_MEMBER_GRACE_MS = DEPARTED_MEMBER_GRACE_MS;
+
+/** Whether a presence row lets the hub's server act for its account at `nowMs`: ADMITTED, or LEFT / LOST within the grace. */
+export function HubPresenceRowServed(row: { state: string; leftAt?: string; lostAt?: string }, nowMs: number): boolean {
+    if (row.state === "ADMITTED") return true;
+    const departedAt = row.state === "LEFT" ? row.leftAt : row.state === "LOST" ? row.lostAt : undefined;
+    const at = departedAt == undefined ? NaN : Date.parse(departedAt);
+    return Number.isFinite(at) && nowMs - at <= DEPARTED_MEMBER_GRACE_MS;
+}
+
+/**
+ * [2026-10-30] Whether a hunt's roster row lets the hunt's server act for its member at `nowMs`: ADMITTED, or LOST by a dropped link
+ * within DEPARTED_MEMBER_GRACE_MS of the drop. Until now a hunt's member whose link dropped was refused for the rest of the hunt, so the
+ * end-of-hunt loot, XP, bounty progress, Trials and Gauntlet records of a player who dropped were lost. A LOST row only comes from an
+ * admitted member: the peer link that drops is recorded together with its ADMITTED mark (p2pAdmission.ts), so a member never admitted
+ * (PENDING, ISSUED, a reconnect still waiting for its admission) is not served. A member removed by a realm kick or ban (removedAt) is
+ * never served, not even within the grace.
+ */
+export function HuntRosterRowServed(row: { admissionState: string; disconnectedAt?: string; removedAt?: string }, nowMs: number): boolean {
+    if (row.removedAt != undefined) return false;
+    if (row.admissionState === "ADMITTED") return true;
+    if (row.admissionState !== "LOST") return false;
+    const at = row.disconnectedAt == undefined ? NaN : Date.parse(row.disconnectedAt);
+    return Number.isFinite(at) && nowMs - at <= DEPARTED_MEMBER_GRACE_MS;
+}
+
+/**
+ * [2026-10-17] Whether a hub's or hunt's server still serves its players' saves: RUNNING, DRAINING (a drained hunt serves until it
+ * ends), or SUSPECT after RUNNING. A missed lease is the backend not hearing the host, not the server stopping: a dedicated server
+ * kept saving through any backend hiccup, and refusing these saves lost them (16 Oct: three hunts whose lease was starved lost their
+ * inventory, bounty and character saves in the seconds after SUSPECT, one of them while it recovered). A recovery fences the old
+ * generation, so its server cannot write once another host has taken over.
+ */
+export function SessionServesPlayerSaves(hunt: Pick<P2PHuntSessionRecord, "state" | "preSuspectState">): boolean {
+    return hunt.state === "RUNNING" || hunt.state === "DRAINING" || (hunt.state === "SUSPECT" && hunt.preSuspectState === "RUNNING");
+}
+
 export type HubKind = NonNullable<P2PHuntSessionRecord["hubKind"]>;
 type SessionShape = Pick<P2PHuntSessionRecord, "sessionKind" | "hubKind">;
 
@@ -59,11 +106,12 @@ export function IsRamsgateHubSession(session: SessionShape | undefined): boolean
 const HUB_WRITE_KINDS: Readonly<Record<HubKind, ReadonlySet<HostWriteKind>>> = {
     // [2026-10-16] HUNT_PASS_XP: the active Hunt Pass track's XP, which the game awards in town (extensions/p2p.ts).
     // [2026-10-16] ITEM_SAVE: an owned item's itemData (the cells slotted into gear from the armoury; POST /inventory/instanceditem).
+    // [2026-10-29] ENTITLEMENT: a reward's entitlement (a Hunt Pass level claimed in town; extensions/p2p.ts).
     RAMSGATE: new Set<HostWriteKind>(["BOUNTY", "COOLDOWN", "SLAYERS_PATH", "ESCALATION", "OBJECTIVES", "MASTERY", "REFORGE",
-        "RANK_CONFIRM", "LOADOUT_UNLOCK", "HUNT_PASS_XP", "ITEM_SAVE"]),
+        "RANK_CONFIRM", "LOADOUT_UNLOCK", "HUNT_PASS_XP", "ITEM_SAVE", "ENTITLEMENT"]),
     // [2026-10-16] What Ramsgate writes, except the reforge (Ramsgate's station): see the note above.
     TRAINING: new Set<HostWriteKind>(["BOUNTY", "COOLDOWN", "SLAYERS_PATH", "ESCALATION", "OBJECTIVES", "MASTERY",
-        "RANK_CONFIRM", "LOADOUT_UNLOCK", "HUNT_PASS_XP", "ITEM_SAVE"])
+        "RANK_CONFIRM", "LOADOUT_UNLOCK", "HUNT_PASS_XP", "ITEM_SAVE", "ENTITLEMENT"])
 };
 
 /** Kinds a hunt's runtime never writes: the reforge is a hub action (a hunt has no reforge station). */
@@ -89,7 +137,7 @@ export interface HubPresenceView {
  * Why a host write of `kind` for `targetUserId` is refused in this hub session, or undefined. The session's own state,
  * generation and the runtime's identity are checked by the caller (hostWrites.ts); this is the hub's rule: the write kind
  * belongs to this kind of hub, and the target is present in it (ADMITTED; the host counts, as in the runtime roster).
- * Without a presence view only the host passes. [2026-10-16] `checkKind` false leaves the write kind out (observe mode re-checks only
+ * Without a presence view only the host passes. [2026-10-16] `checkKind` false leaves the write kind out (the monitor-only policy re-checks only
  * who may write, hostWrites.ts).
  */
 export function HubWriteDenialReason(

@@ -61,10 +61,20 @@ export function ResolveIceRole(hunt: P2PHuntSessionRecord, accountId: string, pr
         return presence?.some((row) => row.accountId === accountId && PRESENCE_LIVE_STATES.includes(row.state)) === true ? "JOIN" : undefined;
     }
     const participant = hunt.roster.find((entry) => entry.accountId === accountId);
-    return participant != undefined && participant.returnedToHubAt == undefined ? "JOIN" : undefined;
+    return participant != undefined && RosterRowLinked(hunt, participant) ? "JOIN" : undefined;
 }
 
-/** Joiners still in the hunt (the host and players back in Ramsgate excluded). */
+/**
+ * [2026-11-09 open hunts] Whether a roster row still gets a transport link: not back in Ramsgate and not removed by a realm kick or ban; on a
+ * hunt that takes late joiners, not given up either (its launcher stopped joining; a new join replaces the row). A late-join hunt's host
+ * re-reads this list every few seconds, so a kicked member left in it was linked again at once.
+ */
+function RosterRowLinked(hunt: P2PHuntSessionRecord, entry: P2PHuntSessionRecord["roster"][number]): boolean {
+    if (entry.returnedToHubAt != undefined || entry.removedAt != undefined) return false;
+    return hunt.lateJoin == undefined || entry.joinFailedAt == undefined;
+}
+
+/** Joiners still in the hunt (the host, players back in Ramsgate, and members removed by a realm kick or ban excluded). */
 export function ActiveJoiners(hunt: P2PHuntSessionRecord, presence?: readonly IcePresenceRow[]): string[] {
     if (hunt.sessionKind === "REALM_HUB") {
         const accounts = (presence ?? []).filter((row) => row.accountId !== hunt.hostAccountId && PRESENCE_LIVE_STATES.includes(row.state))
@@ -72,7 +82,7 @@ export function ActiveJoiners(hunt: P2PHuntSessionRecord, presence?: readonly Ic
         return [...new Set(accounts)].slice(0, MAXIMUM_HUB_PEERS);
     }
     return hunt.roster
-        .filter((entry) => entry.accountId !== hunt.hostAccountId && entry.returnedToHubAt == undefined)
+        .filter((entry) => entry.accountId !== hunt.hostAccountId && RosterRowLinked(hunt, entry))
         .map((entry) => entry.accountId);
 }
 

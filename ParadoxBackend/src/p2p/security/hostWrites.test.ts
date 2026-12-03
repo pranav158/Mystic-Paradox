@@ -5,10 +5,12 @@ import { P2PHuntSessionRecord } from "../persistence";
 import type { RealmHubKind } from "../realm/realmHubRules";
 import { CreateHubKit, HOST, HubKit, InstallHubTestEnvironment, MEMBER, REALM_ID, RunningHub, StartRunningHub, STRANGER } from "../realm/realmHubTestKit";
 import { BuildPlayerHostRuntimeAuthData, InvalidateHubPresence, ResolveActiveHostRuntimeContext } from "./hostCapabilities";
+import { HUB_DEPARTED_MEMBER_GRACE_MS, HubPresenceRowServed } from "./hubAuthorization";
 import {
     AuthorizeHostWrite, BuildHostWriteRow, HostWriteDenialReason, HostWritesEnabled, HostWriteRow, RecordHostWrite, UseHostWriteSinkForTest
 } from "./hostWrites";
 import { DeriveIcePeerId } from "./transportPeerIds";
+import { logger } from "../../logger";
 
 const hunt = (overrides: Partial<P2PHuntSessionRecord> = {}): P2PHuntSessionRecord => ({
     sessionId: "s-1",
@@ -129,7 +131,7 @@ test("a loadout unlock in a hunt needs an admitted roster member (the host count
     assert.equal(HostWriteDenialReason(auth, hunt({ state: "COMPLETED" as P2PHuntSessionRecord["state"] }), "friend", "LOADOUT_UNLOCK"), "HUNT_NOT_RUNNING");
 });
 
-test("a realm's Ramsgate hub unlocks the loadout of a present member, and refuses a stranger or a member who left", async () => {
+test("a realm's Ramsgate hub unlocks the loadout of a present member, and refuses a stranger or a member who left over a minute ago", async () => {
     await WithHub("RAMSGATE", async ({ kit, hub, rows }) => {
         await Admit(kit, hub, MEMBER);
         const req = await RuntimeRequest(hub, MEMBER);
@@ -139,9 +141,10 @@ test("a realm's Ramsgate hub unlocks the loadout of a present member, and refuse
         assert.equal(rows[0].kind, "LOADOUT_UNLOCK");
         assert.equal(rows[0].hubKind, "RAMSGATE");
         assert.equal((await AuthorizeHostWrite(req, "LOADOUT_UNLOCK", STRANGER))?.status, 403, "never entered the hub");
-        await kit.presence.markLost({ sessionId: hub.sessionId, generation: hub.generation, accountId: MEMBER, lostAt: iso(), purgeAt: iso(604_800_000) });
+        await kit.presence.markLost({ sessionId: hub.sessionId, generation: hub.generation, accountId: MEMBER,
+            lostAt: iso(-(HUB_DEPARTED_MEMBER_GRACE_MS + 1_000)), purgeAt: iso(604_800_000) });
         InvalidateHubPresence(hub.sessionId);
-        assert.equal((await AuthorizeHostWrite(req, "LOADOUT_UNLOCK", MEMBER))?.status, 403, "its link was lost");
+        assert.equal((await AuthorizeHostWrite(req, "LOADOUT_UNLOCK", MEMBER))?.status, 403, "its link was lost over a minute ago");
     });
 });
 
@@ -226,19 +229,51 @@ test("the host itself is a write target in its Ramsgate hub, with no member ente
     });
 });
 
-test("a Ramsgate hub refuses a target that is not present: a stranger, or a member whose link was lost", async () => {
+test("a Ramsgate hub refuses a target that is not present: a stranger, or a member whose link was lost over a minute ago", async () => {
     await WithHub("RAMSGATE", async ({ kit, hub, rows }) => {
         await Admit(kit, hub, MEMBER);
         const req = await RuntimeRequest(hub);
         assert.equal((await AuthorizeHostWrite(req, "BOUNTY", STRANGER))?.status, 403, "never entered");
         assert.equal(await AuthorizeHostWrite(req, "BOUNTY", MEMBER), undefined);
-        await kit.presence.markLost({ sessionId: hub.sessionId, generation: hub.generation, accountId: MEMBER, lostAt: iso(), purgeAt: iso(604_800_000) });
+        await kit.presence.markLost({ sessionId: hub.sessionId, generation: hub.generation, accountId: MEMBER,
+            lostAt: iso(-(HUB_DEPARTED_MEMBER_GRACE_MS + 1_000)), purgeAt: iso(604_800_000) });
         InvalidateHubPresence(hub.sessionId);
         const denial = await AuthorizeHostWrite(req, "BOUNTY", MEMBER);
-        assert.equal(denial?.status, 403, "lost: no longer present");
+        assert.equal(denial?.status, 403, "lost over a minute ago: no longer served");
         assert.equal((denial?.body as { code?: string }).code, "P2P_HOST_WRITE_DENIED");
         assert.equal(rows.length, 0);
     });
+});
+
+// [2026-10-17] A dedicated hub saved a leaving player's last state; a realm hub refused it at its identity check (16 Oct: a POST /pjm
+// 0.39 s and a PUT /cooldown 1.25 s after travel). A member who departed within the grace is still served, by the write check and by
+// the runtime's identity check, and a kicked member (REMOVED) is not.
+test("a hub keeps saving for a member who just travelled or lost the link, for a minute (2026-10-17)", async () => {
+    await WithHub("RAMSGATE", async ({ kit, hub }) => {
+        await Admit(kit, hub, MEMBER);
+        const req = await RuntimeRequest(hub);
+        await kit.presence.markLeft({ sessionId: hub.sessionId, generation: hub.generation, accountId: MEMBER, reason: "TRAVEL",
+            leftAt: iso(-1_000), purgeAt: iso(604_800_000) });
+        InvalidateHubPresence(hub.sessionId);
+        assert.equal(await AuthorizeHostWrite(req, "COOLDOWN", MEMBER), undefined, "travelled a second ago: the save goes through");
+        assert.equal(await AuthorizeHostWrite(req, "SLAYERS_PATH", MEMBER), undefined);
+        const context = await ResolveActiveHostRuntimeContext(hub.capabilitySecret);
+        assert.ok(context?.presence?.presentAccountIds.includes(MEMBER), "the runtime's identity check serves the member too");
+        assert.ok(BuildPlayerHostRuntimeAuthData(context!, { userId: MEMBER }), "a save carrying the member's own token is accepted");
+        assert.equal((await AuthorizeHostWrite(req, "COOLDOWN", STRANGER))?.status, 403, "a stranger is still refused");
+    });
+});
+
+test("the departure grace ends after a minute and never covers a kicked member (2026-10-17)", () => {
+    const now = Date.parse("2026-10-17T06:00:00.000Z");
+    const ago = (ms: number) => new Date(now - ms).toISOString();
+    assert.equal(HubPresenceRowServed({ state: "ADMITTED" }, now), true);
+    assert.equal(HubPresenceRowServed({ state: "LEFT", leftAt: ago(1_000) }, now), true);
+    assert.equal(HubPresenceRowServed({ state: "LOST", lostAt: ago(HUB_DEPARTED_MEMBER_GRACE_MS) }, now), true);
+    assert.equal(HubPresenceRowServed({ state: "LEFT", leftAt: ago(HUB_DEPARTED_MEMBER_GRACE_MS + 1) }, now), false);
+    assert.equal(HubPresenceRowServed({ state: "LOST" }, now), false, "no time: not served");
+    assert.equal(HubPresenceRowServed({ state: "REMOVED", leftAt: ago(1_000) }, now), false);
+    assert.equal(HubPresenceRowServed({ state: "EXPIRED" }, now), false);
 });
 
 test("a Ramsgate hub's suspect state keeps writes only from RUNNING; the other states refuse them", async () => {
@@ -263,23 +298,34 @@ test("a write from a runtime of another generation of the hub is refused", async
     });
 });
 
-test("XP is refused in a Ramsgate hub even for a present member", async () => {
+// [2026-10-17] One rule set: a write kind the hub does not take is logged as [HostPolicyObserve] and goes through (the write is tagged like
+// any other). Who may write is still enforced: a stranger's XP is refused.
+test("XP in a Ramsgate hub is logged as a kind the hub does not take and authorized for a present member, and tagged; a stranger is still refused (2026-10-17)", async () => {
     await WithHub("RAMSGATE", async ({ kit, hub, rows }) => {
         await Admit(kit, hub, MEMBER);
         const req = await RuntimeRequest(hub, MEMBER);
-        assert.equal((await AuthorizeHostWrite(req, "XP", MEMBER))?.status, 403);
-        assert.equal(rows.length, 0);
+        assert.equal(await AuthorizeHostWrite(req, "XP", MEMBER), undefined, "logged, not refused");
+        await RecordHostWrite(req, { kind: "XP", targetUserId: MEMBER, summary: { amount: 5 } });
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].kind, "XP");
+        assert.equal(rows[0].hubKind, "RAMSGATE");
+        assert.equal((await AuthorizeHostWrite(req, "XP", STRANGER))?.status, 403, "never entered the hub");
+        assert.equal(rows.length, 1, "the refused stranger's write is not tagged");
     });
 });
 
-test("a Training hub takes a present member's bounty write (the tutorial's quest step) and refuses XP and the reforge", async () => {
+test("a Training hub takes a present member's bounty write (the tutorial's quest step); its XP and reforge are logged as kinds it does not take, and authorized (2026-10-17)", async () => {
     await WithHub("TRAINING", async ({ kit, hub }) => {
         await Admit(kit, hub, MEMBER);
         const req = await RuntimeRequest(hub, MEMBER);
         assert.equal(await AuthorizeHostWrite(req, "BOUNTY", MEMBER), undefined);
         assert.equal(await AuthorizeHostWrite(req, "SLAYERS_PATH", MEMBER), undefined);
         for (const kind of ["XP", "REFORGE"] as const) {
-            const denial = await AuthorizeHostWrite(req, kind, MEMBER);
+            assert.equal(await AuthorizeHostWrite(req, kind, MEMBER), undefined, `${kind}: logged, not refused`);
+        }
+        // Who may write is still enforced for the same kinds: a stranger is refused.
+        for (const kind of ["XP", "REFORGE"] as const) {
+            const denial = await AuthorizeHostWrite(req, kind, STRANGER);
             assert.equal(denial?.status, 403, kind);
             assert.equal((denial?.body as { code?: string }).code, "P2P_HOST_WRITE_DENIED", kind);
         }
@@ -288,7 +334,7 @@ test("a Training hub takes a present member's bounty write (the tutorial's quest
 
 // [2026-10-16] POST /inventory/instanceditem (the cells slotted into gear from the armoury) is a host write kind every hub takes, so a
 // realm saves an item as a dedicated server does; the target must still be present (every such save was refused until now).
-test("every hub takes a present member's item save (ITEM_SAVE), even under enforce, and refuses it for an absent player", async () => {
+test("every hub takes a present member's item save (ITEM_SAVE), and refuses it for an absent player", async () => {
     for (const hubKind of ["RAMSGATE", "TRAINING"] as const) {
         await WithHub(hubKind, async ({ kit, hub }) => {
             await Admit(kit, hub, MEMBER);
@@ -311,5 +357,58 @@ test("P2P_HOST_WRITES=off refuses a Ramsgate hub's writes as well", async () => 
     } finally {
         if (saved === undefined) delete process.env.P2P_HOST_WRITES;
         else process.env.P2P_HOST_WRITES = saved;
+    }
+});
+
+// [2026-10-30] A hunt's member whose link dropped is served for the same minute a hub's departed member is: its host writes are accepted
+// and logged as departed-member writes. A member never admitted, a member removed by a realm kick or ban, and one dropped over a minute
+// ago are refused. The host itself is unchanged.
+const AgoIso = (offsetMs: number) => new Date(Date.now() - offsetMs).toISOString();
+
+/** A running hunt whose roster is the host plus `rows`. */
+function HuntWithRoster(rows: Array<Record<string, unknown>>): P2PHuntSessionRecord {
+    return hunt({ roster: [{ accountId: "host", admissionState: "ADMITTED" }, ...rows] } as any);
+}
+
+/** The members of the drop cases, timed from the moment they are read (so a slow run cannot age them past the minute). */
+const DropRoster = () => [
+    { accountId: "dropped", admissionState: "LOST", disconnectedAt: AgoIso(30_000) },
+    { accountId: "dropped-late", admissionState: "LOST", disconnectedAt: AgoIso(61_000) },
+    { accountId: "never", admissionState: "ISSUED", disconnectedAt: AgoIso(30_000) },
+    { accountId: "removed", admissionState: "LOST", disconnectedAt: AgoIso(30_000), removedAt: AgoIso(30_000) }
+];
+
+test("a hunt's member whose link dropped is served for a minute from the drop; never admitted or removed is not (2026-10-30)", () => {
+    const running = HuntWithRoster(DropRoster());
+    assert.equal(HostWriteDenialReason(auth, running, "dropped", "BOUNTY"), undefined, "dropped 30 s ago");
+    assert.equal(HostWriteDenialReason(auth, running, "dropped", "LOADOUT_UNLOCK"), undefined, "every kind the hunt takes");
+    assert.equal(HostWriteDenialReason(auth, running, "dropped-late", "BOUNTY"), "MEMBER_NOT_ADMITTED", "dropped 61 s ago");
+    assert.equal(HostWriteDenialReason(auth, running, "never", "BOUNTY"), "MEMBER_NOT_ADMITTED", "never admitted");
+    assert.equal(HostWriteDenialReason(auth, running, "removed", "BOUNTY"), "MEMBER_NOT_ADMITTED", "removed by a kick, within the grace");
+    assert.equal(HostWriteDenialReason(auth, running, "stranger", "BOUNTY"), "NOT_A_MEMBER");
+    assert.equal(HostWriteDenialReason(auth, running, "host", "BOUNTY"), undefined, "the host is unchanged");
+});
+
+test("a hunt's host write for a member whose link dropped moments ago is accepted and logged as departed; past the minute it is refused (2026-10-30)", async () => {
+    const kit = CreateHubKit();
+    const lines: string[] = [];
+    const originalInfo = (logger as any).info;
+    (logger as any).info = (...args: unknown[]) => { lines.push(String(args[0])); };
+    try {
+        kit.hunts.hunts.set("s-1", HuntWithRoster(DropRoster()));
+        const req: any = { AuthData: { ...auth } };
+        assert.equal(await AuthorizeHostWrite(req, "BOUNTY", "dropped"), undefined, "the drop within the grace is served");
+        assert.ok(lines.some((line) => line.includes("[HostParity] departed-member write kind=BOUNTY target=dropped session=s-1")),
+            "the write is logged as a departed-member write with its hunt session");
+        assert.equal(lines.some((line) => line.includes("hub=")), false, "a hunt's line names no hub");
+
+        for (const target of ["dropped-late", "never", "removed"]) {
+            const denial = await AuthorizeHostWrite({ AuthData: { ...auth } } as any, "BOUNTY", target);
+            assert.equal(denial?.status, 403, target);
+            assert.equal((denial?.body as { code?: string }).code, "P2P_HOST_WRITE_DENIED", target);
+        }
+    } finally {
+        (logger as any).info = originalInfo;
+        kit.dispose();
     }
 });

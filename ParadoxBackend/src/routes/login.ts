@@ -195,6 +195,7 @@ loginRouter.get("/migration/status", HasParadoxBackendAuth, (req, res) => {
 });
 
 
+
 // [1.12.0] auth-prod.steelyard.ca/isbanned - login flow blocks (404->NotFound) without this.
 loginRouter.get("/isbanned", (req, res) => {
     logger.info("Is banned check (stubbed)");

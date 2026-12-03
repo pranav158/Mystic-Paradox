@@ -10,10 +10,10 @@
  */
 
 import { ClassifyReportedLauncherBuild, RecordLauncherBuild, TouchGameSession } from "../activity/activityMonitor";
+import { ResolveRegistrationApproval } from "../config/registrationApproval";
 import { ParseLauncherBuildReport } from "../activity/activityRules";
 import crypto from "crypto";
 import { GetRepositories, LauncherAccountRecord } from "../persistence";
-import { ResolveRegistrationApproval } from "../config/registrationApproval";
 import { HashPassword, VerifyPassword } from "../security/passwords";
 import { GenerateOpaqueToken, HashOpaqueToken, SignLauncherAccessToken } from "../security/launcherTokens";
 import { LauncherApiError } from "../security/launcherErrors";
@@ -35,6 +35,9 @@ import {
     AssertRuntimeChannelMatchesAccount,
     RuntimeChannel
 } from "../security/runtimeAuthorization";
+import { IsTestServer } from "../config/serverInstance";
+import { GetRealmsService } from "../realms/realmsInstance";
+import { IsRealmsModuleEnabled } from "../realms/realmsConfig";
 
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const EXCHANGE_CODE_TTL_MS = 60 * 1000; // 60 seconds
@@ -235,6 +238,11 @@ export async function RegisterAccount(
 ): Promise<PendingRegistrationResult> {
     if (IsRateLimited(`register:${ip}`, 5, 60 * 60 * 1000)) {
         throw new LauncherApiError("AUTH_RATE_LIMITED", "Too many registration attempts. Try again later.");
+    }
+    // [2026-10-19] The test server holds copies of chosen accounts only (config/serverInstance.ts).
+    if (IsTestServer()) {
+        throw new LauncherApiError("AUTH_REGISTRATION_CLOSED",
+            "New accounts can't be made on the test server. Ask the owner to copy your account to it, then sign in.");
     }
 
     // [2026-10-15] displayName is optional. Without one (absent, null or blank) the account carries its userId as its placeholder name and
@@ -486,9 +494,10 @@ export async function RequestGameExchangeCode(
     // The server derives the channel from CURRENT roles and verifies the exact runtime DLL hash
     // against that channel's signed release manifest. The launcher cannot retain a cached beta
     // DLL, claim "stable", and receive a ticket after Tester is revoked.
-    AssertRuntimeChannelMatchesAccount(runtimeChannel, Account.roles);
+    AssertRuntimeChannelMatchesAccount(runtimeChannel, Account.roles, Account.userId);
     const RuntimeAttestation = AssertRuntimeArtifactSetApproved(runtimeChannel,
         runtimeManifestVersion, runtimeArtifacts);
+    const LauncherReport = ParseLauncherBuildReport(launcherBuild);
 
     const TargetChangelist = Number(process.env.TARGET_CHANGELIST ?? NaN);
 
@@ -506,7 +515,6 @@ export async function RequestGameExchangeCode(
     // [2026-10-16] An unofficial launcher build (security/unofficialLauncherPolicy.ts): refused only with
     // MYSTICPARADOX_UNOFFICIAL_LAUNCHER=refuse, and never an outdated official build, a report-less older launcher, an allowed test hash
     // or (by default) a tester or admin. Before the realm gate below, which may use an invite.
-    const LauncherReport = ParseLauncherBuildReport(launcherBuild);
     const LauncherVerdict = ClassifyReportedLauncherBuild(runtimeChannel, LauncherReport);
     if (LauncherVerdict === "unofficial") {
         const LauncherPolicy = CurrentUnofficialLauncherPolicy();
@@ -540,9 +548,20 @@ export async function RequestGameExchangeCode(
 
     // [2026-10-14] A game session starts here (the activity monitor's playtime; presence touches extend it).
     TouchGameSession(userId);
+    // [2026-10-27] Packs waiting for this account (a staff grant, a compensation) are given now, before its game starts. Not awaited;
+    // never throws.
+    // [2026-11-01] The kits that are on are queued first (once per account), then everything waiting is paid.
+    void (async () => {
+        const Deliveries = (require("./adminPacks") as typeof import("./adminPacks")).GetPackDeliveries();
+        await Deliveries.queueKitsFor(userId);
+        await Deliveries.deliverPendingFor(userId);
+    })();
     // [2026-10-15] The launcher build this Play came from (UNOFFICIAL_LAUNCHER flag; a monitor, never awaited, never throws).
     void RecordLauncherBuild(userId, runtimeChannel, LauncherReport);
-    return { exchangeCode: Code, expiresInSeconds: EXCHANGE_CODE_TTL_MS / 1000 };
+    return {
+        exchangeCode: Code,
+        expiresInSeconds: EXCHANGE_CODE_TTL_MS / 1000
+    };
 }
 
 // Registration-time (pre-auth) availability check: is this username valid and free?
@@ -586,6 +605,14 @@ export async function SetUsername(userId: string, rawUsername: string): Promise<
         throw error;
     }
     logger.info(`Username set for ${userId}: ${Username}`);
+    // [2026-10-20] The host's realm, named after the old username, follows the new one (realmsService.renameForUsername).
+    if (Account.usernameSet !== false && Account.displayNameNormalized !== Normalized && IsRealmsModuleEnabled()) {
+        try {
+            await GetRealmsService().renameForUsername(userId, Account.displayName, Username);
+        } catch (error) {
+            logger.warn(`[Realms] realm rename after a username change failed for ${userId}: ${error}`);
+        }
+    }
 
     return ToAccountView({ ...Account, displayName: Username, displayNameNormalized: Normalized, usernameSet: true });
 }

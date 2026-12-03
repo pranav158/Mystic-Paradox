@@ -9,6 +9,7 @@
 import { ApplyHostingPatch, GetInviteState, HeartbeatUpdate } from "../realmRules";
 import {
     RealmBan,
+    RealmCuration,
     RealmHostingPatch,
     RealmInviteRecord,
     RealmJoinPolicy,
@@ -63,12 +64,36 @@ export class InMemoryRealmsRepository implements RealmsRepository {
             .map(Copy);
     }
 
-    async listListed(limit: number, offset: number): Promise<RealmRecord[]> {
+    async listListed(limit: number, offset: number, options: { includeHidden?: boolean } = {}): Promise<RealmRecord[]> {
+        const featured = (realm: RealmRecord) => (realm.curation?.featured === true ? 1 : 0);
         return [...this.realms.values()]
-            .filter((realm) => realm.listed)
-            .sort((a, b) => (b.onlineUntil ?? "").localeCompare(a.onlineUntil ?? "") || a.name.localeCompare(b.name))
+            .filter((realm) => realm.listed && (options.includeHidden === true || realm.curation?.hidden !== true))
+            .sort((a, b) => featured(b) - featured(a) || (b.onlineUntil ?? "").localeCompare(a.onlineUntil ?? "") || a.name.localeCompare(b.name))
             .slice(offset, offset + limit)
             .map(Copy);
+    }
+
+    async accrueHosted(realmId: string, addSeconds: number, atIso: string): Promise<void> {
+        const realm = this.realms.get(realmId);
+        if (realm === undefined) return;
+        realm.hostedSeconds = (realm.hostedSeconds ?? 0) + addSeconds;
+        realm.hostedAccruedAt = atIso;
+    }
+
+    async listTopHosted(limit: number): Promise<RealmRecord[]> {
+        return [...this.realms.values()]
+            .filter((realm) => (realm.hostedSeconds ?? 0) > 0)
+            .sort((a, b) => (b.hostedSeconds ?? 0) - (a.hostedSeconds ?? 0) || a.name.localeCompare(b.name))
+            .slice(0, limit)
+            .map(Copy);
+    }
+
+    async setCuration(realmId: string, curation: RealmCuration | null): Promise<boolean> {
+        const realm = this.realms.get(realmId);
+        if (realm === undefined) return false;
+        if (curation === null) delete realm.curation;
+        else realm.curation = { ...curation };
+        return true;
     }
 
     async insertRealm(realm: RealmRecord): Promise<InsertRealmResult> {
@@ -109,6 +134,16 @@ export class InMemoryRealmsRepository implements RealmsRepository {
         if (settings.joinPolicy !== undefined) realm.joinPolicy = settings.joinPolicy;
         if (settings.listed !== undefined) realm.listed = settings.listed;
         return true;
+    }
+
+    async renameRealm(realmId: string, hostAccountId: string, name: string): Promise<"RENAMED" | "NAME_TAKEN" | "NOT_FOUND"> {
+        const realm = this.realms.get(realmId);
+        if (realm === undefined || realm.hostAccountId !== hostAccountId) return "NOT_FOUND";
+        for (const other of this.realms.values()) {
+            if (other.realmId !== realmId && other.name === name) return "NAME_TAKEN";
+        }
+        realm.name = name;
+        return "RENAMED";
     }
 
     async recordHeartbeat(realmId: string, hostAccountId: string, update: HeartbeatUpdate): Promise<boolean> {

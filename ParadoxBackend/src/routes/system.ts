@@ -13,17 +13,27 @@ import { Router } from "express";
 import { logger } from "../logger";
 import { HasParadoxBackendAuth } from "../middleware/HasParadoxBackendAuth";
 import { loadGameData } from "../gameData/loader";
-import { GauntletConfigPayload, GauntletGuildRewardsPayload, GauntletLeaderboardPayload, GauntletProgressionPayload } from "../gauntletPayloads";
+import { GauntletConfigPayload, GauntletGuildRewardsPayload, GauntletLeaderboardPayload, GauntletProgressionPayload,
+    GauntletSeasonConfigPayload } from "../gauntletPayloads";
+import { ClaimGauntletGuildRewards, GauntletGuildRewardLevel, GauntletLeaderboard, GauntletLevelAccess, GauntletRecordNow, GauntletSeasonNow,
+    GuildLevelNow, ProcessGauntletRunReport, SettleGauntletWallet } from "../controllers/gauntlet";
+import { GauntletProgressionAnswer } from "../gauntlet/gauntletProgress";
+import { ProcessTrialsRunReport, TrialsAllAnswer, TrialsGroupBoardAnswer, TrialsGroupEntryAnswer, TrialsSoloBoardAnswer,
+    TrialsSoloEntryAnswer } from "../controllers/trials";
+import { GauntletModeOf } from "../matchmakingHuntPolicy";
 const progressionconfig = loadGameData<any>("progression_config.json");
 import { GetEscalationProgress, SaveEscalationProgress } from "../controllers/escalationProgress";
 import { GetEntitlementsForUser } from "../controllers/entitlements";
-import { ACTIVE_HUNTPASS_PROGRESSION_ID } from "../controllers/progression";
-import { MonitorBountyLoad, MonitorBountySave, MonitorCooldownLoad, MonitorCooldownSave, MonitorSourceOf } from "../diagnostics/economyMonitor";
+import { GetHuntPassRewardRestore, GetServerEntitlementGrants, HuntPassRewardPathFromGameData, JudgeServerEntitlementGrant, LogServerEntitlementGrant,
+	RewardEntitlementRulesFromGameData } from "../controllers/serverEntitlementGrants";
+import { IsValidEntitlementName } from "../persistence/contracts/EntitlementRepository";
+import { ACTIVE_HUNTPASS_PROGRESSION_ID, IsHostRuntimeAuth, RefuseUnauthorizedHostWrite, TagHostWrite } from "../controllers/progression";
+import { MonitorBountyDeleteRaw, MonitorBountyLoad, MonitorBountySave, MonitorCooldownLoad, MonitorCooldownSave, MonitorSourceOf } from "../diagnostics/economyMonitor";
 import { CooldownSaveValidationError, IsAuthorizedCooldownReader, IsAuthorizedCooldownWriter, IsHostCooldownWriter } from "../cooldownState";
 import { GetCooldownState, SaveCooldowns, StartCooldownHandlers } from "../controllers/cooldowns";
-import { BountyGroupCounts, BountySaveValidationError, BountyStatePayload, HostBountyWriteSummary, IsAuthorizedBountyReader, IsAuthorizedBountyWriter, IsHostBountyWriter, MergeHostBountyState, NewlyClaimedBountyIds } from "../bountyState";
+import { BountyDeleteIds, BountyGroupCounts, BountySaveValidationError, BountyStatePayload, HostBountyDeleteSummary, HostBountyWriteSummary, IsAuthorizedBountyReader, IsAuthorizedBountyWriter, IsHostBountyWriter, MergeHostBountyState, NewlyClaimedBountyIds } from "../bountyState";
 import { RecordChallengeClaimsActivity } from "../activity/activityMonitor";
-import { GetBountyState, SaveBountyState } from "../controllers/bounty";
+import { DeleteBountyInstances, GetBountyState, SaveBountyState } from "../controllers/bounty";
 import { EscalationSeasonProgressUpdate, EscalationTuning, GetEscalationTuning, IsAuthorizedEscalationReader, IsAuthorizedEscalationWriter, IsHostEscalationSeasonAllowed, IsHostEscalationWriter, MergeHostEscalationProgress, RecordToEscalationPayload } from "../escalationProgress";
 import { GetRepositories } from "../persistence";
 import { GetP2PExtension } from "../extensions/p2p";
@@ -120,42 +130,53 @@ systemRouter.post("/profile/update", HasParadoxBackendAuth, (req, res) => {
 
 // [2026-07-21] Trials results/summary page. leaderboards-prod.steelyard.ca/trials/leaderboards/* were
 // unstubbed -> 404, so the post-trial "TRIAL RESULTS" page could not load its leaderboard sections.
-// We have no leaderboard backend (trial run times are not persisted), so return a well-formed, EMPTY
-// leaderboard in the documented shape ({ code, message, payload }) — this stops the 404 and lets the
-// results page render cleanly. Populating actual times/ranks would require persisting per-run results
-// reported by the game server (future leaderboard service). Shapes per DauntlessEndpointDocumentation.
-systemRouter.post("/trials/leaderboards/all", HasParadoxBackendAuth, (req, res) => {
-	const body = (req.body ?? {}) as { difficulty?: number; page?: number; page_size?: number; trial_id?: string };
-	const difficulty = body.difficulty ?? 1;
-	logger.info(`Trials leaderboard all (stubbed empty) trial_id=${body.trial_id ?? ""} difficulty=${difficulty}`);
-
-	res.status(200).json({
-		code: null,
-		message: "OK",
-		payload: {
-			difficulty,
-			guild: {},
-			page: body.page ?? 0,
-			page_size: body.page_size ?? 100,
-			trial_id: body.trial_id ?? "",
-			world: {
-				group: { difficulty, entries: [] },
-				solo: { all: { difficulty, entries: [] } }
-			}
-		}
+// Shapes per the original service's endpoints.
+// [2026-10-23] The boards are real now (controllers/trials.ts): the hunt server's won-trial report (POST /trials/leaderboards, the game's
+// SubmitLeaderboardsInfo) is stored per player and run, and /all (world and the asker's guild), /solo, /group and the player's own best
+// runs (/solo/individual, /group/individual) are ranked from it, fastest first, for the week's trial the request names.
+systemRouter.post(/^\/trials\/leaderboards\/?$/i, HasParadoxBackendAuth, async (req: any, res) => {
+	const Answer = await ProcessTrialsRunReport(req.body, {
+		isHost: IsHostRuntimeAuth(req.AuthData),
+		isGameserver: req.AuthData?.IsGameserver === true,
+		session: async () => GetP2PExtension().hostWrites.session?.(req),
+		authorize: (player) => RefuseUnauthorizedHostWrite(req, "TRIALS", player),
+		tag: (player, summary) => TagHostWrite(req, "TRIALS", player, summary)
 	});
+	res.status(Answer.status).json(Answer.body);
 });
 
-systemRouter.post("/trials/leaderboards/solo/individual", HasParadoxBackendAuth, (req, res) => {
-	// Client fetches the player's own recorded run to display between runs. We do not persist runs yet,
-	// so respond OK with an empty payload (no personal best on record) rather than 404.
-	logger.info("Trials leaderboard solo/individual (stubbed - no persisted run)");
+systemRouter.post("/trials/leaderboards/all", HasParadoxBackendAuth, async (req: any, res) => {
+	const Answer = await TrialsAllAnswer(req.body, req.AuthData?.userId);
+	res.status(Answer.status).json(Answer.body);
+});
 
-	res.status(200).json({
-		code: null,
-		message: "OK",
-		payload: {}
-	});
+systemRouter.post("/trials/leaderboards/solo/individual", HasParadoxBackendAuth, async (req: any, res) => {
+	const Answer = await TrialsSoloEntryAnswer(req.body, req.AuthData?.userId);
+	res.status(Answer.status).json(Answer.body);
+});
+
+// [2026-10-23] The 1.14.7 client also asks for the solo board and the group run (23 and 2 "Unstubbed route" 404s in a day).
+systemRouter.post("/trials/leaderboards/solo", HasParadoxBackendAuth, async (req: any, res) => {
+	const Answer = await TrialsSoloBoardAnswer(req.body);
+	res.status(Answer.status).json(Answer.body);
+});
+
+systemRouter.post("/trials/leaderboards/group", HasParadoxBackendAuth, async (req: any, res) => {
+	const Answer = await TrialsGroupBoardAnswer(req.body);
+	res.status(Answer.status).json(Answer.body);
+});
+
+systemRouter.post("/trials/leaderboards/group/individual", HasParadoxBackendAuth, async (req: any, res) => {
+	const Answer = await TrialsGroupEntryAnswer(req.body, req.AuthData?.userId);
+	res.status(Answer.status).json(Answer.body);
+});
+
+// [2026-10-23] profanity-filter-prod /check (the original took no auth): the
+// game rates a chat line before it shows it (141 "Unstubbed route" 404s in a day). The line is answered as clean and unchanged, which is
+// what the 404 already let through; no filtering is done here.
+systemRouter.post("/check", (req, res) => {
+	const text = typeof req.body?.string === "string" ? (req.body.string as string).slice(0, 4096) : "";
+	res.status(200).json({ rating: 0, sanitized: text, string: text });
 });
 
 systemRouter.get("/vivox/login", HasParadoxBackendAuth, (req, res) => {
@@ -196,6 +217,8 @@ systemRouter.get("/motd/trigger", HasParadoxBackendAuth, (req, res) => {
 //    stay server-side.
 systemRouter.get("/entitlementsv2", HasParadoxBackendAuth, async (req: any, res) => {
 	const UserId = req.AuthData?.userId ?? "INVALID";
+	// [2026-10-29] Hunt Pass reward entitlements lost to the old grant stub come back first (controllers/serverEntitlementGrants.ts).
+	if (UserId !== "INVALID") await GetHuntPassRewardRestore().restore(UserId, HuntPassRewardPathFromGameData(ACTIVE_HUNTPASS_PROGRESSION_ID), Date.now());
 	const Entitlements = await GetEntitlementsForUser(UserId);
 
 	logger.debug(`Entitlements for ${UserId}: ${Entitlements.length}`);
@@ -204,15 +227,50 @@ systemRouter.get("/entitlementsv2", HasParadoxBackendAuth, async (req: any, res)
 	res.json({ entitlements: Entitlements });
 });
 
-systemRouter.post("/entitlementv2/:userId", HasParadoxBackendAuth, (req, res) => {
-	logger.debug("Entitlements (stubbed)");
-
-	res.status(200);
-	res.json({
-		code: null,
-		message: "OK",
-		payload: []
-	});
+// [2026-10-29] A game server's entitlement grant for one of its players (controllers/serverEntitlementGrants.ts): a reward's entitlement,
+// such as a Hunt Pass level's cosmetic or the timed Escalation XP boost. Until now a stub that stored nothing, so those rewards were lost.
+// A realm server may grant only for a player of its session (the host-write checks, kind ENTITLEMENT) and only what a reward row grants;
+// a player may not grant to itself. The server reads only that the reply is valid; the answer stays the stub's.
+systemRouter.post("/entitlementv2/:userId", HasParadoxBackendAuth, async (req: any, res) => {
+	const UserId = String(req.params.userId);
+	const AuthData = req.AuthData;
+	const IsHostWrite = IsHostRuntimeAuth(AuthData) && AuthData?.IsGameserver !== true;
+	const Actor = IsHostWrite ? `host:${AuthData?.p2pSessionId ?? "-"}` : AuthData?.IsGameserver === true ? "gameserver" : `player:${AuthData?.userId ?? "-"}`;
+	if (!IsHostWrite && AuthData?.IsGameserver !== true) {
+		logger.warn(`[ServerEntitlement] refused a grant from a player actor=${Actor} target=${UserId}`);
+		res.status(403).json({ code: "ENTITLEMENT_GRANT_DENIED", message: "Only a game server grants entitlements.", payload: null });
+		return;
+	}
+	if (IsHostWrite) {
+		const Denied = await RefuseUnauthorizedHostWrite(req, "ENTITLEMENT", UserId);
+		if (Denied !== undefined) {
+			res.status(Denied.status).json(Denied.body);
+			return;
+		}
+	}
+	const Judged = JudgeServerEntitlementGrant(req.body, RewardEntitlementRulesFromGameData());
+	if (!Judged.ok) {
+		const Named = IsValidEntitlementName(req.body?.entitlement) ? req.body.entitlement : "<invalid>";
+		LogServerEntitlementGrant(UserId, Named, Number(req.body?.duration ?? 0) || 0, Judged.reason, Actor);
+		// [2026-11-01] A refused grant is answered OK with nothing stored (the old stub's answer). A quest whose reward carries an
+		// entitlement that no reward row lists (the first quest's ent_daily_ssk01_plat, 48 h) treats a refusal as an unfinished quest:
+		// it retried every few seconds, paying its Rams each time, and never completed. Only a malformed body is still refused.
+		if (Judged.reason === "bad_body") {
+			res.status(403).json({ code: "ENTITLEMENT_NOT_GRANTABLE", message: "This entitlement is not a reward a server may grant.", payload: null });
+			return;
+		}
+		res.status(200).json({ code: null, message: "OK", payload: [] });
+		return;
+	}
+	try {
+		const Outcome = await GetServerEntitlementGrants().grant(UserId, Judged.name, Judged.duration, Date.now());
+		LogServerEntitlementGrant(UserId, Judged.name, Judged.duration, Outcome, Actor);
+		if (IsHostWrite) await TagHostWrite(req, "ENTITLEMENT", UserId, { entitlement: Judged.name, duration: Judged.duration, outcome: Outcome });
+		res.status(200).json({ code: null, message: "OK", payload: [] });
+	} catch (error) {
+		logger.error(`[ServerEntitlement] grant failed user=${UserId} entitlement=${Judged.name}: ${error instanceof Error ? error.message : String(error)}`);
+		res.status(500).json({ code: "ENTITLEMENT_GRANT_FAILED", message: "The entitlement could not be granted.", payload: null });
+	}
 });
 
 systemRouter.get(["/playertreatments", "/playertreatments/", "/playertreatments/:userId"], HasParadoxBackendAuth, (req, res) => {
@@ -518,7 +576,10 @@ systemRouter.get("/config", HasParadoxBackendAuth, (req: any, res, next) => {
     // is the oracle: any change in its message tells us whether this endpoint is the one it wants.
     // [2026-10-16] The shape OnGetSeasonDataComplete parses: {gauntlet_id, start_at, end_at} (gauntletPayloads.ts). The probe's
     // Escalation fields were never read, and without the dates the season had ended in year 1. GAUNTLET_CONFIG_PROBE=0 still serves {}.
-    const ProbePayload = (process.env.GAUNTLET_CONFIG_PROBE ?? "1") === "1" ? GauntletConfigPayload(Date.now()) : {};
+    // [2026-10-18] With Gauntlet on (or on for testers) the running season (gauntlet/gauntletSeason.ts); otherwise the stub season.
+    const Season = GauntletModeOf() !== "off" ? GauntletSeasonNow() : undefined;
+    const ProbePayload = Season !== undefined ? GauntletSeasonConfigPayload(Season)
+        : (process.env.GAUNTLET_CONFIG_PROBE ?? "1") === "1" ? GauntletConfigPayload(Date.now()) : {};
     res.status(200);
     res.json({
         code: null,
@@ -542,7 +603,7 @@ systemRouter.get("/config", HasParadoxBackendAuth, (req: any, res, next) => {
 // copy. These stubs return the same envelope every other Phoenix stub uses; the client's own
 // parser log is the oracle for refining the payloads. Every handler passes through with next()
 // for any other origin host, so no existing route is shadowed.
-const GauntletEnvelope = (payload: Record<string, unknown> | number | unknown[]) => ({
+const GauntletEnvelope = (payload: Record<string, unknown> | number | unknown[] | object) => ({
     code: null,
     message: "OK",
     payload
@@ -556,10 +617,34 @@ function IsGauntletOrigin(req: any): boolean {
 // named ":season" parameters never match (Express params are non-empty). Regex routes are used so
 // the empty segment is accepted - that is the whole reason the first attempt still 404'd. They are case-insensitive
 // ("i") like Express's string routes, so an upper-case path still meets HasParadoxBackendAuth here.
-systemRouter.get(/^\/progression\/([^/]*)\/([^/]+)$/i, HasParadoxBackendAuth, (req: any, res, next) => {
+systemRouter.get(/^\/progression\/([^/]*)\/([^/]+)$/i, HasParadoxBackendAuth, async (req: any, res, next) => {
     if (!IsGauntletOrigin(req)) { next(); return; }
-    logger.info(`Gauntlet progression requested season='${req.params[0]}' user='${req.params[1]}' (1.14.7 stub)`);
-    res.status(200).json(GauntletEnvelope(GauntletProgressionPayload(String(req.params[0] ?? ""))));
+    const First = String(req.params[0] ?? "");
+    const Second = String(req.params[1] ?? "");
+    // [2026-10-18] Level access: GET /progression/level_access/<season>?account_id=<id>[&account_id=...] (one per party member), asked by
+    // the client itself. The party's access (its lowest member's); 0 without a season or when Gauntlet is off for a member.
+    if (First.toLowerCase() === "level_access") {
+        const Raw = req.query?.account_id;
+        const Accounts = [...new Set((Array.isArray(Raw) ? Raw : Raw === undefined ? [] : [Raw]).map(String)
+            .filter((id: string) => id.length > 0 && id.length <= 64))];
+        const Caller = req.AuthData?.userId;
+        const Trusted = req.AuthData?.IsGameserver === true || IsHostRuntimeAuth(req.AuthData);
+        const Access = Accounts.length > 0 && (Trusted || (typeof Caller === "string" && Accounts.includes(Caller)))
+            ? await GauntletLevelAccess(Second, Accounts) : 0;
+        logger.info(`Gauntlet level access season='${Second}' accounts=${Accounts.length} -> ${Access}`);
+        res.status(200).json(GauntletEnvelope(Access));
+        return;
+    }
+    // [2026-10-18] One player's progression in the running season; also settles their faded Crests after a season.
+    const Season = GauntletModeOf() !== "off" ? GauntletSeasonNow() : undefined;
+    if (Season !== undefined && First === Season.gauntletId && Second !== "INVALID") {
+        await SettleGauntletWallet(Second);
+        const Record = await GauntletRecordNow(Second);
+        res.status(200).json(GauntletEnvelope(GauntletProgressionAnswer(Record, await GuildLevelNow(Second))));
+        return;
+    }
+    logger.info(`Gauntlet progression requested season='${First}' user='${Second}' (stub)`);
+    res.status(200).json(GauntletEnvelope(GauntletProgressionPayload(First)));
 });
 
 systemRouter.get(/^\/rewards\/personal\/([^/]*)\/([^/]+)$/i, HasParadoxBackendAuth, (req: any, res, next) => {
@@ -568,18 +653,65 @@ systemRouter.get(/^\/rewards\/personal\/([^/]*)\/([^/]+)$/i, HasParadoxBackendAu
     res.status(200).json(GauntletEnvelope({}));
 });
 
-systemRouter.get(/^\/rewards\/guild\/([^/]*)\/([^/]+)$/i, HasParadoxBackendAuth, (req: any, res, next) => {
+systemRouter.get(/^\/rewards\/guild\/([^/]*)\/([^/]+)$/i, HasParadoxBackendAuth, async (req: any, res, next) => {
     if (!IsGauntletOrigin(req)) { next(); return; }
+    // [2026-11-07] The guild reward level: the highest guild milestone whose Crest this player claimed (controllers/gauntlet.ts).
+    if (GauntletModeOf() !== "off" && GauntletSeasonNow() !== undefined) {
+        const Level = await GauntletGuildRewardLevel(String(req.params[0] ?? ""), String(req.params[1] ?? ""));
+        logger.info(`Gauntlet guild reward level season='${req.params[0]}' user='${req.params[1]}' -> ${Level}`);
+        res.status(200).json(GauntletEnvelope(Level));
+        return;
+    }
     logger.info(`Gauntlet guild rewards requested season='${req.params[0]}' user='${req.params[1]}' (1.14.7 stub)`);
     res.status(200).json(GauntletEnvelope(GauntletGuildRewardsPayload()));
 });
 
 // NOTE: Express 5 (path-to-regexp v6+) rejects a bare "*" route; use an explicit regex so this
 // keeps working regardless of the path that follows.
-systemRouter.get(/^\/leaderboard\/get_leaderboard\//i, HasParadoxBackendAuth, (req: any, res, next) => {
+systemRouter.get(/^\/leaderboard\/get_leaderboard\/?([^/]*)/i, HasParadoxBackendAuth, async (req: any, res, next) => {
     if (!IsGauntletOrigin(req)) { next(); return; }
-    logger.info(`Gauntlet leaderboard requested (1.14.7 stub)`);
+    // [2026-11-07] Per guild (the original board): each guild with its best member's level and time left (controllers/gauntlet.ts).
+    if (GauntletModeOf() !== "off" && GauntletSeasonNow() !== undefined) {
+        const Board = await GauntletLeaderboard(String(req.params[0] ?? ""));
+        logger.info(`Gauntlet leaderboard season='${String(req.params[0] ?? "")}' -> ${Board.length} entries`);
+        res.status(200).json(GauntletEnvelope(Board));
+        return;
+    }
+    logger.info(`Gauntlet leaderboard requested (stub)`);
     res.status(200).json(GauntletEnvelope(GauntletLeaderboardPayload()));
+});
+
+// [2026-10-18] The hunt server's level-completed report (GauntletEndedLevelEndpoint = PUT /process_run in the game's config): the game's
+// FGauntletLevelSuccessData (season id, the session's players, the level, the time left, extra data with a session id). Its JSON keys are
+// not decoded yet, so the known candidates are all read and every report is logged with its keys. A realm host may report only its
+// own Gauntlet hunt's approved level for players of that hunt (a GAUNTLET host write per player, tagged); a gameserver key is trusted
+// like a dedicated server. Each session counts once per player.
+systemRouter.put(/^\/process_run\/?$/i, HasParadoxBackendAuth, async (req: any, res, next) => {
+    if (!IsGauntletOrigin(req)) { next(); return; }
+    const Answer = await ProcessGauntletRunReport(req.body, {
+        isHost: IsHostRuntimeAuth(req.AuthData),
+        isGameserver: req.AuthData?.IsGameserver === true,
+        session: async () => GetP2PExtension().hostWrites.session?.(req),
+        authorize: (player) => RefuseUnauthorizedHostWrite(req, "GAUNTLET", player),
+        tag: (player, summary) => TagHostWrite(req, "GAUNTLET", player, summary)
+    });
+    res.status(Answer.status).json(Answer.body);
+});
+
+// [2026-11-07] The Research Lab's "Claim rewards" (GauntletGrantGuildRewardsEndpoint = POST /rewards/guild {account_id, gauntlet_id}): one
+// Crest per unclaimed guild milestone (controllers/gauntlet.ts), answered as the list of rewards paid now. Only for the caller's own
+// account (a body naming another account is refused); the guild Crests of a player in no guild are none.
+systemRouter.post(/^\/rewards\/guild\/?$/i, HasParadoxBackendAuth, async (req: any, res, next) => {
+    if (!IsGauntletOrigin(req)) { next(); return; }
+    const Caller = typeof req.AuthData?.userId === "string" ? req.AuthData.userId : "";
+    const Named = typeof req.body?.account_id === "string" ? req.body.account_id : Caller;
+    const SeasonId = typeof req.body?.gauntlet_id === "string" ? req.body.gauntlet_id : "";
+    if (Caller === "" || Named !== Caller || GauntletModeOf() === "off") {
+        logger.info(`[Gauntlet] guild rewards claim refused caller=${Caller || "-"} named=${Named || "-"} -> nothing paid`);
+        res.status(200).json(GauntletEnvelope([]));
+        return;
+    }
+    res.status(200).json(GauntletEnvelope(await ClaimGauntletGuildRewards(Caller, SeasonId)));
 });
 
 systemRouter.get("/huntpass/:userId", HasParadoxBackendAuth, (req: any, res) => {
@@ -802,7 +934,9 @@ systemRouter.post("/bounty/:userId", HasParadoxBackendAuth, async (req: any, res
 		MonitorBountySave(UserId, MonitorSourceOf(req.AuthData), req.body,
 			`stored ${summary.mode}${summary.group ? `:${summary.group}` : ""} incoming=${summary.incoming} removed=${summary.removed}`
 			+ ` -> ${JSON.stringify(BountyGroupCounts(record))} version=${record.updateVersion}`
-			+ (summary.host ? ` host: keptClaimedWeekly=${summary.host.keptClaimedWeekly} ignoredWeekly=${summary.host.ignoredWeekly} clampedProgress=${summary.host.clampedProgress}` : ""));
+			+ (summary.host ? ` host: keptClaimedWeekly=${summary.host.keptClaimedWeekly} ignoredWeekly=${summary.host.ignoredWeekly} clampedProgress=${summary.host.clampedProgress}` : "")
+			// [2026-10-22] why the sampled ignored entries were refused, with their stamps (bountyState.ts PlanHostBountySave)
+			+ (summary.host?.ignoredWeeklyNotes?.length ? ` ignored=[${summary.host.ignoredWeeklyNotes.join("; ")}]` : ""));
 		if (IsHostWrite) await GetP2PExtension().hostWrites.record(req, { kind: "BOUNTY", targetUserId: UserId, summary: HostBountyWriteSummary(summary, record) });
 		// The same envelope as the GET (the full merged state), as the live service answered a save.
 		res.status(200).json({ code: null, message: "OK", payload });
@@ -817,18 +951,19 @@ systemRouter.post("/bounty/:userId", HasParadoxBackendAuth, async (req: any, res
 	}
 });
 
-// [2026-10-15] POST /bounty/delete/:userId (progression-prod). In the 1.14.7 binary this is UBountyComponent::ResetBounties'
-// DeleteBountiesEndpoint: a POST with the account id in the path and no body, sent when the game resets the player's bounties
-// ("resetting N bounties for player"). Whether a reset should wipe the stored bounty state is an owner decision: that state also
-// holds the claim records that stop a season challenge being paid twice (controllers/challengeRewards.ts), so until the decision is
-// made this changes nothing and answers the usual envelope. The auth and target checks are the bounty save's (a gameserver, or a
-// host whose hostWrites hook allows BOUNTY for this player). The next save merges as before (an empty list never deletes anything,
-// src/bountyState.ts).
+// [2026-10-15] POST /bounty/delete/:userId (progression-prod): the 1.14.7 DeleteBountiesEndpoint, body { bounty_ids: [...] }.
+// [2026-10-17] It is how the game CLAIMS a drafted bounty (UBountyComponent::ServerClaimBounty_Implementation with
+// delete_claimed_bounties set, the base config's default; OnClaimBountyComplete pays the rewards on any 2xx answer), and how its
+// reset removes bounties while it initialises them. Until now it changed nothing, so a claimed bounty stayed stored complete and
+// unclaimed and was paid again on every later load. The named instances are now marked deleted (src/bountyState.ts, "Deletes"):
+// never served again and never revived by a later save; the claim records on them are kept, so a season challenge still cannot
+// be paid twice (controllers/challengeRewards.ts). The answer stays the usual envelope with a 200, whatever was changed. The auth
+// and target checks are the bounty save's (a gameserver, or a host whose hostWrites hook allows BOUNTY for this player).
 systemRouter.post("/bounty/delete/:userId", HasParadoxBackendAuth, async (req: any, res) => {
 	const UserId = String(req.params.userId);
 	const IsHostWrite = !IsAuthorizedBountyWriter(req.AuthData) && IsHostBountyWriter(req.AuthData);
 	if (!IsAuthorizedBountyWriter(req.AuthData) && !IsHostWrite) {
-		logger.warn("Rejected bounty reset without gameserver authority");
+		logger.warn("Rejected bounty delete without gameserver authority");
 		res.status(403).send();
 		return;
 	}
@@ -839,7 +974,22 @@ systemRouter.post("/bounty/delete/:userId", HasParadoxBackendAuth, async (req: a
 			return;
 		}
 	}
-	logger.info(`Bounty reset request acknowledged, nothing changed (source=${MonitorSourceOf(req.AuthData)})`);
+	const Source = MonitorSourceOf(req.AuthData);
+	MonitorBountyDeleteRaw(UserId, Source, req.headers?.["content-type"], req.body);
+	const { ids: Ids, recognized: Recognized } = BountyDeleteIds(req.body);
+	if (!BOUNTY_PERSISTENCE || UserId === BOUNTY_NO_PLAYER || Ids.length === 0) {
+		const Why = !BOUNTY_PERSISTENCE ? "persistence off" : UserId === BOUNTY_NO_PLAYER ? "no-player sentinel" : Recognized ? "no bounty ids" : "no bounty_ids list";
+		logger.info(`Bounty delete request acknowledged, nothing changed (${Why}, source=${Source})`);
+		res.status(200).json({ code: null, message: "OK", payload: {} });
+		return;
+	}
+
+	const Result = await DeleteBountyInstances(UserId, Ids);
+	logger.info(`Bounty delete (source=${Source}): deleted=${JSON.stringify(Result.deleted)} already=${JSON.stringify(Result.alreadyDeleted)}`
+		+ ` unknown=${JSON.stringify(Result.unknown)}${Result.record ? ` -> ${JSON.stringify(BountyGroupCounts(Result.record))} version=${Result.record.updateVersion}` : ""}`);
+	if (IsHostWrite && Result.deleted.length > 0) {
+		await GetP2PExtension().hostWrites.record(req, { kind: "BOUNTY", targetUserId: UserId, summary: HostBountyDeleteSummary(Result) });
+	}
 	res.status(200).json({ code: null, message: "OK", payload: {} });
 });
 

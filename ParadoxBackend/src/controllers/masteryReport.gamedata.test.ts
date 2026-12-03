@@ -12,9 +12,12 @@ import { gameDataPath, tryLoadGameData } from "../gameData/loader";
 import fs from "node:fs";
 import {
     BuildMasteryObjectiveCheck,
+    BuildMasteryXpBarCheck,
     HostMasteryLimits,
     IsMasteryObjectiveIdShape,
+    IsMasteryXpBarIdShape,
     MasteryCardTrackFor,
+    MasteryXpBarCheck,
     PlanMasteryReport
 } from "./masteryReport";
 
@@ -55,6 +58,18 @@ test("the real objective list is exact: real ids pass, invented ones fail even w
 test("the grammar fallback accepts every id of the real list, so a missing file never refuses a real objective", { skip: !HAVE_FILE }, () => {
     const Refused = Ids.filter((Id) => !IsMasteryObjectiveIdShape(Id));
     assert.deepEqual(Refused, []);
+});
+
+test("the cards name 502 XP bars, the live prestige bar among them, and the suffix fallback names exactly those", { skip: !HAVE_FILE }, () => {
+    const Check = BuildMasteryXpBarCheck(Data);
+    assert.ok(Check !== undefined);
+    const Bars = Ids.filter((Id) => Check(Id));
+    assert.equal(Bars.length, 502);
+    assert.equal(Check("MasteryObjective_Weapon_Axe_Mantis_PrestigeXP"), true);
+    assert.equal(Check("MasteryObjective_Weapon_DP_Trials_Exotic_XP_Prestige"), true);
+    assert.deepEqual(Ids.filter((Id) => Check(Id) !== IsMasteryXpBarIdShape(Id)), []);
+    assert.equal(MasteryXpBarCheck()("MasteryObjective_Weapon_Axe_Mantis_PrestigeXP"), true);           // the loaded default
+    assert.equal(MasteryXpBarCheck()("MasteryObjective_Weapon_Axe_Mantis_Kill"), false);
 });
 
 test("every mastery id of the real list maps to the track its card names (CB included), none is unmapped", { skip: !HAVE_FILE }, () => {

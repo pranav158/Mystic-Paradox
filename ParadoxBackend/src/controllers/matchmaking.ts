@@ -14,7 +14,10 @@ import { logger } from "../logger";
 import { GetRequestId, REQUEST_ID_HEADER } from "../observability/requestContext";
 import crypto from "node:crypto";
 import { CandidateLeaveOutcome, GetP2PExtension } from "../extensions/p2p";
-import { GAUNTLET_DISABLED_REASON, RefusesGauntletRequest } from "../matchmakingHuntPolicy";
+import { GAUNTLET_DISABLED_REASON, IsGauntletHuntId, RefusesGauntletRequest } from "../matchmakingHuntPolicy";
+import { CheckGauntletJoin } from "./gauntlet";
+import { EveryoneHasStaffAccess, IsStaffOnlyHunt, STAFF_ONLY_HUNT_REASON } from "../staffOnlyContent";
+import { GetRepositories } from "../persistence";
 import { GetPartyForPlayer } from "./party";
 import { DedicatedServersConfigured } from "../config/dedicatedServers";
 
@@ -58,7 +61,10 @@ export type MatchmakingResult = {
     // [2026-10-14 realms S2] A realm's Ramsgate or Training hub on a member's PC (the P2P module's candidate). SourceSessionId is
     // the hub session the candidate's status is read from (GameSessionId is the hub's stable chat room id, not a session id).
     Source?: "REALM_HUB",
-    SourceSessionId?: string
+    SourceSessionId?: string,
+    // [2026-10-23] A party's player-hosted hunt (the P2P module's party instance): its game mode, SHARED for a Hunting Ground and
+    // ISLAND for a hunt that ends on a results screen (Escalation, Gauntlet, Trials, event and quest maps). POST /party reads it.
+    GameMode?: string
 };
 
 let MatchmakingQueueMap: Map<string, MatchmakingQueueData> = new Map<string, MatchmakingQueueData>(); // Key is HuntID
@@ -573,7 +579,7 @@ export async function CancelMatchmakingForLeave(PlayerId: string, partyOf: Leave
     return { outcome: "canceled", state: State, candidateId: CandidateId };
 }
 
-export async function HandlePlayerMatchmaking(GameMode: string, GameArgs: string, HuntId: string, PlayerId: string, PartyId?: string, PartyMembers?: string[], PartyRevision?: number, BuildId?: string){
+export async function HandlePlayerMatchmaking(GameMode: string, GameArgs: string, HuntId: string, PlayerId: string, PartyId?: string, PartyMembers?: string[], PartyRevision?: number, BuildId?: string, GauntletLevel?: unknown, PrivateMatch?: unknown){
     if(MATCHMAKING_MODE === "DISABLED"){
         logger.warn("Matchmaking is disabled, refusing MM!");
 
@@ -583,10 +589,34 @@ export async function HandlePlayerMatchmaking(GameMode: string, GameArgs: string
         const EffectiveHuntId = GetFallbackHuntId(GameMode, GameArgs, HuntId);
         // [2026-10-14] Gauntlet is refused on every route (realm, player-hosted and dedicated) until MYSTICPARADOX_GAUNTLET=on. The
         // cancel reaches the requester's and the party's candidate status like any other refusal.
-        if (RefusesGauntletRequest(EffectiveHuntId)) {
+        // [2026-10-18] Per account (MYSTICPARADOX_GAUNTLET=testers), then the join check of the whole party: a season, this season's
+        // table, every member's Gauntlet_Unlock and the party's level access (controllers/gauntlet.ts). The approved level goes to the
+        // hunt server.
+        // [2026-10-21] Gauntlet is on by default (matchmakingHuntPolicy.ts); only MYSTICPARADOX_GAUNTLET=off or testers refuses here.
+        const GauntletAccounts = PartyMembers ?? [PlayerId];
+        // [2026-11-07] Staff-only hunts (staffOnlyContent.ts) need the staff or admin role for every
+        // player of the party; anyone else's request is cancelled on every route, before a host is chosen.
+        if (IsStaffOnlyHunt(EffectiveHuntId)
+            && !(await EveryoneHasStaffAccess(GauntletAccounts, async (accountId) => (await GetRepositories().launcherAccounts.findByUserId(accountId))?.roles))) {
+            logger.warn({ event: "staff_only_hunt_refused", huntId: EffectiveHuntId, reason: STAFF_ONLY_HUNT_REASON },
+                `[HuntRoute] staff-only hunt ${EffectiveHuntId} refused party=${GauntletAccounts.length} (a member has no staff role)`);
+            return CancelHuntMatchmaking(EffectiveHuntId, GauntletAccounts, STAFF_ONLY_HUNT_REASON);
+        }
+        let ApprovedGauntletLevel: number | undefined;
+        if (RefusesGauntletRequest(EffectiveHuntId, process.env, GauntletAccounts)) {
             logger.warn({ event: "gauntlet_refused", huntId: EffectiveHuntId, reason: GAUNTLET_DISABLED_REASON },
-                `[HuntRoute] Gauntlet hunt ${EffectiveHuntId} refused reason=${GAUNTLET_DISABLED_REASON} (MYSTICPARADOX_GAUNTLET is not on)`);
-            return CancelHuntMatchmaking(EffectiveHuntId, PartyMembers ?? [PlayerId], GAUNTLET_DISABLED_REASON);
+                `[HuntRoute] Gauntlet hunt ${EffectiveHuntId} refused reason=${GAUNTLET_DISABLED_REASON} (MYSTICPARADOX_GAUNTLET is not on for this party)`);
+            return CancelHuntMatchmaking(EffectiveHuntId, GauntletAccounts, GAUNTLET_DISABLED_REASON);
+        }
+        if (IsGauntletHuntId(EffectiveHuntId)) {
+            const Verdict = await CheckGauntletJoin(GauntletLevel, GauntletAccounts);
+            if (!Verdict.ok) {
+                logger.warn({ event: "gauntlet_refused", huntId: EffectiveHuntId, reason: Verdict.reason },
+                    `[HuntRoute] Gauntlet hunt ${EffectiveHuntId} refused reason=${Verdict.reason} level=${String(GauntletLevel)} party=${GauntletAccounts.length}`);
+                return CancelHuntMatchmaking(EffectiveHuntId, GauntletAccounts, Verdict.reason);
+            }
+            ApprovedGauntletLevel = Verdict.gauntletLevel;
+            logger.info(`[HuntRoute] Gauntlet level ${Verdict.level} (${Verdict.gauntletLevel}) approved for ${GauntletAccounts.length} player(s) season=${Verdict.seasonId}`);
         }
         // An optional module may route the hunt itself (for example to a player host).
         const ExtensionRoute = await GetP2PExtension().matchmaking.routeHunt({
@@ -597,6 +627,9 @@ export async function HandlePlayerMatchmaking(GameMode: string, GameArgs: string
             partyMembers: PartyMembers,
             partyRevision: PartyRevision,
             buildId: BuildId,
+            ...(ApprovedGauntletLevel !== undefined ? { gauntletLevel: ApprovedGauntletLevel } : {}),
+            // [2026-11-09 open hunts] The client's public/private choice; only a literal boolean counts.
+            ...(typeof PrivateMatch === "boolean" ? { privateMatch: PrivateMatch } : {}),
             isHub: IsHubDestination(GameMode, EffectiveHuntId),
             setCandidate: (AccountId, Result) => { MatchmakingResultMap.set(AccountId, Result); },
             cancel: CancelHuntMatchmaking

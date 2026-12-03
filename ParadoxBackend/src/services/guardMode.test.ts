@@ -89,7 +89,8 @@ test("startup: one info line with the mode; a warning for an unrecognised value"
     LogGuardModePolicy(ResolveGuardMode({ MYSTICPARADOX_GUARD_MODE: "enforce" }), sink);
     LogGuardModePolicy(ResolveGuardMode({ MYSTICPARADOX_GUARD_MODE: "monitor" }), sink);
     assert.deepEqual(Lines.map((line) => line.level), ["info", "info", "warn", "info"]);
-    assert.match(Lines[0]!.message, /not set \(default observe\): Guard verdicts refuse nothing/);
-    assert.match(Lines[1]!.message, /MYSTICPARADOX_GUARD_MODE=enforce: Guard verdicts refuse as before/);
+    assert.match(Lines[0]!.message, /not set \(default observe\): this does not decide Guard refusals/);
+    assert.match(Lines[0]!.message, /Only the Guard rules set to block-hosting \(the Guard page\) refuse hosting/);
+    assert.match(Lines[1]!.message, /MYSTICPARADOX_GUARD_MODE=enforce: this does not decide Guard refusals/);
     assert.match(Lines[2]!.message, /WARNING: MYSTICPARADOX_GUARD_MODE must be observe or enforce/);
 });

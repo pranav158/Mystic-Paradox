@@ -33,14 +33,23 @@ import { SqliteLauncherAccountRepository } from "./repositories/SqliteLauncherAc
 import { SqliteLauncherGuardRepository } from "./repositories/SqliteLauncherGuardRepository";
 import { SqliteLoadoutRepository } from "./repositories/SqliteLoadoutRepository";
 import { SqlitePartyRepository } from "./repositories/SqlitePartyRepository";
+import { SqliteGuildRepository } from "./repositories/SqliteGuildRepository";
 import { SqlitePlayerJourneyRepository } from "./repositories/SqlitePlayerJourneyRepository";
+import { SqliteTrackedObjectivesRepository } from "./repositories/SqliteTrackedObjectivesRepository";
+import { SqliteSlayerLinkRepository } from "./repositories/SqliteSlayerLinkRepository";
+import { SqliteWeaponTrackerRepository } from "./repositories/SqliteWeaponTrackerRepository";
+import { SqliteTrialsRunRepository } from "./repositories/SqliteTrialsRunRepository";
+import { SqliteTestChannelRepository } from "./repositories/SqliteTestChannelRepository";
+import { SqliteCreatorProgramRepository } from "./repositories/SqliteCreatorProgramRepository";
+import { SqlitePackDeliveryRepository } from "./repositories/SqlitePackDeliveryRepository";
 import { SqliteProgressionGrantRepository } from "./repositories/SqliteProgressionGrantRepository";
 import { SqliteProgressionTrackRepository } from "./repositories/SqliteProgressionTrackRepository";
 import { SqliteRefreshSessionRepository } from "./repositories/SqliteRefreshSessionRepository";
 import {
     SqliteBountyStateRepository,
     SqliteCooldownStateRepository,
-    SqliteEscalationProgressRepository
+    SqliteEscalationProgressRepository,
+    SqliteGauntletProgressRepository
 } from "./repositories/SqliteVersionedStateRepositories";
 import { SqliteWalletRepository } from "./repositories/SqliteWalletRepository";
 
@@ -67,8 +76,16 @@ export function CreateSqliteRepositoryProvider(db: SqliteDatabase): RepositoryPr
         progressionTracks: new SqliteProgressionTrackRepository(db),
         progressionGrants: new SqliteProgressionGrantRepository(db),
         escalationProgress: new SqliteEscalationProgressRepository(db),
+        gauntletProgress: new SqliteGauntletProgressRepository(db),
+        trialsRuns: new SqliteTrialsRunRepository(db),
         bountyStates: new SqliteBountyStateRepository(db),
         cooldownStates: new SqliteCooldownStateRepository(db),
+        trackedObjectives: new SqliteTrackedObjectivesRepository(db),
+        slayerLinks: new SqliteSlayerLinkRepository(db),
+        weaponTrackers: new SqliteWeaponTrackerRepository(db),
+        testChannel: new SqliteTestChannelRepository(db),
+        creatorProgram: new SqliteCreatorProgramRepository(db),
+        packDeliveries: new SqlitePackDeliveryRepository(db),
         economyRollups: new SqliteEconomyRollupRepository(db),
         activity: new SqliteActivityRepository(db),
         launcherAccounts: new SqliteLauncherAccountRepository(db),
@@ -83,6 +100,7 @@ export function CreateSqliteRepositoryProvider(db: SqliteDatabase): RepositoryPr
         admin: new SqliteAdminRepository(db),
         entitlements: new SqliteEntitlementRepository(db),
         parties: new SqlitePartyRepository(db),
+        guilds: new SqliteGuildRepository(db),
         launcherGuard: new SqliteLauncherGuardRepository(db)
     };
 }

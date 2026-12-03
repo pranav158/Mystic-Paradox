@@ -30,6 +30,7 @@ import { launcherUpdatesRouter } from "./routes/launcherUpdates.js";
 import { launcherLogsRouter } from "./routes/launcherLogs.js";
 import { adminLauncherLogsRouter } from "./routes/adminLauncherLogs.js";
 import { adminRouter } from "./routes/admin.js";
+import { PetsRouter } from "./services/pets.js";
 import { sanitizeUrlForLog } from "./security/logRedaction.js";
 import { CreateRequestRateLimiter } from "./security/rateLimit.js";
 import { GetRequestId, RequestContextMiddleware } from "./observability/requestContext.js";
@@ -38,6 +39,7 @@ import { GetPersistenceLifecycle } from "./persistence";
 import { GetServiceReadiness } from "./observability/serviceReadiness";
 import { ReadMetagameServiceRole } from "./config/serviceRole";
 import { AdjustMetric, IncrementMetric, ObserveMetric } from "./observability/metrics";
+import { IsQuietWhenOk } from "./observability/requestLogNoise";
 import { metricsRouter } from "./routes/metrics";
 import { GetP2PExtension } from "./extensions/p2p";
 import { releaseGatesRouter } from "./routes/releaseGates";
@@ -45,6 +47,8 @@ import { ReadAdminApiPolicy } from "./config/adminApi";
 import { MountRealmsModule } from "./realms";
 import { TRUST_PROXY_SETTING } from "./config/proxyTrust";
 import { CaptureAdminRawBody } from "./security/managerOperator";
+import { GauntletTraceMiddleware } from "./observability/gauntletTrace";
+import { TrialsTraceMiddleware } from "./observability/trialsTrace";
 
 // Optional player-hosted hunt module (dedicated-only defaults when it is absent).
 const Extension = GetP2PExtension();
@@ -152,8 +156,6 @@ const RequestLimiter = CreateRequestRateLimiter();
 // [BODY-CAPTURE] Toggle: dump request bodies for progression/store/currency POST paths to learn the client
 // contract (Slayer's Path unlocks, currency spends). OFF by default; enable with env MYSTICPARADOX_BODY_CAPTURE=1
 // (accepts 1/true/on/yes). Kept behind a flag so it can be re-enabled for future contract debugging.
-/** [2026-10-16] The player-host lease and Guard evidence routes (see the request log below). */
-const HIGH_FREQUENCY_HOST_ROUTE = /^\/mystic\/v1\/hunts\/[^/]+\/(lease|event-batches)$/;
 const BODY_CAPTURE_ENABLED = /^(1|true|on|yes)$/i.test(process.env.MYSTICPARADOX_BODY_CAPTURE ?? "");
 
 app.use((req, res, next) => {
@@ -172,7 +174,8 @@ app.use((req, res, next) => {
     const requestLine = `[REQ] requestId=${requestId} ${req.method} ${req.headers.host || "?"}${loggedUrl}${originHost ? ` origin=${originHost}` : ""} gsKey=${gsKey}${Extension.http.requestLogTags(req)} bearer=${authBearer}`;
     // [2026-10-16] A player host renews its lease every ~2 s and sends one Guard evidence batch per event: those two are logged
     // only when refused (both lines then, at the answer), so a failure shows without a line pair per heartbeat and per hit.
-    const quietWhenOk = HIGH_FREQUENCY_HOST_ROUTE.test(req.path);
+    // [2026-11-02] So are the other routes polled every few seconds (observability/requestLogNoise.ts).
+    const quietWhenOk = IsQuietWhenOk(req.method, req.originalUrl);
     if (!quietWhenOk) logger.info(requestLine);
     res.on("finish", () => {
         AdjustMetric("mysticparadox_http_inflight", -1);
@@ -208,6 +211,11 @@ app.use((req, _res, next) => {
     }
     next();
 });
+
+// [2026-10-19] Every Gauntlet host request with its caller and both bodies (observability/gauntletTrace.ts).
+app.use(GauntletTraceMiddleware);
+// [2026-10-23] The same for the leaderboards host: the Trials result submit and the boards (observability/trialsTrace.ts).
+app.use(TrialsTraceMiddleware);
 
 app.get("/", (req, res) => {
     res.status(200).send("ok");
@@ -273,6 +281,8 @@ if (AdminApi.enabled) {
     app.use("/", adminLauncherLogsRouter);
     app.use("/", adminRouter);
 }
+// [2026-10-28] Player pets (services/pets.ts): the city hub reads its players' `!pet` choices.
+app.use("/", PetsRouter());
 // [2026-10-13 realms S2] Paradox realms directory (src/realms), /launcher/v1/realms with its own launcher auth. Mounted only
 // when MYSTICPARADOX_REALMS_MODULE is on|true|1; off by default.
 MountRealmsModule(app);

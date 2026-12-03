@@ -12,6 +12,7 @@ import type { ActivityHuntResult, ActivityRepository } from "../persistence/cont
 import { LogToken } from "../diagnostics/economyLedgerMonitor";
 import {
     ACTIVITY_HUNT_MAX_MS,
+    ACTIVITY_SESSION_GAP_MS,
     ActivityTtlAt,
     AdvancePlaytime,
     ClassifyLauncherBuild,
@@ -23,7 +24,9 @@ import {
     InventoryIncrements,
     IsIgnoredActivitySource,
     MinutesBetween,
-    SafeKey
+    SafeKey,
+    IsStaffGrantSource,
+    KillTokenName,
 } from "./activityRules";
 import type { LauncherBuildReport, LauncherBuildVerdict } from "./activityRules";
 
@@ -58,6 +61,8 @@ interface PendingDaily {
     userId: string;
     day: string;
     increments: Record<string, number>;
+    /** [2026-10-26] The newest game touch counted into this day (epoch ms): the row's lastPlayedAt (the Players page's "Last played"). */
+    lastPlayedAtMs?: number;
 }
 
 const Pending = new Map<string, PendingDaily>();
@@ -66,11 +71,33 @@ const PlaytimeLastTouch = new Map<string, number>();
 // or not the monitor is on: matchmaking asks it whether a party member's game is running (IsGameRecentlyActive), because a game
 // on a realm or player-hosted server holds no XMPP socket, and the release gate counts it as playing (RecentlyActiveAccountIds).
 const GameLastSeen = new Map<string, number>();
+// [2026-11-05] When each account's current online stretch began: its first game touch after a gap longer
+// than ONLINE_STRETCH_GAP_MS (a travel or a game restart is shorter). In memory: after a backend restart it counts from the restart.
+const OnlineSince = new Map<string, number>();
+export const ONLINE_STRETCH_GAP_MS = 10 * 60 * 1000;
+const ProcessStartMs = Date.now();
 const RaisedFlags = new Set<string>();
+
+/**
+ * [2026-10-30] Each account's current play session (the same touches and gap as its
+ * playtime), written as an activity session row at most once a SESSION_WRITE_INTERVAL_MS while it runs and once more after it ends.
+ */
+interface OpenSession {
+    id: string;
+    userId: string;
+    startMs: number;
+    lastMs: number;
+    minutes: number;
+    dirty: boolean;
+    writtenAtMs: number;
+}
+const SESSION_WRITE_INTERVAL_MS = 60 * 1000;
+const Sessions = new Map<string, OpenSession>();
+const EndedSessions: OpenSession[] = [];
 let FlushTimer: ReturnType<typeof setTimeout> | undefined;
 let Flushing: Promise<void> | undefined;
 
-function AddDaily(userId: string, day: string, increments: Record<string, number>): void {
+function AddDaily(userId: string, day: string, increments: Record<string, number>, lastPlayedAtMs?: number): void {
     // The no-player sentinel of the progression and bounty routes is not an account.
     if (userId === NO_PLAYER_ID || userId.length === 0) return;
     const Key = `${userId}:${day}`;
@@ -78,6 +105,7 @@ function AddDaily(userId: string, day: string, increments: Record<string, number
     for (const [Path, Amount] of Object.entries(increments)) {
         if (Amount !== 0) Entry.increments[Path] = (Entry.increments[Path] ?? 0) + Amount;
     }
+    if (lastPlayedAtMs !== undefined) Entry.lastPlayedAtMs = Math.max(lastPlayedAtMs, Entry.lastPlayedAtMs ?? lastPlayedAtMs);
     Pending.set(Key, Entry);
     if (FlushTimer === undefined) {
         FlushTimer = setTimeout(() => {
@@ -114,7 +142,7 @@ export function StepFlushLog(state: FlushLogState, written: FlushWritten, nowMs:
 let FlushLog: FlushLogState = { lastLoggedAtMs: 0, accountDays: 0, counters: 0 };
 
 /** Writes every pending daily batch, then evaluates the flags of each row it wrote. One failed key stops the pass and is kept. */
-export async function FlushActivity(): Promise<void> {
+export async function FlushActivity(force = false): Promise<void> {
     if (Flushing !== undefined) {
         await Flushing;
         return;
@@ -126,7 +154,8 @@ export async function FlushActivity(): Promise<void> {
             Pending.delete(Key);
             let After: Record<string, any>;
             try {
-                After = await Store().addToDaily({ userId: Entry.userId, day: Entry.day }, Entry.increments, ActivityTtlAt(Entry.day));
+                After = await Store().addToDaily({ userId: Entry.userId, day: Entry.day }, Entry.increments, ActivityTtlAt(Entry.day),
+                    Entry.lastPlayedAtMs !== undefined ? new Date(Entry.lastPlayedAtMs).toISOString() : undefined);
                 Written.accountDays += 1;
                 Written.counters += Object.values(Entry.increments).reduce((Total, Amount) => Total + Amount, 0);
             } catch (Err) {
@@ -135,6 +164,7 @@ export async function FlushActivity(): Promise<void> {
                 for (const [Path, Amount] of Object.entries(Entry.increments)) {
                     Kept.increments[Path] = (Kept.increments[Path] ?? 0) + Amount;
                 }
+                if (Entry.lastPlayedAtMs !== undefined) Kept.lastPlayedAtMs = Math.max(Entry.lastPlayedAtMs, Kept.lastPlayedAtMs ?? 0);
                 Pending.set(Key, Kept);
                 logger.warn(`[ActivityMon] daily counters not stored user=${LogToken(Entry.userId)} day=${Entry.day}: ${String(Err)}`);
                 break;
@@ -146,6 +176,7 @@ export async function FlushActivity(): Promise<void> {
                 logger.warn(`[ActivityMon] flags not raised user=${LogToken(Entry.userId)} day=${Entry.day}: ${String(Err)}`);
             }
         }
+        await WriteSessions(Date.now(), force);
         const Step = StepFlushLog(FlushLog, Written, Date.now());
         FlushLog = Step.state;
         if (Step.line !== undefined) logger.info(Step.line);
@@ -155,7 +186,7 @@ export async function FlushActivity(): Promise<void> {
             if (Last < Cutoff) PlaytimeLastTouch.delete(UserId);
         }
         for (const [UserId, Last] of GameLastSeen) {
-            if (Last < Cutoff) GameLastSeen.delete(UserId);
+            if (Last < Cutoff) { GameLastSeen.delete(UserId); OnlineSince.delete(UserId); }
         }
     })().finally(() => { Flushing = undefined; });
     await Flushing;
@@ -163,8 +194,47 @@ export async function FlushActivity(): Promise<void> {
 
 /** Tests and shutdown: writes everything pending (a few rounds, so a flush started meanwhile is awaited too). */
 export async function WaitForActivityWrites(): Promise<void> {
-    for (let Round = 0; Round < 3 && (Pending.size > 0 || Flushing !== undefined); Round++) {
-        await FlushActivity();
+    for (let Round = 0; Round < 3 && (Pending.size > 0 || Flushing !== undefined || HasDirtySession()); Round++) {
+        await FlushActivity(true);
+    }
+}
+
+function HasDirtySession(): boolean {
+    return EndedSessions.length > 0 || [...Sessions.values()].some((Session) => Session.dirty);
+}
+
+/** [2026-10-30] Starts the account's next session, or adds the minutes of a touch to the running one. */
+function NoteSession(userId: string, nowMs: number, started: boolean, minutes: number): void {
+    const Open = Sessions.get(userId);
+    if (started || Open === undefined) {
+        if (Open !== undefined && Open.dirty) EndedSessions.push(Open);
+        Sessions.set(userId, { id: `${userId}:${nowMs}`, userId, startMs: nowMs, lastMs: nowMs, minutes: 0, dirty: true, writtenAtMs: 0 });
+        return;
+    }
+    Open.minutes += minutes;
+    Open.lastMs = Math.max(Open.lastMs, nowMs);
+    Open.dirty = true;
+}
+
+/** Writes ended sessions and the running ones due a write (all of them with `force`); forgets sessions long over. */
+async function WriteSessions(nowMs: number, force: boolean): Promise<void> {
+    const Due = [...EndedSessions.splice(0), ...[...Sessions.values()].filter((Session) => Session.dirty
+        && (force || nowMs - Session.writtenAtMs >= SESSION_WRITE_INTERVAL_MS || nowMs - Session.lastMs > ACTIVITY_SESSION_GAP_MS))];
+    for (const Session of Due) {
+        try {
+            await Store().upsertSession({ _id: Session.id, userId: Session.userId, startedAt: new Date(Session.startMs).toISOString(),
+                lastSeenAt: new Date(Session.lastMs).toISOString(), minutes: Math.round(Session.minutes * 10) / 10,
+                ttlAt: ActivityTtlAt(DayOf(Session.startMs)) });
+            Session.dirty = false;
+            Session.writtenAtMs = nowMs;
+        } catch (Err) {
+            logger.warn(`[ActivityMon] play session not stored user=${LogToken(Session.userId)}: ${String(Err)}`);
+            if (Sessions.get(Session.userId) !== Session) EndedSessions.push(Session);
+            break;
+        }
+    }
+    for (const [UserId, Session] of Sessions) {
+        if (!Session.dirty && nowMs - Session.lastMs > 2 * 60 * 60 * 1000) Sessions.delete(UserId);
     }
 }
 
@@ -216,15 +286,20 @@ export function TouchGameSession(userId: string, nowMs: number = Date.now()): vo
     try {
         if (typeof userId !== "string" || userId.length === 0) return;
         // [2026-10-16] Recorded first, monitor or not (GameLastSeen); only the playtime counting below is the monitor's.
+        const Previous = GameLastSeen.get(userId);
+        if (Previous === undefined || nowMs - Previous > ONLINE_STRETCH_GAP_MS || !OnlineSince.has(userId)) OnlineSince.set(userId, nowMs);
         GameLastSeen.set(userId, Math.max(nowMs, GameLastSeen.get(userId) ?? nowMs));
         if (GameLastSeen.size > 100_000) PruneGameLastSeen(nowMs);
         if (!CurrentActivitySettings().enabled) return;
         const Step = AdvancePlaytime(PlaytimeLastTouch.get(userId), nowMs);
         PlaytimeLastTouch.set(userId, Math.max(nowMs, PlaytimeLastTouch.get(userId) ?? nowMs));
         if (Step.sessionStarted) AddDaily(userId, DayOf(nowMs), { sessions: 1 });
+        NoteSession(userId, nowMs, Step.sessionStarted, Step.segments.reduce((Total, Segment) => Total + Segment.minutes, 0));
         for (const Segment of Step.segments) {
             if (Segment.minutes > 0) AddDaily(userId, Segment.day, { playtimeMinutes: Segment.minutes });
         }
+        // [2026-10-26] When the game was last seen, on today's row (the same write as its minutes).
+        AddDaily(userId, DayOf(nowMs), {}, nowMs);
     } catch (Err) {
         logger.warn(`[ActivityMon] playtime not recorded user=${LogToken(userId)}: ${String(Err)}`);
     }
@@ -250,6 +325,18 @@ export function RecentlyActiveAccountIds(withinMs: number, nowMs: number = Date.
  * no game holds an XMPP socket, so the chat registry alone counted
  * every member but the leader as offline and left them out of an ISLAND hunt.
  */
+/**
+ * [2026-11-05] When `userId`'s current online stretch began (the game's first touch after a gap of more than ONLINE_STRETCH_GAP_MS), or
+ * undefined when its game has not touched the backend within that gap. `atLeast`: the stretch began within that gap after this backend
+ * started, so it may be older (the count restarts with the backend).
+ */
+export function OnlineSinceOf(userId: string, nowMs: number = Date.now(), processStartMs: number = ProcessStartMs): { sinceMs: number; atLeast: boolean } | undefined {
+    const Last = GameLastSeen.get(userId);
+    const Since = OnlineSince.get(userId);
+    if (Last === undefined || Since === undefined || nowMs - Last > ONLINE_STRETCH_GAP_MS) return undefined;
+    return { sinceMs: Since, atLeast: Since - processStartMs <= ONLINE_STRETCH_GAP_MS };
+}
+
 export function IsGameRecentlyActive(userId: string, withinMs: number, nowMs: number = Date.now()): boolean {
     const Last = GameLastSeen.get(userId);
     return Last !== undefined && nowMs - Last <= withinMs;
@@ -258,7 +345,7 @@ export function IsGameRecentlyActive(userId: string, withinMs: number, nowMs: nu
 function PruneGameLastSeen(nowMs: number): void {
     const Cutoff = nowMs - 2 * 60 * 60 * 1000;
     for (const [UserId, Last] of GameLastSeen) {
-        if (Last < Cutoff) GameLastSeen.delete(UserId);
+        if (Last < Cutoff) { GameLastSeen.delete(UserId); OnlineSince.delete(UserId); }
     }
 }
 
@@ -267,6 +354,45 @@ function PruneGameLastSeen(nowMs: number): void {
 export interface InventoryActivityEvent extends InventoryActivityInput {
     userId: string;
     atMs: number;
+    /** [2026-10-26] The realm or player-hosted hunt a host write belongs to (the ledger's economySessionId). */
+    p2pSessionId?: string;
+}
+
+// [2026-10-26] Kill grants of a P2P hunt,
+// by session and player, until the hunt's rows are written at its end (RecordP2PHuntActivity): how many, and for a grant of one kill
+// (a carve; a hunt-end grant brings many at once) its Behemoth and time. In memory: a backend restart loses the hunts running then
+// (they end with 0 kills). Bounded: the oldest sessions go first, at most KILL_LOG_MAX timed kills per player.
+const SESSION_KILLS_MAX = 5000;
+const KILL_LOG_MAX = 200;
+
+export interface SessionKillTally {
+    kills: number;
+    timed: Array<{ species: string; atMs: number }>;
+}
+
+const SessionKills = new Map<string, Map<string, SessionKillTally>>();
+
+function NoteSessionKills(sessionId: string, userId: string, kills: number, species: string | undefined, atMs: number): void {
+    let Players = SessionKills.get(sessionId);
+    if (Players === undefined) {
+        if (SessionKills.size >= SESSION_KILLS_MAX) {
+            const Oldest = SessionKills.keys().next().value;
+            if (Oldest !== undefined) SessionKills.delete(Oldest);
+        }
+        Players = new Map();
+        SessionKills.set(sessionId, Players);
+    }
+    const Tally = Players.get(userId) ?? { kills: 0, timed: [] };
+    Tally.kills += kills;
+    if (kills === 1 && species !== undefined && Tally.timed.length < KILL_LOG_MAX) Tally.timed.push({ species, atMs });
+    Players.set(userId, Tally);
+}
+
+/** The kills each player of a session earned, taken out of the count (exported for tests). */
+export function TakeSessionKills(sessionId: string): Map<string, SessionKillTally> {
+    const Players = SessionKills.get(sessionId) ?? new Map<string, SessionKillTally>();
+    SessionKills.delete(sessionId);
+    return Players;
 }
 
 /**
@@ -280,6 +406,10 @@ export function RecordInventoryActivity(event: InventoryActivityEvent): void {
         if (Object.keys(Totals.increments).length > 0) AddDaily(event.userId, DayOf(event.atMs), Totals.increments);
         if (event.source === "INVENTORY_GAMESERVER" && Totals.kills > 0) {
             void CheckKillGrantAgainstHunts(event.userId, event.atMs, Totals.kills);
+        }
+        if (event.p2pSessionId !== undefined && Totals.kills > 0) {
+            const Species = event.granted.map((Item) => KillTokenName(Item.catalogId)).find((Name) => Name !== undefined);
+            NoteSessionKills(event.p2pSessionId, event.userId, Totals.kills, Species, event.atMs);
         }
     } catch (Err) {
         logger.warn(`[ActivityMon] inventory not recorded user=${LogToken(event.userId)}: ${String(Err)}`);
@@ -307,11 +437,11 @@ export async function CheckKillGrantAgainstHunts(userId: string, atMs: number, k
 
 // ---- progression, challenges, Slayer's Path, reforge ----
 
-/** XP of an applied grant (not a replay), by track. */
-export function RecordXpActivity(userId: string, progressionId: string, amount: number, atMs: number = Date.now()): void {
+/** XP of an applied grant (not a replay), by track. [2026-10-26] A staff or operator grant's XP is kept apart (staffGranted.xp). */
+export function RecordXpActivity(userId: string, progressionId: string, amount: number, atMs: number = Date.now(), source?: string): void {
     try {
         if (!CurrentActivitySettings().enabled || !(amount > 0)) return;
-        AddDaily(userId, DayOf(atMs), { [`xp.${SafeKey(progressionId)}`]: amount });
+        AddDaily(userId, DayOf(atMs), IsStaffGrantSource(source) ? { "staffGranted.xp": amount } : { [`xp.${SafeKey(progressionId)}`]: amount });
     } catch (Err) {
         logger.warn(`[ActivityMon] XP not recorded user=${LogToken(userId)}: ${String(Err)}`);
     }
@@ -417,6 +547,8 @@ export interface P2PHuntActivityInput {
     runningAtIso?: string;
     createdAtIso: string;
     endedAtIso: string;
+    /** [2026-10-30] Each participant's own minutes in the hunt (HuntPresenceMinutes); a participant missing here has none measured. */
+    presenceMinutes?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -429,6 +561,10 @@ export async function RecordP2PHuntActivity(input: P2PHuntActivityInput): Promis
     const Result: ActivityHuntResult = input.state === "COMPLETED" ? "completed" : "abandoned";
     const StartDay = DayOf(Date.parse(StartedIso));
     const EndDay = DayOf(Date.parse(input.endedAtIso));
+    const Kills = TakeSessionKills(input.sessionId);
+    const StartMs = Date.parse(StartedIso);
+    const PartySize = new Set(input.participants).size;
+    const Minutes = MinutesBetween(StartedIso, input.endedAtIso);
     for (const UserId of new Set(input.participants)) {
         if (typeof UserId !== "string" || UserId.length === 0) continue;
         await Quietly("P2P hunt", UserId, async () => {
@@ -443,11 +579,15 @@ export async function RecordP2PHuntActivity(input: P2PHuntActivityInput): Promis
                 endedAt: input.endedAtIso,
                 endReason: input.state,
                 result: Result,
-                kills: 0,
+                kills: Kills.get(UserId)?.kills ?? 0,
+                partySize: PartySize,
+                ...(input.presenceMinutes?.[UserId] !== undefined ? { presenceMinutes: Math.round(input.presenceMinutes[UserId]! * 10) / 10 } : {}),
                 ttlAt: ActivityTtlAt(StartDay)
             });
             if (!Inserted) return;
             AddDaily(UserId, StartDay, { [`huntsStarted.${input.kind}`]: 1 });
+            // [2026-10-30] The player's minutes in hunts (the playtime the dashboard shows).
+            if (input.presenceMinutes?.[UserId] !== undefined) AddDaily(UserId, EndDay, { huntMinutes: input.presenceMinutes[UserId]! });
             AddDaily(UserId, EndDay, { [`${Result === "completed" ? "huntsCompleted" : "huntsAbandoned"}.${input.kind}`]: 1 });
         });
     }
@@ -465,13 +605,34 @@ export async function RecordP2PHuntActivity(input: P2PHuntActivityInput): Promis
                 endReason: input.state,
                 // [2026-10-15] The host's row carries the hunt's result too, as each participant's does (it was the only row without one).
                 result: Result,
-                kills: 0,
+                // [2026-10-26] The hunt's kills, all players.
+                kills: [...Kills.values()].reduce((Total, Tally) => Total + Tally.kills, 0),
+                partySize: PartySize,
                 ttlAt: ActivityTtlAt(StartDay)
             });
             if (!Inserted) return;
             AddDaily(input.hostAccountId, EndDay, { huntsHosted: 1, hostingMinutes: MinutesBetween(input.runningAtIso, input.endedAtIso) });
         });
     }
+}
+
+const HubsRecorded = new Set<string>();
+
+/**
+ * [2026-10-30] A realm hub (Ramsgate or Training) a player's PC hosted has ended:
+ * its minutes and the players it served go on the host's own counters (hubHostingMinutes, hubsHosted, hubPlayersServed), never on
+ * playtime or the hunt rows.
+ */
+export async function RecordRealmHubHosting(input: { sessionId: string; hostAccountId: string; hubKind?: string; startedAtIso: string;
+    endedAtIso: string; playersServed: number }): Promise<void> {
+    if (!CurrentActivitySettings().enabled || !input.hostAccountId) return;
+    // Several paths may report the same end: a hub's time is counted once per process (its end is reported right after it happens).
+    if (HubsRecorded.has(input.sessionId)) return;
+    if (HubsRecorded.size >= 4096) HubsRecorded.delete(HubsRecorded.values().next().value as string);
+    HubsRecorded.add(input.sessionId);
+    const Minutes = Math.min(48 * 60, MinutesBetween(input.startedAtIso, input.endedAtIso));
+    AddDaily(input.hostAccountId, DayOf(Date.parse(input.endedAtIso)), { hubsHosted: 1, hubHostingMinutes: Minutes,
+        hubPlayersServed: Math.max(0, input.playersServed) });
 }
 
 // ---- launcher builds ----

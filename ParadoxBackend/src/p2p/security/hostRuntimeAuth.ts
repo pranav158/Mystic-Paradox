@@ -22,6 +22,24 @@ import {
 // Do not inspect arbitrary body.accountId fields: several social lookup endpoints
 // use that field as an object, not the caller identity.
 //
+/**
+ * [2026-10-17] Whether a host runtime request that names no player may still proceed as the host's identity: a read (GET, HEAD,
+ * OPTIONS), or one of the two matchmaking calls the game makes without a player (POST .../key/consume and
+ * .../candidate/player/alive), the only writes the game sends without one. Pure.
+ */
+export function IsReadOrNoPlayerMatchmakingCall(req: Pick<Request, "method" | "originalUrl">): boolean {
+    const Method = (req.method ?? "").toUpperCase();
+    if (Method === "GET" || Method === "HEAD" || Method === "OPTIONS") return true;
+    const Path = (req.originalUrl ?? "").split("?")[0];
+    // [2026-10-18] The Gauntlet level-completed report (PUT /process_run) names its players in the body; the route authorizes a GAUNTLET
+    // host write for each of them (routes/system.ts).
+    if (Method === "PUT" && /\/process_run\/?$/i.test(Path)) return true;
+    // [2026-10-23] The Trials won-trial report (POST /trials/leaderboards) names its party in the body; the route authorizes a TRIALS
+    // host write for each of them (routes/system.ts).
+    if (Method === "POST" && /\/trials\/leaderboards\/?$/i.test(Path)) return true;
+    return Method === "POST" && /\/(key\/consume|candidate\/player\/alive)\/?$/.test(Path);
+}
+
 // Returns false when the request carries no host capability (the shared middleware continues).
 export async function AuthenticateHostRuntimeRequest(req: Request, res: Response, next: NextFunction): Promise<boolean> {
     const HostRuntimeCapability = req.headers["x-mystic-host-capability"];
@@ -72,7 +90,17 @@ export async function AuthenticateHostRuntimeRequest(req: Request, res: Response
 
     const identitySource = Payload != undefined ? "bearer" :
         requestedUserId != undefined ? "request" : "host-fallback";
-    logger.info(`Player-host runtime identity userId=${AuthData.userId} source=${identitySource}` +
+    // [2026-10-17] A write that names no player is refused: it would land on the host's own account. Reads stay as they are (the
+    // game's config, Gauntlet and mailbox reads do not depend on the account), and so do the two matchmaking calls that name no player.
+    if (identitySource === "host-fallback" && !IsReadOrNoPlayerMatchmakingCall(req)) {
+        logger.warn(`[HostIdentity] refused a write that names no player: ${req.method} ${req.originalUrl.split("?")[0]}` +
+            ` session=${AuthData.p2pSessionId} generation=${AuthData.p2pGeneration} host=${context.capability.hostAccountId}`);
+        res.status(403).json({ error: { code: "P2P_HOST_WRITE_NEEDS_PLAYER",
+            message: "A player host's write must name the player it is for.", payload: null } });
+        return true;
+    }
+    // [2026-11-02] Debug only: one line per host request (~5,000 an hour); the [RES] line carries runtimeUserId and the source.
+    logger.debug(`Player-host runtime identity userId=${AuthData.userId} source=${identitySource}` +
         ` sessionId=${AuthData.p2pSessionId} generation=${AuthData.p2pGeneration}` +
         ` request=${req.method} ${req.path}`);
     res.locals.responseLogTags = ` runtimeUserId=${AuthData.userId} runtimeIdentitySource=${identitySource}`;

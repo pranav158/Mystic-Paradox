@@ -1,5 +1,5 @@
 import { Request, Response, Router } from "express";
-import { CreateHostBootstrap, CreateJoinBootstrap, MarkLocalRouteReady } from "../controllers/p2pLauncher";
+import { CreateHostBootstrap, CreateJoinBootstrap, MarkJoinFailed, MarkLocalRouteReady } from "../controllers/p2pLauncher";
 import { HasLauncherAuth } from "../../middleware/HasLauncherAuth";
 import { RequireActiveAccount } from "../../middleware/RequireActiveAccount";
 import { LauncherApiError, SendLauncherError } from "../security/p2pErrors";
@@ -16,11 +16,21 @@ export const p2pLauncherRouter = Router();
 // are unchanged so a hunt in progress can finish.
 const ActiveAccount = RequireActiveAccount({ consent: false });
 
-async function Handle(res: Response, action: () => Promise<unknown>): Promise<void> {
+/**
+ * `refusalLog` (optional) names a route whose refusals are logged with the account and the code. [2026-10-17] A refused host-presence
+ * report went back to the launcher only, so a host that could not start hubs or hunts left no trace on the server (16 Oct: 12 such
+ * refusals, reasons unknown).
+ */
+async function Handle(res: Response, action: () => Promise<unknown>,
+    refusalLog?: { route: string; accountId: string }): Promise<void> {
     try {
         res.status(200).json(await action());
     } catch (error) {
         if (error instanceof LauncherApiError) {
+            if (refusalLog != undefined) {
+                logger.warn(`[P2PLauncher] ${refusalLog.route} refused account=${refusalLog.accountId} code=${error.code}` +
+                    ` status=${error.status ?? "-"}: ${error.message}`);
+            }
             SendLauncherError(res, error);
             return;
         }
@@ -39,6 +49,11 @@ p2pLauncherRouter.post("/launcher/v1/p2p/hunts/:sessionId/join-bootstrap", HasLa
 
 p2pLauncherRouter.post("/launcher/v1/p2p/hunts/:sessionId/route-ready", HasLauncherAuth, (req: Request, res: Response) =>
     Handle(res, () => MarkLocalRouteReady((req as any).LauncherAuthData.userId, String(req.params.sessionId), req.body))
+);
+
+// [2026-11-01] A member's launcher could not join (after its own retries): its game stops waiting (controllers/p2pLauncher.ts MarkJoinFailed).
+p2pLauncherRouter.post("/launcher/v1/p2p/hunts/:sessionId/join-failed", HasLauncherAuth, (req: Request, res: Response) =>
+    Handle(res, () => MarkJoinFailed((req as any).LauncherAuthData.userId, String(req.params.sessionId), req.body))
 );
 
 // [2026-10-13] ICE co-op transport: ICE servers and pair keys for one participant, and host-joiner signals.
@@ -66,7 +81,8 @@ p2pLauncherRouter.post("/launcher/v1/p2p/control/:messageId/ack", HasLauncherAut
 );
 
 p2pLauncherRouter.post("/launcher/v1/p2p/host-presence", HasLauncherAuth, ActiveAccount, (req: Request, res: Response) =>
-    Handle(res, () => SubmitHostPresence((req as any).LauncherAuthData.userId, req.body))
+    Handle(res, () => SubmitHostPresence((req as any).LauncherAuthData.userId, req.body),
+        { route: "host-presence", accountId: String((req as any).LauncherAuthData.userId) })
 );
 
 p2pLauncherRouter.post("/launcher/v1/p2p/host-offers/:offerId/respond", HasLauncherAuth, ActiveAccount, (req: Request, res: Response) =>

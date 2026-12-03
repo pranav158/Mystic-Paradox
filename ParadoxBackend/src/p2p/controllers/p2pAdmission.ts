@@ -10,6 +10,7 @@ import {
 import { ReadP2PHostEligibilityPolicy } from "../config/p2pHostPolicy";
 import { FenceP2PEmergencyStop } from "../services/p2pOperationsPolicy";
 import { IsRealmHub, PresencePurgeAt } from "../realm/realmHubRules";
+import { GetRealmsPort } from "../realm/realmsPort";
 import { InvalidateHubPresence } from "../security/hostCapabilities";
 import { AdmitHubPeer, HubPeerDisconnected, IssueHubAdmissionTicket } from "./realmHubAdmission";
 import { RealmHubTravel } from "./realmHubTravel";
@@ -20,6 +21,16 @@ const TICKETABLE_STATES = new Set(["HOST_READY", "ADMITTING", "RUNNING"]);
 function AssertP2PAdmissionNotStopped(fenced: boolean): void {
     if (!fenced) {
         throw new LauncherApiError("P2P_DISABLED", "Player-hosted hunts are currently unavailable.");
+    }
+}
+
+/** [2026-10-21] Membership for a realm hunt's ticket; a realms lookup that fails lets the player in (the roster already did). */
+async function IsStillRealmMember(realmId: string, accountId: string): Promise<boolean> {
+    try {
+        return await GetRealmsPort().isMember(realmId, accountId);
+    } catch (error) {
+        logger.warn(`[P2PAdmission] realm membership not checked for realm ${realmId}: ${error}`);
+        return true;
     }
 }
 
@@ -45,6 +56,10 @@ export async function IssueSelfAdmissionTicket(accountId: string, sessionId: str
         let participant = hunt.roster.find((entry) => entry.accountId === accountId);
         if (participant == undefined) {
             throw new LauncherApiError("P2P_NOT_ROSTERED", "This account is not in the frozen hunt roster.");
+        }
+        // [2026-10-21] A realm hunt takes back only the realm's members: a player its host kicked or banned mid-hunt is not let in again.
+        if (hunt.realmId !== undefined && !(await IsStillRealmMember(hunt.realmId, accountId))) {
+            throw new LauncherApiError("REALM_NOT_MEMBER", "You are no longer a member of this realm.");
         }
         const steamLink = await repos.p2pHunts.findSteamLink(accountId, mongoSession);
         if (steamLink == undefined || steamLink.status !== "VERIFIED" || steamLink.steamId !== participant.steamId) {
@@ -186,6 +201,8 @@ export async function MarkHostReady(input: {
                 }, mongoSession);
                 await repos.p2pHunts.incrementHostReliability(input.capability.hostAccountId, { startsSucceeded: 1 }, at, undefined, mongoSession);
                 for (const participant of admitting.roster) {
+                    // [2026-11-09 evening] A host seated through its loopback door joins nothing (its game goes through the door).
+                    if (participant.accountId === admitting.hostAccountId) continue;
                     await repos.p2pHunts.enqueueControlMessage({
                         accountId: participant.accountId,
                         messageType: "JOIN_RENDEZVOUS",
@@ -305,6 +322,23 @@ export async function ConsumeAdmissionTicket(input: {
         if (hub) {
             hubSessionId = hunt.sessionId;
             await AdmitHubPeer(repos, mongoSession, hunt, { accountId: claims.accountId, admissionId, admittedAt });
+            return {
+                admitted: true,
+                idempotent: result.outcome === "IDEMPOTENT",
+                admissionId,
+                accountId: claims.accountId,
+                steamId: claims.joinerSteamId,
+                sessionId: claims.sessionId,
+                generation: claims.generation
+            };
+        }
+        // [2026-11-09 open hunts] The host's loopback door on a public hunt it does not play (controllers/openHunts.ts HostDoorReady): its
+        // transport consumes the host ticket at start to open the local bridge. The host is no roster member and travels nowhere, so the
+        // admission is recorded and nothing else changes (no roster row, no state move, no hub travel); JoinLateHunt seats it later.
+        // [2026-11-09 evening] Also when the host was seated before its door opened (openHunts.ts HostDoorExpected): a host that does not
+        // play its hunt is on the roster only through the door, so its ticket is always the door's.
+        if (claims.accountId === hunt.hostAccountId && hunt.hostParticipates === false && hunt.lateJoin?.hostDoor === true) {
+            logger.info(`[OpenHunts] host ${claims.accountId} opened its loopback door on ${hunt.huntDefinitionId} ${hunt.sessionId}`);
             return {
                 admitted: true,
                 idempotent: result.outcome === "IDEMPOTENT",

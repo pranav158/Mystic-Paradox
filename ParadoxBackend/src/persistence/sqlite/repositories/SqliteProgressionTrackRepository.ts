@@ -33,7 +33,8 @@ function ToTrack(Doc: Doc): ProgressionTrackRecord {
         createdAt: Doc.createdAt,
         updatedAt: Doc.updatedAt,
         reforge: Doc.reforge ?? undefined,
-        prestigeClaimed: Doc.prestigeClaimed ?? undefined
+        prestigeClaimed: Doc.prestigeClaimed ?? undefined,
+        prestigePremiumClaimed: Doc.prestigePremiumClaimed ?? undefined
     };
 }
 
@@ -50,6 +51,15 @@ function ToObjective(Doc: Doc): ProgressionObjectiveRecord {
 /** MongoDB's $max on a field: the greater of the stored and the given number; a missing or non-number field takes the value. */
 function Max(current: unknown, value: number): number {
     return typeof current === "number" && current >= value ? current : value;
+}
+
+/** [2026-10-26] What the Mongo XpBarMergePipeline does: the given pair when later than the stored one (level, then value), else
+ *  the stored pair. */
+function LaterXpBar(stored: Doc | undefined, value: number, completedCount: number): { value: number; completedCount: number } {
+    const StoredCount = typeof stored?.completedCount === "number" ? stored.completedCount : -1;
+    const StoredValue = typeof stored?.value === "number" ? stored.value : -1;
+    const IsLater = completedCount > StoredCount || (completedCount === StoredCount && value > StoredValue);
+    return IsLater ? { value, completedCount } : { value: stored!.value, completedCount: stored!.completedCount };
 }
 
 // Tracks are keyed "userId::progressionId", objectives "userId::objectiveId" (as in MongoDB). Every mutator reads and
@@ -134,6 +144,21 @@ export class SqliteProgressionTrackRepository implements ProgressionTrackReposit
         });
     }
 
+    /** confirmedPremiumRank with a max-guard; creates the row with progress 0 when missing. */
+    async setConfirmedPremiumRank(userId: string, progressionId: string, rank: number): Promise<ProgressionTrackRecord> {
+        return this.db.write(undefined, (c) => {
+            const Now = new Date().toISOString();
+            const Base = this.upsertBase(c, userId, progressionId, { progress: 0 }, Now);
+            const Doc = Base.doc;
+            Doc.confirmedPremiumRank = Max(Doc.confirmedPremiumRank, rank);
+            Doc.updateVersion = (typeof Doc.updateVersion === "number" ? Doc.updateVersion : 0) + 1;
+            Doc.userId = userId;
+            Doc.progressionId = progressionId;
+            Doc.updatedAt = Now;
+            return this.store(c, Base, Doc);
+        });
+    }
+
     /** Subtracts `amount` only when progress already covers it (never negative); undefined when it did not apply. */
     async spend(userId: string, progressionId: string, amount: number, session?: ClientSession): Promise<ProgressionTrackRecord | undefined> {
         return this.db.write(session, (c) => {
@@ -186,6 +211,18 @@ export class SqliteProgressionTrackRepository implements ProgressionTrackReposit
         });
     }
 
+    async lowerTrack(userId: string, progressionId: string, expectedProgress: number, expectedVersion: number,
+        set: { progress: number; confirmedFremiumRank: number; confirmedPremiumRank: number; updatedAt: string }): Promise<ProgressionTrackRecord | undefined> {
+        return this.db.write(undefined, (c) => {
+            const Row = Tables.progressionTracks.row(c, this.TrackId(userId, progressionId));
+            if (Row === undefined) return undefined;
+            if (Row.doc.progress !== expectedProgress || Row.doc.updateVersion !== expectedVersion || Row.doc.reforge?.status === "open") {
+                return undefined;
+            }
+            return ToTrack(Tables.progressionTracks.patch(c, Row, { ...set, updateVersion: Row.doc.updateVersion + 1 }));
+        });
+    }
+
     /** Compare-and-set on the stored reforge: applies `set` only if it has `reforgeId` and every `expected` field holds. */
     async updateReforge(userId: string, progressionId: string, reforgeId: string, expected: Partial<WeaponReforgeState>,
         set: Partial<WeaponReforgeState>, session?: ClientSession): Promise<boolean> {
@@ -229,6 +266,26 @@ export class SqliteProgressionTrackRepository implements ProgressionTrackReposit
         });
     }
 
+    /** Adds free and premium shares only if both counts still hold what was read and progress is at least `minProgress`. */
+    async claimPrestigeShares(userId: string, progressionId: string, before: { free: number; premium: number | undefined }, premiumBase: number,
+        add: { free: number; premium: number }, minProgress: number, session?: ClientSession): Promise<boolean> {
+        return this.db.write(session, (c) => {
+            const Row = Tables.progressionTracks.row(c, this.TrackId(userId, progressionId));
+            if (Row === undefined || typeof Row.doc.progress !== "number" || !(Row.doc.progress >= minProgress)) return false;
+            const Free = Row.doc.prestigeClaimed;
+            const Premium = Row.doc.prestigePremiumClaimed;
+            const FreeMatches = before.free === 0 ? (Free === undefined || Free === 0) : Free === before.free;
+            const PremiumMatches = before.premium === undefined ? Premium === undefined : Premium === before.premium;
+            if (!FreeMatches || !PremiumMatches) return false;
+            Tables.progressionTracks.patch(c, Row, {
+                prestigeClaimed: before.free + add.free,
+                prestigePremiumClaimed: (before.premium ?? premiumBase) + add.premium,
+                updatedAt: new Date().toISOString()
+            });
+            return true;
+        });
+    }
+
     async getObjectives(userId: string, objectiveIds: string[], session?: ClientSession): Promise<ProgressionObjectiveRecord[]> {
         if (objectiveIds.length === 0) return [];
         return this.db.read(session, (c) => {
@@ -239,12 +296,13 @@ export class SqliteProgressionTrackRepository implements ProgressionTrackReposit
         });
     }
 
-    /** setObjectiveIfGreater for a whole report in one bulk write (value and completedCount each max-guarded, upsert). */
-    async mergeObjectives(userId: string, rows: { objectiveId: string; value: number; completedCount: number }[], session?: ClientSession): Promise<void> {
+    /** setObjectiveIfGreater for a whole report in one bulk write (value and completedCount each max-guarded, upsert).
+     *  [2026-10-26] An `xpBar` row is one state: it replaces the stored pair only when later (level, then value). */
+    async mergeObjectives(userId: string, rows: { objectiveId: string; value: number; completedCount: number; xpBar?: boolean }[], session?: ClientSession): Promise<void> {
         if (rows.length === 0) return;
         await this.db.write(session, (c) => {
             const Now = new Date().toISOString();
-            for (const Row of rows) this.mergeObjective(c, userId, Row.objectiveId, Row.value, Row.completedCount, Now);
+            for (const Row of rows) this.mergeObjective(c, userId, Row.objectiveId, Row.value, Row.completedCount, Now, Row.xpBar === true);
         });
     }
 
@@ -253,12 +311,15 @@ export class SqliteProgressionTrackRepository implements ProgressionTrackReposit
             this.mergeObjective(c, userId, objectiveId, value, completedCount, new Date().toISOString()));
     }
 
-    private mergeObjective(c: Conn, userId: string, objectiveId: string, value: number, completedCount: number, now: string): ProgressionObjectiveRecord {
+    private mergeObjective(c: Conn, userId: string, objectiveId: string, value: number, completedCount: number, now: string,
+        xpBar = false): ProgressionObjectiveRecord {
         const Id = `${userId}::${objectiveId}`;
         const Row = Tables.progressionObjectives.row(c, Id);
         const Next = {
-            value: Max(Row?.doc.value, value),
-            completedCount: Max(Row?.doc.completedCount, completedCount),
+            ...(xpBar ? LaterXpBar(Row?.doc, value, completedCount) : {
+                value: Max(Row?.doc.value, value),
+                completedCount: Max(Row?.doc.completedCount, completedCount)
+            }),
             userId,
             objectiveId,
             updatedAt: now

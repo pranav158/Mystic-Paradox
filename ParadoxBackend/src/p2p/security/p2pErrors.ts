@@ -57,6 +57,8 @@ const P2P_ERROR_STATUSES = {
     REALM_HOST_OFFLINE: 409,
     REALM_HUB_FULL: 409,
     REALM_HUNT_RUNTIME_INCOMPATIBLE: 409,
+    // [2026-10-23] The requester plays another runtime channel than the realm's host (a test build on one side).
+    REALM_CHANNEL_MISMATCH: 409,
     REALM_UNAVAILABLE: 503,
     // [2026-10-14] A host already runs a game server on every port of its range (controllers/p2pLauncher.ts PickHostServerUdpPort).
     P2P_HOST_PORTS_EXHAUSTED: 409,

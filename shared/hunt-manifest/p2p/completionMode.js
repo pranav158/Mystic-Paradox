@@ -37,9 +37,24 @@ function CompletionModeFor(resolver, MatchmakerHuntId, BehemothPath) {
         : "FIRST_DEFEAT";
 }
 
+/**
+ * [2026-10-18] The game modes a hunt server only runs when its map URL names them (`?game=`). The server picks the map's own
+ * default game mode otherwise: a story mission on the Terra Escalation island ran the Escalation mode (no launch pad, no
+ * Behemoth, an Escalation icon), because a row's GameModeOverride was never passed on. Hunting Grounds (Exploration) and the
+ * Training dojo run their map's default already, so their URL stays as it was.
+ */
+const URL_GAME_MODES = /\/BPGM_Archon(StoryMissions|Event|Gauntlet)\.BPGM_Archon\1_C$/;
+
+/** The `?game=` option a matchmaker row needs, or "" (resolver: a CreateHuntResolver result). */
+function GameModeOptionFor(resolver, MatchmakerHuntId) {
+    const GameModeOverride = String(resolver.FindMatchmakerRow(MatchmakerHuntId)?.GameModeOverride ?? "");
+    return URL_GAME_MODES.test(GameModeOverride) && GameModeOverride.startsWith("/Game/") ? `?game=${GameModeOverride}` : "";
+}
+
 /** The manifest of a player-hosted hunt: the resolver's manifest plus the completion mode frozen into it. */
 function ResolvePlayerHostedManifest(resolver, HuntId, ExpectedPlayers) {
-    const Manifest = resolver.ResolveManifest(HuntId, ExpectedPlayers);
+    const Resolved = resolver.ResolveManifest(HuntId, ExpectedPlayers);
+    const Manifest = { ...Resolved, mapPath: `${Resolved.mapPath}${GameModeOptionFor(resolver, Resolved.matchmakerHuntId)}` };
     const GuardCompletionMode = CompletionModeFor(resolver, Manifest.matchmakerHuntId,
         Manifest.behemothPath === "NO_BEHEMOTH" ? undefined : Manifest.behemothPath);
     // [2026-10-11] A hosted Training Grounds launches like the dedicated Training hub (StartServer passes only the
@@ -48,4 +63,4 @@ function ResolvePlayerHostedManifest(resolver, HuntId, ExpectedPlayers) {
     return { ...Manifest, guardCompletionMode: GuardCompletionMode };
 }
 
-module.exports = { CompletionModeFor, ResolvePlayerHostedManifest };
+module.exports = { CompletionModeFor, GameModeOptionFor, ResolvePlayerHostedManifest };

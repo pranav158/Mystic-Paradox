@@ -529,7 +529,48 @@ test("GET /motd/trigger answers a quiet 404 (a 200 opened an empty MOTD popup in
     assert.equal(Bounties.size, 0);
 });
 
-test("POST /bounty/delete/:id (the game's bounty reset) changes nothing: a gameserver and an authorized host get 200, a player 403", async () => {
+// [2026-10-17] The game claims a drafted bounty with POST /bounty/delete/:id { bounty_ids: [id] } and pays on the 200.
+const SILVER = "Bounty_Silver_KillAxePike";
+const GOLD = "Bounty_Gold_StaggerDamageReduce";
+const Drafted = (id: string, progress: number) => ({
+    bounty_id: id, premium_bounty: false, slot_index: 0, objectives: [{ objective_id: "Kill", progress }],
+    drafted_timestamp: "2026-10-20T08:00:00.000Z", update_version: 0, claimed: false,
+});
+const ServedIds = async (role: string) => ((await Send("GET", "/bounty/player-1", role)).json.payload.bounties as any[]).map((Bounty) => Bounty.bounty_id);
+
+test("POST /bounty/delete/:id (the game's claim of a drafted bounty) deletes it for good: never served again, a stale save cannot revive it", async () => {
+    Reset();
+    assert.equal((await Send("POST", "/bounty/player-1", "gs", { bounties: [Drafted(SILVER, 4), Drafted(GOLD, 10)], draft_data: Draft() })).status, 200);
+    assert.deepEqual((await ServedIds("gs")).sort(), [GOLD, SILVER].sort());
+
+    const Claim = await Send("POST", "/bounty/delete/player-1", "host", { bounty_ids: [SILVER] });
+    assert.equal(Claim.status, 200);
+    assert.deepEqual(Claim.json, { code: null, message: "OK", payload: {} });
+    assert.deepEqual(Hooks.authorized, [{ kind: "BOUNTY", target: "player-1" }]);
+    assert.equal(Hooks.records.length, 1);
+    assert.equal(Hooks.records[0].kind, "BOUNTY");
+    assert.equal(Hooks.records[0].targetUserId, "player-1");
+    assert.equal((Hooks.records[0].summary as any).mode, "delete");
+    assert.deepEqual((Hooks.records[0].summary as any).deleted, [SILVER]);
+    assert.deepEqual(await ServedIds("gs"), [GOLD]);
+    assert.deepEqual(await ServedIds("host"), [GOLD]);
+
+    // A server that still holds the claimed bounty saves it again, alone and in a full list.
+    const Stale = await Send("POST", "/bounty/player-1", "host", { bounties: [Drafted(SILVER, 4)] });
+    assert.equal(Stale.status, 200);
+    assert.deepEqual(Stale.json.payload.bounties.map((Bounty: any) => Bounty.bounty_id), [GOLD], "the save's answer does not serve it either");
+    assert.equal((await Send("POST", "/bounty/player-1", "gs", { bounties: [Drafted(GOLD, 12)], draft_data: Draft() })).status, 200);
+    assert.equal((await Send("POST", "/bounty/player-1", "gs", { bounties: [Drafted(SILVER, 4)] })).status, 200);
+    assert.deepEqual(await ServedIds("gs"), [GOLD]);
+
+    // A second claim of the same bounty changes nothing and is not tagged again.
+    const Records = Hooks.records.length;
+    assert.equal((await Send("POST", "/bounty/delete/player-1", "host", { bounty_ids: [SILVER] })).status, 200);
+    assert.equal(Hooks.records.length, Records);
+    assert.equal(Bounties.get("player-1")!.bounties.find((Entry) => Entry.bounty.bounty_id === SILVER)!.deletedAt !== undefined, true);
+});
+
+test("POST /bounty/delete/:id without bounty ids, or naming unknown ones, changes nothing; a player is refused and a denied host gets the hook's answer", async () => {
     Reset();
     const Seed = await Send("POST", "/bounty/player-1", "gs", { bounties: [Challenge(AXE, 1, true)], draft_data_weekly: Draft() });
     assert.equal(Seed.status, 200);
@@ -538,16 +579,21 @@ test("POST /bounty/delete/:id (the game's bounty reset) changes nothing: a games
     assert.equal(Gs.status, 200);
     assert.deepEqual(Gs.json, { code: null, message: "OK", payload: {} });
     assert.deepEqual(Bounties.get("player-1"), Before, "the stored bounty state, claims included, is untouched");
+    assert.equal((await Send("POST", "/bounty/delete/player-1", "gs", { bounty_ids: ["Bounty_None"] })).status, 200);
+    assert.equal((await Send("POST", "/bounty/delete/player-1", "gs", { bounty_ids: [] })).status, 200);
+    assert.equal((await Send("POST", "/bounty/delete/player-1", "gs", { something: [AXE] })).status, 200);
+    assert.deepEqual(Bounties.get("player-1"), Before);
     const Host = await Send("POST", "/bounty/delete/player-1", "host");
     assert.equal(Host.status, 200);
     assert.deepEqual(Hooks.authorized, [{ kind: "BOUNTY", target: "player-1" }]);
     assert.deepEqual(Bounties.get("player-1"), Before);
-    assert.equal((await Send("POST", "/bounty/delete/player-1", "player")).status, 403);
-    assert.equal((await Send("POST", "/bounty/delete/player-1", undefined)).status, 401);
+    assert.equal((await Send("POST", "/bounty/delete/player-1", "player", { bounty_ids: [AXE] })).status, 403);
+    assert.equal((await Send("POST", "/bounty/delete/player-1", undefined, { bounty_ids: [AXE] })).status, 401);
     Hooks.denial = DENIAL;
-    const Refused = await Send("POST", "/bounty/delete/player-1", "host");
+    const Refused = await Send("POST", "/bounty/delete/player-1", "host", { bounty_ids: [AXE] });
     assert.equal(Refused.status, 403);
     assert.deepEqual(Refused.json, DENIAL.body);
     Hooks.denial = undefined;
-    assert.deepEqual(Hooks.records, [], "a reset that changes nothing is not tagged");
+    assert.deepEqual(Bounties.get("player-1"), Before, "a refused delete changes nothing");
+    assert.deepEqual(Hooks.records, [], "a delete that changes nothing is not tagged");
 });

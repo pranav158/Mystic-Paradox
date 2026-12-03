@@ -251,8 +251,8 @@ test("a realm looked up by name shows public information only, with the ownershi
         const reply = await Call(H.port, "GET", `${BASE}/by-name/FRIENDS`, "friend-1");
         assert.equal(reply.status, 200);
         assert.deepEqual(Object.keys(reply.json.realm).sort(), [
-            "host", "hostPublicKey", "hubReady", "invited", "joinPolicy", "listed", "memberCount", "membership", "name", "online", "playerCount",
-            "realmId", "requested", "serving", "version"
+            "host", "hostPublicKey", "hostedMinutes", "hubReady", "invited", "joinPolicy", "listed", "memberCount", "membership", "name", "online",
+            "playerCount", "realmId", "requested", "serving", "version"
         ]);
         assert.deepEqual(reply.json.realm.host, { displayName: "Hosty" });
         assert.ok(!/\d{1,3}(\.\d{1,3}){3}/.test(JSON.stringify(reply.json)));

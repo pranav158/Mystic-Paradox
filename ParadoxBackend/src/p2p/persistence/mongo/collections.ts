@@ -18,6 +18,12 @@ export const P2PCollections = {
     // [2026-10-13 realms S3] One row per accepted host write besides inventory (security/hostWrites.ts): the tag behaviour
     // analysis and reversal of a cheating host's sessions work from.
     P2PHostWrites: "p2pHostWrites",
+    // [2026-10-17] The host policy's would-be refusals, one row per [HostPolicyObserve] line (observability/hostPolicyEvents.ts),
+    // for the per-host report; kept 90 days (ttlAt).
+    P2PHostPolicyEvents: "p2pHostPolicyEvents",
+    // [2026-10-17] Reversals of a session's host writes (controllers/realmHostReversal.ts): the plan, the backup of every document
+    // it changed and what was applied. _id = the session id (a session is reversed at most once).
+    P2PHostReversals: "p2pHostReversals",
     // [2026-10-14] One summary row per hunt and member, written when the hunt ends (observability/huntXpMonitor.ts): the per-hunt
     // XP record for behaviour analysis. _id = `${sessionId}:${member}`; kept about 400 days (ttlAt).
     P2PHuntXpSummaries: "p2pHuntXpSummaries",

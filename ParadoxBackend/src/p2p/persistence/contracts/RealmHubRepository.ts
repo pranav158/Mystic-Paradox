@@ -61,7 +61,8 @@ export interface RealmHubPresenceRecord {
     purgeAt?: string;
 }
 
-export type EntryRequestOutcome = "CREATED" | "REUSED" | "REENTERED";
+/** [2026-10-18] KEPT: an admitted entry whose route is up in this generation, left exactly as it was (see DecideEntryRequest). */
+export type EntryRequestOutcome = "CREATED" | "REUSED" | "KEPT" | "REENTERED";
 
 /** One member asking for a seat in a hub (see requestEntries). */
 export interface HubEntryRequest {
@@ -88,9 +89,10 @@ export interface RealmHubRepository {
     /**
      * The account asks to enter the hub, with no capacity check: production entries go through requestEntries, which checks the
      * hub's seats in the same step. No row: created PENDING (entryEpoch 1). A PENDING or TICKETED row that has not
-     * expired is reused (its expiry is only ever extended, its candidate and ticket stay valid). Any other row - ADMITTED,
-     * LOST, LEFT, EXPIRED, REMOVED or one that expired - starts a new entry: PENDING, a new candidate, entryEpoch + 1, the
-     * connection fields cleared. Membership and bans are the caller's check.
+     * expired is reused (its expiry is only ever extended, its candidate and ticket stay valid). An ADMITTED row with its
+     * route up (localBridgePort) in the same generation is kept as it is (KEPT: nothing written). Any other row - ADMITTED
+     * without a route or of another generation, LOST, LEFT, EXPIRED, REMOVED or one that expired - starts a new entry:
+     * PENDING, a new candidate, entryEpoch + 1, the connection fields cleared. Membership and bans are the caller's check.
      */
     requestEntry(input: {
         sessionId: string;
@@ -136,6 +138,12 @@ export interface RealmHubRepository {
     listByState(sessionId: string, generation: number, states: readonly RealmHubPresenceState[], limit: number,
         session?: ClientSession): Promise<RealmHubPresenceRecord[]>;
     countByState(sessionId: string, generation: number, states: readonly RealmHubPresenceState[], session?: ClientSession): Promise<number>;
+    /**
+     * [2026-10-17] Rows of the hub generation that departed at or after `since` (ISO-8601): LEFT by `leftAt`, LOST by `lostAt`. The
+     * hub's server keeps acting for them for a short grace (security/hubAuthorization.ts HUB_DEPARTED_MEMBER_GRACE_MS).
+     */
+    listDepartedSince(sessionId: string, generation: number, since: string, limit: number,
+        session?: ClientSession): Promise<RealmHubPresenceRecord[]>;
 
     /** PENDING or TICKETED and not expired -> TICKETED; the row then lives until `ticketExpiresAt` (if later). */
     markTicketed(input: SessionKey & { now: string; ticketExpiresAt: string }, session?: ClientSession): Promise<RealmHubPresenceRecord | undefined>;

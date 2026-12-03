@@ -60,6 +60,13 @@ export interface ProgressionTrackRepository {
      */
     setConfirmedFremiumRank(userId: string, progressionId: string, rank: number): Promise<ProgressionTrackRecord>;
 
+    /**
+     * [2026-10-29] The premium counterpart of setConfirmedFremiumRank (the game's premium rank confirm): confirmedPremiumRank with the
+     * same $max guard, never touching `progress` or confirmedFremiumRank. The caller (ConfirmPremiumProgressionRank) validates the rank
+     * and the premium pass first.
+     */
+    setConfirmedPremiumRank(userId: string, progressionId: string, rank: number): Promise<ProgressionTrackRecord>;
+
     /** Appends one raw mastery/objective event. Append-only — never updates or dedupes here. */
     appendObjectiveEvent(event: ProgressionObjectiveEventRecord): Promise<void>;
 
@@ -82,6 +89,14 @@ export interface ProgressionTrackRepository {
         reforge: WeaponReforgeState): Promise<ProgressionTrackRecord | undefined>;
 
     /**
+     * [2026-10-20] An operator lowering a weapon's level (services/weaponGrants.ts): writes `set` (progress and both confirmed ranks),
+     * only if the row still holds exactly `expectedProgress` / `expectedVersion` and has no open reforge. The XP ledger is left as it
+     * is: its grants stay applied once. Returns the row after the change, or undefined when the guard did not match.
+     */
+    lowerTrack(userId: string, progressionId: string, expectedProgress: number, expectedVersion: number,
+        set: { progress: number; confirmedFremiumRank: number; confirmedPremiumRank: number; updatedAt: string }): Promise<ProgressionTrackRecord | undefined>;
+
+    /**
      * [2026-10-11] Compare-and-set on the stored reforge: applies `set` to `reforge.*` only if the row's reforge has
      * `reforgeId` and every `expected` field still holds. Returns whether it applied.
      */
@@ -95,14 +110,26 @@ export interface ProgressionTrackRepository {
     claimPrestigeLevels(userId: string, progressionId: string, claimedBefore: number, levels: number, minProgress: number,
         session?: ClientSession): Promise<boolean>;
 
+    /**
+     * [2026-11-06] A premium-pass track's prestige claim (wallet.ts): adds `add.free` free shares to `prestigeClaimed` and `add.premium`
+     * premium shares to `prestigePremiumClaimed`, only if both still hold what was read (`before.premium` undefined: the row has no
+     * premium count yet) and progress is at least `minProgress`. The premium count is always written, from `premiumBase` when the row had
+     * none. Progress is never spent.
+     */
+    claimPrestigeShares(userId: string, progressionId: string, before: { free: number; premium: number | undefined }, premiumBase: number,
+        add: { free: number; premium: number }, minProgress: number, session?: ClientSession): Promise<boolean>;
+
     /** [2026-10-11] The stored state of the named objectives (missing ids are simply absent), inside a transaction. */
     getObjectives(userId: string, objectiveIds: string[], session?: ClientSession): Promise<ProgressionObjectiveRecord[]>;
 
     /**
      * [2026-10-11] setObjectiveIfGreater for a whole report in one bulk write ($max on value and completedCount, upsert),
      * inside the mastery report's transaction (controllers/masteryReport.ts).
+     * [2026-10-26] A row with `xpBar` (a mastery card's XP bar: value = progress in the bar, completedCount = its level) is one
+     * state instead: it replaces the stored pair only when its level is higher, or equal with a higher value, so a bar that
+     * filled and kept its remainder is stored, and a stale report still cannot lower it.
      */
-    mergeObjectives(userId: string, rows: { objectiveId: string; value: number; completedCount: number }[], session?: ClientSession): Promise<void>;
+    mergeObjectives(userId: string, rows: { objectiveId: string; value: number; completedCount: number; xpBar?: boolean }[], session?: ClientSession): Promise<void>;
 
     /**
      * [hardening 2026-07-26] Atomically applies `-amount` to `progress` via Mongo's native $inc,

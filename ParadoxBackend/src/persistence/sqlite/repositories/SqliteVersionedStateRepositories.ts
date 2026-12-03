@@ -13,7 +13,9 @@ import { ClientSession } from "mongodb";
 import { BountyStateRepository } from "../../contracts/BountyStateRepository";
 import { CooldownStateRepository } from "../../contracts/CooldownStateRepository";
 import { EscalationProgressRepository } from "../../contracts/EscalationProgressRepository";
-import { BountyStateRecord, CooldownStateRecord, EscalationProgressRecord } from "../../mapping/domainTypes";
+import { GauntletProgressRepository } from "../../contracts/GauntletProgressRepository";
+import { BountyStateRecord, CooldownStateRecord, EscalationProgressRecord, GauntletProgressRecord } from "../../mapping/domainTypes";
+import { GauntletProgressDocument, MapGauntletProgressDocument } from "../../mapping/gauntletProgressDocument";
 import { SqliteDatabase } from "../database";
 import { Doc, DocTable, RoundTrip } from "../docTable";
 import { IsDuplicateKeyError } from "../errors";
@@ -95,6 +97,36 @@ export class SqliteEscalationProgressRepository implements EscalationProgressRep
             },
             record, expectedVersion, (Doc) => this.MapDocument(Doc)
         ) as Promise<EscalationProgressRecord | undefined>;
+    }
+}
+
+// [2026-10-18] Gauntlet progress per account and season, _id = userId::seasonId (the Mongo repository's form).
+export class SqliteGauntletProgressRepository implements GauntletProgressRepository {
+    constructor(private readonly db: SqliteDatabase) {}
+
+    private RecordId(userId: string, seasonId: string): string {
+        return `${userId}::${seasonId}`;
+    }
+
+    async get(userId: string, seasonId: string): Promise<GauntletProgressRecord | undefined> {
+        return this.db.read(undefined, (c) => {
+            const Doc = Tables.gauntletProgress.get(c, this.RecordId(userId, seasonId));
+            return Doc === undefined ? undefined : MapGauntletProgressDocument(Doc);
+        });
+    }
+
+    async saveIfVersion(record: GauntletProgressRecord, expectedVersion: number | undefined): Promise<GauntletProgressRecord | undefined> {
+        return SaveIfVersion(
+            Tables.gauntletProgress, this.db, undefined, this.RecordId(record.userId, record.seasonId),
+            GauntletProgressDocument(record) as Doc, record, expectedVersion, (Doc) => MapGauntletProgressDocument(Doc)
+        ) as Promise<GauntletProgressRecord | undefined>;
+    }
+
+    async listSeason(seasonId: string, limit: number): Promise<GauntletProgressRecord[]> {
+        return this.db.read(undefined, (c) => Tables.gauntletProgress
+            .find(c, "seasonId = ? AND highestLevel > 0", [seasonId],
+                { orderBy: "highestLevel DESC, bestRemainingSec DESC, bestAt ASC", limit: Math.max(0, Math.floor(limit)) })
+            .map(MapGauntletProgressDocument));
     }
 }
 

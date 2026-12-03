@@ -16,8 +16,8 @@ import { DeriveIcePeerId } from "./transportPeerIds";
  * [2026-10-15] The host's daily premium draft token, end to end: the real authorization of a realm's Ramsgate hub, the real inventory
  * transaction (its onGrant decides again from the transaction's own reads), and a temporary SQLite realm for the repositories and the
  * idempotency ledger. [2026-10-16] Only the balance cap decides (no once-per-day rule, no day on the account): a later grant the same day
- * (the game's 17:00 UTC reset, its refund and re-draft) is accepted once the token was spent, two racing grants for one character end
- * with one token, an old record's day is ignored, the idempotent replay of an accepted transaction (with the token still held, and after
+ * (the game's 17:00 UTC reset, its refund and re-draft) is accepted once the token was spent, two racing grants for one character both
+ * land (the over-cap decision is logged, not refused, 2026-10-17), an old record's day is ignored, the idempotent replay of an accepted transaction (with the token still held, and after
  * it was spent), a changed body under a reused id, and the dedicated gameserver path, which the rule does not touch. The season's pass
  * name comes from game-data (.gamedata suffix).
  */
@@ -187,23 +187,30 @@ test("a new transaction the same UTC day is accepted once the earlier token was 
     });
 });
 
-test("a grant while the earlier token is still unspent is refused before the transaction, over the cap", async () => {
+// [2026-10-17] One rule set: the cap is logged as [HostPolicyObserve] at the early check and again inside the transaction, and the grant
+// goes through both times.
+test("a grant while the earlier token is still unspent is logged over the cap and granted anyway: the account holds two tokens (2026-10-17)", async () => {
     await WithScenario(async ({ realm, hub }) => {
         const First = Grant("character-member", "daily-5a");
         await Commit(await Authorize(hub, First), First);
         const Again = Grant("character-member", "daily-5b");
-        let Refused: any;
-        const Lines = await Capture(async () => { Refused = await Authorize(hub, Again); });
-        assert.ok(!("options" in Refused));
-        assert.equal(Refused.status, 403);
-        assert.equal(Refused.body.code, "P2P_HOST_GRANT_DENIED");
-        assert.equal(await Tokens(realm, "character-member"), 1);
-        assert.ok(Lines.some((line) => line.includes("[HostGrantDeny]") && line.includes("transaction=daily-5b") &&
+        let Authorized: any;
+        let Result: unknown;
+        const Lines = await Capture(async () => {
+            Authorized = await Authorize(hub, Again);
+            Result = await Commit(Authorized, Again);
+        });
+        assert.ok("options" in Authorized, "authorized: the cap is logged, not refused");
+        assert.ok(Result, "the transaction is accepted");
+        assert.equal(await Tokens(realm, "character-member"), 2);
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse grant") && line.includes("transaction=daily-5b") &&
             line.includes("draftPremium=OVER_BALANCE_CAP")), Lines.join("\n"));
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse draft premium") && line.includes("transaction=daily-5b") &&
+            line.includes("reason=OVER_BALANCE_CAP at=transaction")), Lines.join("\n"));
     });
 });
 
-test("two racing grants for one character end with one token: the second is refused inside its transaction and writes nothing", async () => {
+test("two racing grants for one character both land: the second is logged over the cap inside its transaction and its ledger row is kept (2026-10-17)", async () => {
     await WithScenario(async ({ realm, hub }) => {
         const First = Grant("character-member", "race-first");
         const Second = Grant("character-member", "race-second");
@@ -212,21 +219,15 @@ test("two racing grants for one character end with one token: the second is refu
         const SecondAuthorized = await Authorize(hub, Second);
         assert.ok("options" in FirstAuthorized && "options" in SecondAuthorized, "both pass the early check");
         await Commit(FirstAuthorized, First);
-        let Refused: unknown;
-        let Denial: any;
+        let Failure: unknown;
         const Lines = await Capture(async () => {
-            Refused = await Commit(SecondAuthorized, Second).then(() => undefined, (Err: unknown) => Err);
-            // The route maps the refusal to a response in the same request, so its [HostGrantDeny] line is written here.
-            if (Refused instanceof Error) Denial = SecondAuthorized.errorResponse(Refused);
+            Failure = await Commit(SecondAuthorized, Second).then(() => undefined, (Err: unknown) => Err);
         });
-        assert.ok(Refused instanceof Error, "the second grant is refused in its transaction");
-        assert.equal(Refused.message, "P2P_LOOT_GRANT_DRAFT_PREMIUM_OVER_BALANCE_CAP");
-        assert.equal(Denial?.status, 403);
-        assert.equal(Denial?.body.code, "P2P_LOOT_GRANT_DRAFT_PREMIUM_OVER_BALANCE_CAP");
-        assert.equal(await Tokens(realm, "character-member"), 1, "the first grant stands, the second adds nothing");
-        assert.equal(await realm.repos.inventoryTransactions.findRecord(MEMBER, "character-member", "race-second"), undefined,
-            "the refused transaction's ledger row is rolled back");
-        assert.ok(Lines.some((line) => line.includes("[HostGrantDeny]") && line.includes("transaction=race-second") &&
+        assert.equal(Failure, undefined, "the second grant is not refused in its transaction");
+        assert.equal(await Tokens(realm, "character-member"), 2, "both grants stand");
+        const Stored = await realm.repos.inventoryTransactions.findRecord(MEMBER, "character-member", "race-second");
+        assert.equal(Stored?.status, "completed", "the second transaction is recorded as completed");
+        assert.ok(Lines.some((line) => line.includes("[HostPolicyObserve] would refuse draft premium") && line.includes("transaction=race-second") &&
             line.includes("reason=OVER_BALANCE_CAP at=transaction")), Lines.join("\n"));
     });
 });

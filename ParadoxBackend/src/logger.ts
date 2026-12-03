@@ -33,12 +33,15 @@ const FILE_LOG = path.resolve(process.cwd(), "../debug/metagame/metagame.log");
 // controlled independently via LOG_LEVEL. Both transports are now unconditional.
 // [2026-10-10] ...except under the node test runner (it sets NODE_TEST_CONTEXT in every test process): `npm test` runs
 // from ParadoxBackend, so FILE_LOG is the RUNNING Metagame's log, and `append: false` emptied it on every test run.
+// [2026-11-02] requestId (the mixin below) is left out of both printed logs: pino-pretty wrote it as a
+// second line under every message, half of all lines. The [REQ]/[RES] lines carry it inline.
+const PRINTED_LOG_IGNORE = "pid,hostname,requestId";
 const ConsoleTarget = {
   target: "pino-pretty",
   options: {
     colorize: true,
     translateTime: "HH:MM:ss",
-    ignore: "pid,hostname",
+    ignore: PRINTED_LOG_IGNORE,
   },
 };
 // [2026-10-13] Only the server itself starts a fresh log. Any other process that loads this module - a diagnostic or
@@ -51,7 +54,7 @@ const FileTarget = {
   options: {
     colorize: false,
     translateTime: "SYS:standard",
-    ignore: "pid,hostname",
+    ignore: PRINTED_LOG_IGNORE,
     destination: FILE_LOG,
     mkdir: true,
     append: !IsServerEntry,

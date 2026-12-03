@@ -10,14 +10,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
     AcceptedWeeklyStampsMs,
+    ApplyBountyDelete,
+    BOUNTY_DELETE_RETENTION_MS,
+    BountyDeleteIds,
     BountyGroupCounts,
     BountySaveValidationError,
     BountyStatePayload,
     ClampHostObjectiveProgress,
     DefaultDraftData,
     FindFundableSeasonClaim,
+    HostBountyDeleteSummary,
     HostBountyWriteSummary,
     InferBountyGroup,
+    IsAcceptedWeeklyStampMs,
     IsAuthorizedBountyReader,
     IsAuthorizedBountyWriter,
     IsHostBountyWriter,
@@ -29,6 +34,7 @@ import {
     NewlyClaimedBountyIds,
     ParseWeeklyBountyId,
     PlanHostBountySave,
+    WEEKLY_CHALLENGE_WEEKS,
     WEEKLY_INSTANCES_PER_WINDOW,
     WEEKLY_PREVIOUS_WINDOW_GRACE_MS,
     WeeklyScheduleStampMs,
@@ -102,7 +108,7 @@ test("the weekly seed is stored and served back with its draft data", () => {
     const Weekly = { current_draft_choices: [], previous_draft_selections: [], bronze_count: 0, silver_count: 0, gold_count: 0 };
     const Record = Apply(undefined, { bounties: Seed, draft_data_weekly: Weekly });
     assert.equal(Record.updateVersion, 1);
-    assert.deepEqual(BountyGroupCounts(Record), { base: 0, daily: 0, weekly: 2, unassigned: 0, claimed: 0, credited: 0 });
+    assert.deepEqual(BountyGroupCounts(Record), { base: 0, daily: 0, weekly: 2, unassigned: 0, claimed: 0, credited: 0, deleted: 0 });
     const Payload = BountyStatePayload(Record) as any;
     assert.deepEqual(Payload.bounties, Seed);
     assert.deepEqual(Payload.draft_data_weekly, Weekly);
@@ -383,11 +389,14 @@ test("the host-write summary caps the claimed id list but not the count", () => 
 });
 
 // ---- host limits (2026-10-13 realms S3 limits) ---------------------------------------------------------------------------
-// The weekly season challenges are a fixed schedule (11 weeks x 10 per hunt-pass window, every instance stamped window start +
-// 7 days x (week-1)), so a host's save is held to it: no re-stamp or drop of a claimed instance, no invented ids, progress capped.
+// The weekly season challenges are a fixed schedule (13 weeks x 10 per hunt-pass window, every instance stamped at its week's
+// schedule stamp, window start + 7 days x (week-1)), so a host's save is held to it: no re-stamp or drop of a claimed instance,
+// no invented ids, progress capped. [2026-10-30] A stamp anywhere inside its week's seven days is on schedule (see the
+// in-week tests below).
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const WEEK_LENGTH_MS = 7 * DAY_MS;
 // 13 Oct 2026 18:00 UTC is week 11 of the window 2026-07-30T17:00Z .. 2026-10-22T17:00Z (anchor 2024-09-26T17:00Z, 84-day cycles).
 const H_NOW = "2026-10-13T18:00:00.000Z";
 const H_NOW_MS = Date.parse(H_NOW);
@@ -409,10 +418,10 @@ function Chal(week: number, slot: number, options: { progress?: number; claimed?
     };
 }
 
-/** All 110 instances of the window that starts at `startMs`, unclaimed, on schedule. */
+/** All 130 instances of the window that starts at `startMs`, unclaimed, on schedule. */
 function Seed(startMs = WINDOW.startMs) {
     const List = [];
-    for (let Week = 1; Week <= 11; Week++) {
+    for (let Week = 1; Week <= WEEKLY_CHALLENGE_WEEKS; Week++) {
         for (let Slot = 1; Slot <= 10; Slot++) List.push(Chal(Week, Slot, { stamp: Iso(WeeklyScheduleStampMs(startMs, Week)) }));
     }
     return List;
@@ -430,12 +439,15 @@ function SeededHost(at = H_NOW) {
     return HostApply(undefined, { bounties: Seed(), draft_data_weekly: DefaultDraftData() }, at).record;
 }
 
-test("the schedule hangs on the served pass window: week 1 is its start, week 11 is 70 days in", () => {
+test("the schedule hangs on the served pass window: week 1 is its start, week 11 is 70 days in, week 13 its end", () => {
     assert.equal(Iso(WINDOW.startMs), "2026-07-30T17:00:00.000Z");
     assert.equal(Iso(WINDOW.endMs), "2026-10-22T17:00:00.000Z");
     assert.equal(ScheduleStamp(1), "2026-07-30T17:00:00.000Z");
     assert.equal(ScheduleStamp(5), "2026-08-27T17:00:00.000Z");
     assert.equal(ScheduleStamp(11), "2026-10-08T17:00:00.000Z");
+    assert.equal(ScheduleStamp(13), "2026-10-22T17:00:00.000Z");
+    assert.equal(WEEKLY_CHALLENGE_WEEKS, 13);
+    assert.equal(WEEKLY_INSTANCES_PER_WINDOW, 130);
 });
 
 test("every real weekly id parses; week, slot and the trailing index have to agree", () => {
@@ -448,8 +460,14 @@ test("every real weekly id parses; week, slot and the trailing index have to agr
         "43_10_5_Challenge_Season_Damage_ChainBlades_SingleFight_Penalty-season43-9",
         "43_11_6_Challenge_Season_KillBehemoth_Blaze_FrostWepx2-season43-10",
         "43_11_10_Challenge_Season_Trials_Break_All-season43-10",
+        // [2026-10-22] season 43's weeks 12 and 13, from live host saves (refused until today)
+        "43_12_1_Challenge_Season_Spend_Aethersparks-season43-11",
+        "43_12_8_Challenge_Season_Gauntlet_Damage_Part-season43-11",
+        "43_13_3_Challenge_Season_Damage_Thorns_Shadowcat_1Fight-season43-12",
+        "43_13_10_Challenge_Season_Shockmane_Alpha_Dodges-season43-12",
     ];
     for (const Id of Real) assert.ok(ParseWeeklyBountyId(Id), Id);
+    assert.deepEqual(ParseWeeklyBountyId("43_13_10_Challenge_Season_Shockmane_Alpha_Dodges-season43-12"), { season: 43, week: 13, slot: 10 });
     assert.deepEqual(ParseWeeklyBountyId("43_11_10_Challenge_Season_Trials_Break_All-season43-10"), { season: 43, week: 11, slot: 10 });
     assert.deepEqual(ParseWeeklyBountyId(WeeklyId(1, 1)), { season: 43, week: 1, slot: 1 });
 });
@@ -461,7 +479,7 @@ test("ids that cannot be a real weekly instance do not parse", () => {
         "26_11_7_Challenge_Season_BreakParts_Firesacs_Aether_Sally_Terra",      // the tuning template id: no -season suffix
         "43_5_5_Challenge_Season_BigHit_Axe-season43-5",                        // trailing index must be week-1
         "43_5_5_Challenge_Season_BigHit_Axe-season43-3",
-        "43_12_1_Challenge_Season_X-season43-11",                               // week 12
+        "43_14_1_Challenge_Season_X-season43-13",                               // week 14
         "43_0_1_Challenge_Season_X-season43-0",                                 // week 0
         "43_5_11_Challenge_Season_X-season43-4",                                // slot 11
         "43_5_0_Challenge_Season_X-season43-4",                                 // slot 0
@@ -527,9 +545,9 @@ test("a host's weekly seed on schedule is stored exactly like a dedicated server
     const Body = { bounties: Seed(), draft_data_weekly: DefaultDraftData() };
     const Host = HostApply(undefined, Body);
     const Dedicated = MergeBountyState(USER, undefined, Body, H_NOW);
-    assert.equal(Host.record.bounties.length, 110);
+    assert.equal(Host.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
     assert.deepEqual(Host.record, Dedicated.record);
-    assert.equal(Host.summary.incoming, 110);
+    assert.equal(Host.summary.incoming, WEEKLY_INSTANCES_PER_WINDOW);
     assert.deepEqual(Host.summary.host, { keptClaimedWeekly: 0, ignoredWeekly: 0, clampedProgress: 0, keptClaimedWeeklyIds: [], ignoredWeeklyIds: [] });
     assert.equal(Dedicated.summary.host, undefined, "a dedicated save carries no host adjustments");
 
@@ -563,7 +581,7 @@ test("a host cannot re-stamp a claimed weekly instance: it stays as stored, clai
         assert.deepEqual(Result.summary.host?.keptClaimedWeeklyIds, [Id], Label);
         assert.equal(Result.summary.host?.ignoredWeekly, 0, Label);
         assert.equal(FindFundableSeasonClaim(Result.record), undefined, Label);
-        assert.equal(Result.record.bounties.length, 110, Label);
+        assert.equal(Result.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW, Label);
         assert.equal(Result.record.updateVersion, Record.updateVersion + 1, "the save still applied");
     }
     // The dedicated merge is unchanged: a different stamp is a new instance, unclaimed and uncredited, claimable again.
@@ -600,10 +618,10 @@ test("a claimed weekly instance cannot be dropped by omission and re-added uncla
     let Record = HostApply(SeededHost(), { bounties: [Chal(5, 5, { progress: 1, claimed: true })] }, "2026-10-13T18:05:00.000Z").record;
     Record = WithRewardCredit(Record, Id, CREDIT);
 
-    // The host's whole-list save leaves the claimed instance out (and the other 108 unclaimed ones, which a replace may drop as before).
+    // The host's whole-list save leaves the claimed instance out (and the other 128 unclaimed ones, which a replace may drop as before).
     const Omit = HostApply(Record, { bounties: [Chal(5, 6, { progress: 2 })], draft_data_weekly: Weekly }, "2026-10-13T18:10:00.000Z");
     assert.equal(Omit.summary.mode, "replace");
-    assert.equal(Omit.summary.removed, 108);
+    assert.equal(Omit.summary.removed, WEEKLY_INSTANCES_PER_WINDOW - 2);
     assert.equal(Omit.record.bounties.length, 2);
     assert.equal(Find(Omit.record, Id)?.bounty.claimed, true);
     assert.equal(Find(Omit.record, Id)?.rewardCredit?.transactionId, "T1");
@@ -629,7 +647,7 @@ test("an ignored entry that a replace-mode host save names stays as stored, and 
     const Stored = SeededHost();
     const Result = HostApply(Stored, { bounties: [Chal(5, 5, { stamp: H_NOW, claimed: true }), Chal(5, 6, { progress: 4 })], draft_data_weekly: DefaultDraftData() });
     assert.equal(Result.summary.incoming, 2);
-    assert.equal(Result.summary.removed, 108);
+    assert.equal(Result.summary.removed, WEEKLY_INSTANCES_PER_WINDOW - 2);
     assert.equal(Result.summary.host?.ignoredWeekly, 1);
     assert.equal(Find(Result.record, WeeklyId(5, 5))?.bounty.drafted_timestamp, ScheduleStamp(5), "the named but ignored instance stays as stored");
     assert.equal(Find(Result.record, WeeklyId(5, 5))?.bounty.claimed, false);
@@ -721,13 +739,189 @@ test("the previous window's schedule is tolerated for two hours after the roll a
     assert.equal(Find(OnTime.record, Id)?.bounty.drafted_timestamp, NewStamp);
 });
 
+// ---- [2026-10-30] a stamp anywhere inside its week ----------------------------------------------------------------------
+// The game does not always stamp a weekly instance on the schedule's own instant; it can stamp it at any moment of its week.
+// Every accepted stamp is inside a week's seven days (from its schedule stamp, the end exclusive). A claimed instance
+// stays final inside its window, and the cap counts each instance once however often its stamp moves inside its week.
+
+const InWeek = (week: number, offsetMs: number, windowStartMs = WINDOW.startMs) => Iso(WeeklyScheduleStampMs(windowStartMs, week) + offsetMs);
+
+test("a stamp inside a week's seven days is accepted; the millisecond before the week and the week's end are not", () => {
+    const Week5 = WeeklyScheduleStampMs(WINDOW.startMs, 5);
+    assert.equal(IsAcceptedWeeklyStampMs(5, Week5, H_NOW_MS), true, "the schedule's own instant");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Week5 + 3 * DAY_MS + 12345, H_NOW_MS), true, "a stamp in the middle of the week");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Week5 + WEEK_LENGTH_MS - 1, H_NOW_MS), true, "the week's last millisecond");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Week5 - 1, H_NOW_MS), false, "the last millisecond of week 4");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Week5 + WEEK_LENGTH_MS, H_NOW_MS), false, "the first millisecond of week 6");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Number.NaN, H_NOW_MS), false, "an unreadable stamp");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Week5 + 3 * DAY_MS, ROLL_MS + 3 * HOUR_MS), false, "the old window's week, three hours after the roll");
+    // Week 13 is stamped at the window's end; its span is the first week of the next window.
+    assert.equal(IsAcceptedWeeklyStampMs(13, WINDOW.endMs + 2 * DAY_MS, H_NOW_MS), true, "week 13 inside its span");
+    assert.equal(IsAcceptedWeeklyStampMs(13, WINDOW.endMs + WEEK_LENGTH_MS, H_NOW_MS), false, "after week 13's span");
+});
+
+test("the previous window's week spans are accepted for two hours after a roll, with the same in-week range", () => {
+    const Start = WeeklyScheduleStampMs(WINDOW.startMs, 5);
+    assert.equal(IsAcceptedWeeklyStampMs(5, Start + WEEK_LENGTH_MS - 1, ROLL_MS + HOUR_MS), true, "the old week's last millisecond, in the grace");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Start + 3 * DAY_MS, ROLL_MS - 1), true, "the last instant before the roll: the current window");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Start + 3 * DAY_MS, ROLL_MS + WEEKLY_PREVIOUS_WINDOW_GRACE_MS), false, "not after the grace");
+    assert.equal(IsAcceptedWeeklyStampMs(5, Start - 1, ROLL_MS + HOUR_MS), false, "the millisecond before the old week");
+});
+
+test("a host's weekly entry stamped inside its week is stored with that stamp, not refused as off-schedule", () => {
+    const Id = WeeklyId(2, 1);
+    const Stamp = InWeek(2, DAY_MS + 4321);
+    const Saved = HostApply(undefined, { bounties: [Chal(2, 1, { stamp: Stamp, progress: 3 })] }, "2026-10-13T18:05:00.000Z");
+    assert.equal(Saved.summary.host?.ignoredWeekly, 0);
+    assert.equal(Saved.summary.host?.ignoredWeeklyNotes, undefined);
+    assert.equal(Find(Saved.record, Id)?.bounty.drafted_timestamp, Stamp);
+    assert.equal(Find(Saved.record, Id)?.bounty.objectives[0].progress, 3);
+    // The claim on that stamp is accepted and fundable once.
+    const Claim = HostApply(Saved.record, { bounties: [Chal(2, 1, { stamp: Stamp, progress: 4, claimed: true })] }, "2026-10-13T18:10:00.000Z");
+    assert.deepEqual(NewlyClaimedBountyIds(Claim.record), [Id]);
+    assert.equal(FindFundableSeasonClaim(Claim.record)?.bounty.bounty_id, Id);
+});
+
+test("a host's weekly stamp the millisecond before its week, or at the next week's start, is refused with its reason", () => {
+    const Week5 = WeeklyScheduleStampMs(WINDOW.startMs, 5);
+    for (const Stamp of [Iso(Week5 - 1), Iso(Week5 + WEEK_LENGTH_MS)]) {
+        const Result = HostApply(undefined, { bounties: [{ ...Chal(5, 5), drafted_timestamp: Stamp, claimed: true }] }, "2026-10-13T18:05:00.000Z");
+        assert.equal(Result.record.bounties.length, 0, Stamp);
+        assert.equal(Result.summary.host?.ignoredWeekly, 1, Stamp);
+        assert.deepEqual(Result.summary.host?.ignoredWeeklyNotes, [`${WeeklyId(5, 5)}: off-schedule stamp stamp=${Stamp}`], Stamp);
+        assert.equal(FindFundableSeasonClaim(Result.record), undefined, Stamp);
+    }
+});
+
+test("an unclaimed weekly instance moves to a later stamp inside its week; an earlier one inside the week is ignored", () => {
+    const Id = WeeklyId(5, 5);
+    const Moved = InWeek(5, 2 * DAY_MS);
+    const Re = HostApply(SeededHost(), { bounties: [Chal(5, 5, { stamp: Moved, progress: 1 })] }, "2026-10-13T18:05:00.000Z");
+    assert.equal(Re.summary.host?.ignoredWeekly, 0);
+    assert.equal(Find(Re.record, Id)?.bounty.drafted_timestamp, Moved);
+    assert.equal(Re.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
+    const Earlier = InWeek(5, DAY_MS);
+    const Back = HostApply(Re.record, { bounties: [Chal(5, 5, { stamp: Earlier, progress: 9, claimed: true })] }, "2026-10-13T18:10:00.000Z");
+    assert.equal(Back.summary.host?.ignoredWeekly, 1);
+    assert.deepEqual(Back.summary.host?.ignoredWeeklyNotes, [`${Id}: older than the stored stamp stamp=${Earlier}`]);
+    assert.equal(Find(Back.record, Id)?.bounty.drafted_timestamp, Moved);
+    assert.equal(Find(Back.record, Id)?.bounty.claimed, false);
+    const Claim = HostApply(Re.record, { bounties: [Chal(5, 5, { stamp: Moved, progress: 1, claimed: true })] }, "2026-10-13T18:12:00.000Z");
+    assert.deepEqual(NewlyClaimedBountyIds(Claim.record), [Id]);
+    assert.equal(FindFundableSeasonClaim(Claim.record)?.bounty.bounty_id, Id);
+});
+
+test("a claimed weekly instance is kept when its id comes back unclaimed, or claimed again, with another stamp inside the same week", () => {
+    const Id = WeeklyId(5, 5);
+    let Record = HostApply(SeededHost(), { bounties: [Chal(5, 5, { progress: 1, claimed: true })] }, "2026-10-13T18:05:00.000Z").record;
+    Record = WithRewardCredit(Record, Id, CREDIT);
+    const Back = HostApply(Record, { bounties: [Chal(5, 5, { stamp: InWeek(5, 4 * DAY_MS + 99), progress: 0, claimed: false })] }, "2026-10-13T18:10:00.000Z");
+    const Kept = Find(Back.record, Id)!;
+    assert.equal(Kept.bounty.claimed, true);
+    assert.equal(Kept.bounty.drafted_timestamp, ScheduleStamp(5), "the stored stamp, not the other one");
+    assert.equal(Kept.bounty.objectives[0].progress, 1);
+    assert.equal(Kept.rewardCredit?.transactionId, "T1");
+    assert.equal(Kept.claimedAt, "2026-10-13T18:05:00.000Z");
+    assert.equal(Back.summary.host?.keptClaimedWeekly, 1);
+    assert.deepEqual(Back.summary.host?.keptClaimedWeeklyIds, [Id]);
+    assert.equal(Back.summary.host?.ignoredWeekly, 0);
+    assert.equal(FindFundableSeasonClaim(Back.record), undefined);
+
+    // Claimed again on yet another stamp of the week: still the one claim, so nothing is claimed afresh and nothing is fundable.
+    const Again = HostApply(Back.record, { bounties: [Chal(5, 5, { stamp: InWeek(5, 6 * DAY_MS), progress: 1, claimed: true })] }, "2026-10-13T18:15:00.000Z");
+    assert.equal(Find(Again.record, Id)?.bounty.drafted_timestamp, ScheduleStamp(5));
+    assert.equal(Find(Again.record, Id)?.claimedAt, "2026-10-13T18:05:00.000Z");
+    assert.equal(Again.summary.host?.keptClaimedWeekly, 1);
+    assert.deepEqual(NewlyClaimedBountyIds(Again.record), []);
+    assert.equal(FindFundableSeasonClaim(Again.record), undefined);
+});
+
+test("a claimed instance keeps its slot in a full window when its id comes back with other in-week stamps", () => {
+    const Full = SeededHost();
+    const Claimed = HostApply(Full, { bounties: [Chal(5, 5, { progress: 1, claimed: true })] }, "2026-10-13T18:05:00.000Z").record;
+    const Back = HostApply(Claimed, {
+        bounties: [Chal(5, 5, { stamp: InWeek(5, DAY_MS) }), Chal(5, 5, { stamp: InWeek(5, 2 * DAY_MS), claimed: true })]
+    }, "2026-10-13T18:10:00.000Z");
+    assert.equal(Back.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
+    assert.equal(Back.summary.host?.keptClaimedWeekly, 2);
+    assert.equal(Back.summary.host?.ignoredWeekly, 0);
+    assert.equal(Find(Back.record, WeeklyId(5, 5))?.bounty.drafted_timestamp, ScheduleStamp(5));
+});
+
+test("the cap counts each instance once: an in-week re-stamp of a stored instance takes no extra slot", () => {
+    const Nearly = HostApply(undefined, { bounties: Seed().slice(0, WEEKLY_INSTANCES_PER_WINDOW - 1) }).record;
+    assert.equal(Nearly.bounties.length, WEEKLY_INSTANCES_PER_WINDOW - 1);
+    const Moved = HostApply(Nearly, { bounties: [Chal(1, 1, { stamp: InWeek(1, DAY_MS) }), Chal(13, 9, { stamp: InWeek(13, 5 * DAY_MS) })] });
+    assert.equal(Moved.summary.host?.ignoredWeekly, 0);
+    assert.equal(Moved.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW - 1);
+    const Added = HostApply(Moved.record, { bounties: [Chal(13, 10)] });
+    assert.equal(Added.summary.host?.ignoredWeekly, 0, "the last free slot is still free");
+    assert.equal(Added.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
+    const Extra = HostApply(Added.record, { bounties: [Chal(2, 1, { name: "Invented" })] });
+    assert.equal(Extra.summary.host?.ignoredWeekly, 1);
+    assert.equal(Extra.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
+});
+
+test("week 13 keeps its window: an in-week stamp of its span is the same window's instance, and a stamp after the span is refused", () => {
+    const Week13 = WeeklyScheduleStampMs(WINDOW.startMs, 13);
+    assert.equal(Week13, WINDOW.endMs, "the schedule's own formula puts week 13 at the window's end");
+    const Full = SeededHost();
+    const Inside = InWeek(13, 2 * DAY_MS);
+    const Moved = HostApply(Full, { bounties: [Chal(13, 1, { stamp: Inside, progress: 2 })] });
+    assert.equal(Moved.summary.host?.ignoredWeekly, 0);
+    assert.equal(Find(Moved.record, WeeklyId(13, 1))?.bounty.drafted_timestamp, Inside);
+    assert.equal(Moved.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW, "counted once, under its window");
+    const After = HostApply(Full, { bounties: [Chal(13, 1, { stamp: Iso(Week13 + WEEK_LENGTH_MS), claimed: true })] });
+    assert.equal(After.summary.host?.ignoredWeekly, 1);
+    assert.equal(Find(After.record, WeeklyId(13, 1))?.bounty.claimed, false);
+});
+
+test("after a roll the old window's week takes any stamp inside that week for two hours, and none after", () => {
+    // The window that ends at ROLL_MS is the old one: its week 5 spans [week 5 schedule, +7 days).
+    const OldInWeek = InWeek(5, 3 * DAY_MS + 777);
+    const Inside = HostApply(undefined, { bounties: [Chal(5, 5, { stamp: OldInWeek, progress: 2 })] }, RollPlus(119));
+    assert.equal(Inside.summary.host?.ignoredWeekly, 0);
+    assert.equal(Find(Inside.record, WeeklyId(5, 5))?.bounty.drafted_timestamp, OldInWeek);
+    const Outside = HostApply(undefined, { bounties: [Chal(5, 5, { stamp: OldInWeek, progress: 2 })] }, RollPlus(120));
+    assert.equal(Outside.summary.host?.ignoredWeekly, 1);
+    assert.equal(Outside.record.bounties.length, 0);
+    const LastMs = InWeek(5, WEEK_LENGTH_MS - 1);
+    const Last = HostApply(undefined, { bounties: [Chal(5, 5, { stamp: LastMs })] }, RollPlus(10));
+    assert.equal(Last.summary.host?.ignoredWeekly, 0, "the old week's last millisecond, inside the grace");
+});
+
+test("a claimed instance of the old window stays final inside that window's grace: another stamp of the same week cannot replace it", () => {
+    const Id = WeeklyId(5, 5);
+    const Old = MergeBountyState(USER, undefined, { bounties: [Chal(5, 5, { progress: 1, claimed: true, stamp: InWeek(5, DAY_MS) })] }, "2026-08-28T00:00:00.000Z").record;
+    const Re = HostApply(Old, { bounties: [Chal(5, 5, { stamp: InWeek(5, 4 * DAY_MS), progress: 5 })] }, RollPlus(10));
+    assert.equal(Re.summary.host?.keptClaimedWeekly, 1);
+    assert.equal(Find(Re.record, Id)?.bounty.drafted_timestamp, InWeek(5, DAY_MS));
+    assert.equal(Find(Re.record, Id)?.bounty.claimed, true);
+    assert.equal(Find(Re.record, Id)?.bounty.objectives[0].progress, 1);
+    // The new window's instance of the same id is still a legitimate replacement at the roll.
+    const Fresh = HostApply(Old, { bounties: [Chal(5, 5, { stamp: ScheduleStamp(5, ROLL_MS) })] }, RollPlus(11));
+    assert.equal(Fresh.summary.host?.keptClaimedWeekly, 0);
+    assert.equal(Find(Fresh.record, Id)?.bounty.drafted_timestamp, ScheduleStamp(5, ROLL_MS));
+    assert.equal(Find(Fresh.record, Id)?.bounty.claimed, false);
+});
+
+test("a claimed weekly instance stamped anywhere in an accepted week is protected from being dropped", () => {
+    const Entry = (bounty: Record<string, any>): StoredBounty => ({ group: "weekly", bounty });
+    assert.equal(IsProtectedClaimedWeekly(Entry(Chal(5, 5, { claimed: true, stamp: InWeek(5, 6 * DAY_MS) })), H_NOW_MS), true);
+    assert.equal(IsProtectedClaimedWeekly(Entry(Chal(5, 5, { claimed: true, stamp: InWeek(4, 6 * DAY_MS) })), H_NOW_MS), false, "another week's span");
+    assert.equal(IsProtectedClaimedWeekly(Entry(Chal(5, 5, { claimed: true, stamp: InWeek(5, 6 * DAY_MS, PREVIOUS_START) })), H_NOW_MS), false, "an older window's week, with no grace");
+    assert.equal(IsProtectedClaimedWeekly(Entry(Chal(5, 5, { claimed: true, stamp: InWeek(5, 6 * DAY_MS) })), ROLL_MS + HOUR_MS), true, "the grace: the old window's week");
+    assert.equal(IsProtectedClaimedWeekly(Entry(Chal(5, 5, { claimed: true, stamp: InWeek(5, 6 * DAY_MS) })), ROLL_MS + 3 * HOUR_MS), false, "and not after it");
+    assert.equal(IsProtectedClaimedWeekly(Entry(Chal(13, 2, { claimed: true, stamp: InWeek(13, 2 * DAY_MS) })), H_NOW_MS), true, "week 13's span at the window's end");
+});
+
 test("invented weekly ids are not stored: bad shape, wrong week or index, off-schedule stamp", () => {
     const Valid = Chal(5, 5);
     const Bad = [
         { ...Valid, bounty_id: "Challenge_Season_Fake" },
         { ...Valid, bounty_id: "43_5_5_Challenge_Season_BigHit_Axe" },
         { ...Valid, bounty_id: "43_5_5_Challenge_Season_BigHit_Axe-season43-5" },
-        { ...Valid, bounty_id: "43_12_1_Challenge_Season_X-season43-11", drafted_timestamp: ScheduleStamp(12) },
+        { ...Valid, bounty_id: "43_14_1_Challenge_Season_X-season43-13", drafted_timestamp: ScheduleStamp(14) },
         { ...Valid, bounty_id: "43_5_11_Challenge_Season_X-season43-4" },
         { ...Valid, bounty_id: "43_5_5_Challenge_Season_Big-Hit-season43-4" },
         { ...Valid, bounty_id: "xx43_5_6_Challenge_Season_X-season43-4" },
@@ -770,12 +964,12 @@ test("a bounty is filed by its id for a host, so no other id becomes a fundable 
     assert.deepEqual(Dedicated.bounties.map((Entry) => Entry.group), ["weekly", "weekly"]);
 });
 
-test("a window holds 110 weekly instances: a host cannot make an account hold more", () => {
+test("a window holds 130 weekly instances: a host cannot make an account hold more", () => {
     const Full = SeededHost();
     assert.equal(Full.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
     const Invented = Chal(1, 1, { name: "Invented" });
     const Refused = HostApply(Full, { bounties: [{ ...Invented, claimed: true }] });
-    assert.equal(Refused.record.bounties.length, 110);
+    assert.equal(Refused.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
     assert.equal(Refused.summary.host?.ignoredWeekly, 1);
     assert.equal(Find(Refused.record, Invented.bounty_id), undefined);
     // An instance that is stored is not new: it can still be updated while the window is full.
@@ -783,31 +977,31 @@ test("a window holds 110 weekly instances: a host cannot make an account hold mo
     assert.equal(Update.summary.host?.ignoredWeekly, 0);
     assert.equal(Find(Update.record, WeeklyId(1, 1))?.bounty.objectives[0].progress, 5);
     // With one slot left a new id is accepted, and the next one is not.
-    const Nearly = HostApply(undefined, { bounties: Seed().slice(0, 109) }).record;
+    const Nearly = HostApply(undefined, { bounties: Seed().slice(0, WEEKLY_INSTANCES_PER_WINDOW - 1) }).record;
     const Added = HostApply(Nearly, { bounties: [Invented] });
-    assert.equal(Added.record.bounties.length, 110);
+    assert.equal(Added.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
     assert.equal(Added.summary.host?.ignoredWeekly, 0);
     const Extra = HostApply(Added.record, { bounties: [Chal(2, 1, { name: "Invented2" })] });
-    assert.equal(Extra.record.bounties.length, 110);
+    assert.equal(Extra.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
     assert.equal(Extra.summary.host?.ignoredWeekly, 1);
 });
 
-test("the cap is per window: a roll makes room for the new window's 110, and the grace stamps do not add an 111th to the old one", () => {
+test("the cap is per window: a roll makes room for the new window's 130, and the grace stamps do not add a 131st to the old one", () => {
     const Old = SeededHost();                                   // the window that ends at ROLL_MS, full
     // 30 minutes after the roll the old schedule is still accepted - but the old window is full.
     const Invented = HostApply(Old, { bounties: [Chal(1, 1, { name: "Invented" })] }, RollPlus(30));
     assert.equal(Invented.summary.host?.ignoredWeekly, 1);
-    assert.equal(Invented.record.bounties.length, 110);
-    // The whole new schedule replaces the old instances one by one (110 stored, none kept).
+    assert.equal(Invented.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
+    // The whole new schedule replaces the old instances one by one (130 stored, none kept).
     const Rolled = HostApply(Old, { bounties: Seed(ROLL_MS), draft_data_weekly: DefaultDraftData() }, RollPlus(31));
-    assert.equal(Rolled.record.bounties.length, 110);
+    assert.equal(Rolled.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
     assert.equal(Rolled.summary.host?.ignoredWeekly, 0);
     assert.equal(Rolled.summary.host?.keptClaimedWeekly, 0);
     assert.ok(Rolled.record.bounties.every((Entry) => Date.parse(Entry.bounty.drafted_timestamp) >= ROLL_MS));
     // The new window is now full too.
     const Extra = HostApply(Rolled.record, { bounties: [Chal(1, 1, { name: "Invented", stamp: ScheduleStamp(1, ROLL_MS) })] }, RollPlus(32));
     assert.equal(Extra.summary.host?.ignoredWeekly, 1);
-    assert.equal(Extra.record.bounties.length, 110);
+    assert.equal(Extra.record.bounties.length, WEEKLY_INSTANCES_PER_WINDOW);
 });
 
 test("a host flooding new bounties cannot evict claimed weekly instances from the capped list; the dedicated merge still evicts the oldest claimed", () => {
@@ -898,4 +1092,182 @@ test("a malformed host save is rejected like a dedicated one, before anything is
     assert.throws(() => HostApply(undefined, { bounties: [{ objectives: [] }] }), BountySaveValidationError);
     assert.throws(() => HostApply(undefined, { bounties: [], draft_data_daily: [] }), BountySaveValidationError);
     assert.throws(() => HostApply(undefined, { bounties: new Array(513).fill({ bounty_id: "X" }) }), BountySaveValidationError);
+});
+
+// ---- [2026-10-17] deletes: the game claims a drafted bounty by deleting it ----------------------------------------------------
+
+const SILVER = "Bounty_Silver_KillAxePike";
+const GOLD = "Bounty_Gold_StaggerDamageReduce";
+const DRAFTED = "2026-10-20T08:00:00.000Z";
+const CLAIM_AT = "2026-10-20T08:30:00.000Z";
+const LaterThanClaim = (ms: number) => new Date(Date.parse(CLAIM_AT) + ms).toISOString();
+
+function Base(id: string, progress: number, drafted = DRAFTED) {
+    return { bounty_id: id, premium_bounty: false, slot_index: 0, objectives: [{ objective_id: id, progress }], drafted_timestamp: drafted, update_version: 0, claimed: false };
+}
+
+/** Two drafted bounties, the silver one complete, as a base full-list save stores them. */
+function Drafted(): BountyStateRecord {
+    return MergeBountyState(USER, undefined, { bounties: [Base(SILVER, 4), Base(GOLD, 10)], draft_data: DefaultDraftData() }, "2026-10-20T08:01:00.000Z").record;
+}
+
+/** The game's claim of the silver bounty. */
+function Claimed(): BountyStateRecord {
+    const Result = ApplyBountyDelete(Drafted(), [SILVER], CLAIM_AT);
+    assert.ok(Result.record !== undefined);
+    return Result.record;
+}
+
+const Served = (record: BountyStateRecord) => (BountyStatePayload(record) as any).bounties.map((Bounty: any) => Bounty.bounty_id);
+const Stored = (record: BountyStateRecord, id: string) => record.bounties.find((Entry) => Entry.bounty.bounty_id === id);
+
+test("a delete (the game's claim of a drafted bounty) marks it deleted: stored, counted, never served again", () => {
+    const Before = Drafted();
+    const Result = ApplyBountyDelete(Before, [SILVER], CLAIM_AT);
+    assert.deepEqual({ deleted: Result.deleted, alreadyDeleted: Result.alreadyDeleted, unknown: Result.unknown }, { deleted: [SILVER], alreadyDeleted: [], unknown: [] });
+    const Record = Result.record!;
+    assert.equal(Record.updateVersion, Before.updateVersion + 1);
+    assert.equal(Record.updatedAt, CLAIM_AT);
+    assert.equal(Stored(Record, SILVER)!.deletedAt, CLAIM_AT);
+    assert.equal(Stored(Record, SILVER)!.bounty.objectives[0].progress, 4, "the stored instance itself is unchanged");
+    assert.deepEqual(Served(Record), [GOLD]);
+    assert.equal(BountyGroupCounts(Record).base, 2);
+    assert.equal(BountyGroupCounts(Record).deleted, 1);
+    assert.deepEqual(NewlyClaimedBountyIds(Record), [], "a delete is not a season-challenge claim");
+});
+
+test("a later save of the deleted instance keeps it deleted, as an upsert or a full list, dedicated or host", () => {
+    let Record = MergeBountyState(USER, Claimed(), { bounties: [Base(SILVER, 4)] }, LaterThanClaim(1000)).record;
+    assert.deepEqual(Served(Record), [GOLD], "a stale single-bounty save");
+    Record = MergeBountyState(USER, Record, { bounties: [Base(SILVER, 4), Base(GOLD, 12)], draft_data: DefaultDraftData() }, LaterThanClaim(2000)).record;
+    assert.deepEqual(Served(Record), [GOLD], "a stale full list that still names it");
+    assert.equal(Stored(Record, GOLD)!.bounty.objectives[0].progress, 12, "the rest of the save applies");
+    const Host = MergeHostBountyState(USER, Claimed(), { bounties: [Base(SILVER, 4)] }, LaterThanClaim(1000)).record;
+    assert.deepEqual(Served(Host), [GOLD]);
+    assert.equal(Stored(Host, SILVER)!.deletedAt, CLAIM_AT);
+});
+
+test("a full list without the deleted bounty keeps its mark for the retention time, so a stale save cannot re-add it unclaimed", () => {
+    let Record = MergeBountyState(USER, Claimed(), { bounties: [Base(GOLD, 12)], draft_data: DefaultDraftData() }, LaterThanClaim(60 * 60 * 1000)).record;
+    assert.equal(Stored(Record, SILVER)!.deletedAt, CLAIM_AT, "kept although the game's list no longer names it");
+    Record = MergeBountyState(USER, Record, { bounties: [Base(SILVER, 4)] }, LaterThanClaim(2 * 60 * 60 * 1000)).record;
+    assert.deepEqual(Served(Record), [GOLD], "the stale copy finds the mark");
+    const Expired = MergeBountyState(USER, Record, { bounties: [Base(GOLD, 13)], draft_data: DefaultDraftData() }, LaterThanClaim(BOUNTY_DELETE_RETENTION_MS + 1000)).record;
+    assert.equal(Stored(Expired, SILVER), undefined, "after the retention time a full list drops it as before");
+});
+
+test("a newer draft of a deleted bounty is a new instance and is served; an older copy cannot replace the deleted one", () => {
+    const Newer = MergeBountyState(USER, Claimed(), { bounties: [Base(SILVER, 0, "2026-10-21T08:00:00.000Z")] }, LaterThanClaim(1000)).record;
+    assert.deepEqual(Served(Newer).sort(), [GOLD, SILVER].sort());
+    assert.equal(Stored(Newer, SILVER)!.deletedAt, undefined);
+    assert.equal(Stored(Newer, SILVER)!.bounty.objectives[0].progress, 0);
+    const Older = MergeBountyState(USER, Claimed(), { bounties: [Base(SILVER, 4, "2026-10-19T08:00:00.000Z")] }, LaterThanClaim(1000)).record;
+    assert.deepEqual(Served(Older), [GOLD]);
+    assert.equal(Stored(Older, SILVER)!.bounty.drafted_timestamp, DRAFTED);
+    assert.equal(Stored(Older, SILVER)!.deletedAt, CLAIM_AT);
+});
+
+test("deleting unknown or already deleted ids changes nothing, and the first delete time is kept", () => {
+    const None = ApplyBountyDelete(undefined, [SILVER], CLAIM_AT);
+    assert.equal(None.record, undefined);
+    assert.deepEqual(None.unknown, [SILVER]);
+    const Again = ApplyBountyDelete(Claimed(), [SILVER, "Bounty_None"], LaterThanClaim(5000));
+    assert.equal(Again.record, undefined);
+    assert.deepEqual({ deleted: Again.deleted, alreadyDeleted: Again.alreadyDeleted, unknown: Again.unknown }, { deleted: [], alreadyDeleted: [SILVER], unknown: ["Bounty_None"] });
+    const Mixed = ApplyBountyDelete(Claimed(), [SILVER, GOLD], LaterThanClaim(5000));
+    assert.deepEqual(Mixed.deleted, [GOLD]);
+    assert.deepEqual(Mixed.alreadyDeleted, [SILVER]);
+    assert.equal(Stored(Mixed.record!, SILVER)!.deletedAt, CLAIM_AT);
+    assert.deepEqual(Served(Mixed.record!), []);
+});
+
+test("a delete body is read only from its bounty_ids list of strings", () => {
+    assert.deepEqual(BountyDeleteIds({ bounty_ids: [SILVER] }), { ids: [SILVER], recognized: true });
+    assert.deepEqual(BountyDeleteIds({ bounty_ids: [SILVER, SILVER, "", 5, null, "x".repeat(201), GOLD] }), { ids: [SILVER, GOLD], recognized: true });
+    assert.deepEqual(BountyDeleteIds({ bounty_ids: [] }), { ids: [], recognized: true });
+    for (const Body of [undefined, null, {}, [], "x", { bounty_ids: SILVER }, { bounties: [SILVER] }]) {
+        assert.deepEqual(BountyDeleteIds(Body), { ids: [], recognized: false }, JSON.stringify(Body));
+    }
+    assert.equal(BountyDeleteIds({ bounty_ids: Array.from({ length: 600 }, (_, Index) => `Bounty_${Index}`) }).ids.length, 512);
+});
+
+test("a deleted season challenge keeps its claim and its credit, so it still cannot pay twice", () => {
+    let Record = ApplyAt(Seeded(), { bounties: [Season(AXE, 1, true)] }, "2026-10-10T08:56:04.304Z");
+    Record = WithRewardCredit(Record, AXE, CREDIT, "2026-10-10T08:56:05.000Z");
+    Record = ApplyBountyDelete(Record, [AXE], "2026-10-10T09:00:00.000Z").record!;
+    Record = ApplyAt(Record, { bounties: [Season(AXE, 0, false)], draft_data_weekly: DefaultDraftData() }, "2026-10-10T09:10:00.000Z");
+    const Axe = Stored(Record, AXE)!;
+    assert.equal(Axe.bounty.claimed, true);
+    assert.deepEqual(Axe.rewardCredit, CREDIT);
+    assert.equal(Axe.deletedAt, "2026-10-10T09:00:00.000Z");
+    assert.equal(FindFundableSeasonClaim(Record), undefined);
+    assert.ok(!Served(Record).includes(AXE));
+});
+
+test("the list cap drops a recently deleted entry last", () => {
+    const Many = [];
+    for (let i = 0; i < MAX_STORED_BOUNTIES; i++) Many.push(Daily(`Bounty_Old_${i}`, `2025-01-01T00:00:${String(i % 60).padStart(2, "0")}.000Z`, 1, i < 5));
+    let Record: BountyStateRecord | undefined;
+    for (let i = 0; i < Many.length; i += 500) Record = Apply(Record, { bounties: Many.slice(i, i + 500) });
+    Record = ApplyBountyDelete(Record, ["Bounty_Old_0"], NOW).record!;
+    Record = Apply(Record, { bounties: [Daily("Bounty_New", NOW)] });
+    assert.equal(Record.bounties.length, MAX_STORED_BOUNTIES);
+    assert.ok(Stored(Record, "Bounty_Old_0") !== undefined, "the deleted oldest claim stays");
+    assert.equal(Stored(Record, "Bounty_Old_1"), undefined, "the next oldest claim was dropped instead");
+});
+
+test("the host-write tag of a delete names what it deleted", () => {
+    const Result = ApplyBountyDelete(Drafted(), [SILVER, "Bounty_None"], CLAIM_AT);
+    assert.deepEqual(HostBountyDeleteSummary(Result), {
+        mode: "delete", deletedCount: 1, deleted: [SILVER], alreadyDeletedCount: 0, unknownCount: 1, version: Result.record!.updateVersion,
+    });
+    assert.deepEqual(HostBountyDeleteSummary(ApplyBountyDelete(undefined, [SILVER], CLAIM_AT)), {
+        mode: "delete", deletedCount: 0, deleted: [], alreadyDeletedCount: 0, unknownCount: 1,
+    });
+});
+
+// [2026-10-17] Live: four draft picks, each saved as draft_data + the one new bounty; the next
+// Ramsgate load served only the last pick, and the four draft tokens were spent.
+test("each base draft pick adds its bounty and keeps the earlier picks; the load serves all of them", () => {
+    const Picks = ["Bounty_Bronze_HuntsAxeTwo", "Bounty_Silver_HuntsHammerTwo", "Bounty_Bronze_PhysicalDodges", "Bounty_Silver_KillSwordAxe"];
+    let Record: BountyStateRecord | undefined;
+    Picks.forEach((Id, Index) => {
+        const Draft = { ...DefaultDraftData(), previous_draft_selections: Picks.slice(0, Index + 1) };
+        const Result = MergeBountyState(USER, Record, { bounties: [Base(Id, 0)], draft_data: Draft }, `2026-10-17T17:24:0${Index}.000Z`);
+        assert.equal(Result.summary.removed, 0, `pick ${Index + 1} removes nothing`);
+        assert.equal(Result.summary.mode, "upsert");
+        assert.equal(Result.summary.group, "base");
+        // The draft screen's own save in between (no bounty, new choices) changes no bounty either.
+        Record = MergeBountyState(USER, Result.record, { bounties: [], draft_data: { ...Draft, current_draft_choices: ["x", "y", "z"] } },
+            `2026-10-17T17:24:0${Index}.500Z`).record;
+    });
+    assert.deepEqual([...Served(Record!)].sort(), [...Picks].sort());
+    assert.equal(BountyGroupCounts(Record!).base, 4);
+});
+
+test("a weekly whole-list save still drops what it no longer names; a daily draft still replaces the daily", () => {
+    const Kept = "43_1_1_Challenge_Season_BountiesAny_15-season43-0";
+    const Dropped = "43_1_2_Challenge_Season_LanternDamage-season43-0";
+    let Record = Apply(undefined, { bounties: [Season(Kept), Season(Dropped)], draft_data_weekly: DefaultDraftData() });
+    Record = Apply(Record, { bounties: [Season(Kept, 2)], draft_data_weekly: DefaultDraftData() });
+    assert.deepEqual(Served(Record), [Kept]);
+    Record = Apply(Record, { bounties: [Daily("Challenge_Daily_Bronze_KillAxePike", "2026-10-17T05:00:00.000Z")], draft_data_daily: DefaultDraftData() });
+    Record = Apply(Record, { bounties: [Daily("Challenge_Daily_Bronze_KillBlazeFrost", "2026-10-18T05:00:00.000Z")], draft_data_daily: DefaultDraftData() });
+    assert.deepEqual([...Served(Record)].sort(), ["Challenge_Daily_Bronze_KillBlazeFrost", Kept].sort());
+});
+
+// [2026-10-22] Season 43's weeks 12 and 13 were refused as no weekly id, so their claims never funded the Seasonal Coins grant.
+test("a host's week 12 and 13 claims are stored and fundable; week 13 (stamped at the window's end) counts in its own window", () => {
+    for (const Week of [12, 13]) {
+        const Claim = HostApply(undefined, { bounties: [Chal(Week, 3, { claimed: true, stamp: ScheduleStamp(Week) })] });
+        assert.equal(Claim.summary.host?.ignoredWeekly, 0, `week ${Week}`);
+        assert.equal(FindFundableSeasonClaim(Claim.record)?.bounty.bounty_id, WeeklyId(Week, 3), `week ${Week}`);
+    }
+    assert.equal(ScheduleStamp(13), Iso(WINDOW.endMs));
+    // The full window (130 with week 13) still refuses an invented instance, and says why, with the stamp.
+    const Invented = HostApply(SeededHost(), { bounties: [Chal(1, 1, { name: "Invented" })] });
+    assert.equal(Invented.summary.host?.ignoredWeekly, 1);
+    assert.deepEqual(Invented.summary.host?.ignoredWeeklyNotes, [`${WeeklyId(1, 1, "Invented")}: window full stamp=${ScheduleStamp(1)}`]);
+    const Week14 = HostApply(undefined, { bounties: [{ ...Chal(5, 5), bounty_id: "43_14_1_Challenge_Season_X-season43-13" }] });
+    assert.deepEqual(Week14.summary.host?.ignoredWeeklyNotes, [`43_14_1_Challenge_Season_X-season43-13: not a weekly id stamp=${ScheduleStamp(5)}`]);
 });

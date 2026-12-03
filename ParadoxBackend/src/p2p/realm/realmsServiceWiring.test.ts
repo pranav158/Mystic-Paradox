@@ -127,6 +127,9 @@ test("the real realms service: kick and ban reach the hub, a banned member's new
             candidateId: "friend", now: new Date().toISOString(), expiresAt: new Date(Date.now() + 90_000).toISOString() });
         await service.ban(HOST, FRIEND, "griefing");
         assert.equal((await kit.presence.findPresence(hub.sessionId, FRIEND))!.state, "REMOVED");
+        // [2026-10-21] The player is told where and why: the realm's name and the host's reason reach its notice.
+        const notice = kit.hunts.controlMessages.find((entry) => entry.messageType === "REALM_REMOVAL_NOTICE" && entry.accountId === FRIEND);
+        assert.match(String(notice?.payload.message), /^You were banned from the realm .+: griefing$/);
         assert.equal(kit.hunts.controlMessages.filter((entry) => entry.messageType === "REALM_SESSION_LEAVE" && entry.accountId === FRIEND)[0].payload.reason, "BANNED");
         await kit.presence.requestEntry({ sessionId: hub.sessionId, generation: 1, realmId, accountId: FRIEND, peerId: DeriveIcePeerId(FRIEND),
             candidateId: "friend-2", now: new Date().toISOString(), expiresAt: new Date(Date.now() + 90_000).toISOString() });

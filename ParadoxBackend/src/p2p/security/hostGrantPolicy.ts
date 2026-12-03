@@ -3,8 +3,11 @@
 // The P2P inventory exception (p2pInventoryAuthorization.ts) lets the host's game server post the native loot
 // transaction of an admitted participant, and nothing limited what that transaction contained: a modified host could
 // mint Platinum (ApplyCurrencyDeltas credits any CURRENCY_* add), seasonal coins or any cosmetic for its roster. These
-// classes are refused outright, whatever the quantity; per-hunt caps for everything else and the behaviour risk meter
-// come next (in shadow mode first).
+// classes are checked whatever the quantity and logged as would-be refusals (hostPolicyMode.ts, one rule set since 17 Oct),
+// and the transaction still goes through; per-hunt caps for everything else and the behaviour risk meter come next (in shadow mode first).
+// [2026-10-30] Below, "denied", "refused" and "blanket refusal" (HostGrantDenial) name what this policy classes as a would-be refusal: it
+// is logged ([HostPolicyObserve]) and the transaction goes on. Nothing in this file refuses a transaction any more; the wallet's own
+// balance and banked-prestige checks still do.
 //
 // The classes were read from the 1.14.7 catalogue export (Items_Analysis/catalog_1_14_7.jsonl, 7,318 items, CL 647472):
 //   PREMIUM_CURRENCY  CURRENCY_PLATINUM and its 12 storefront buckets (tags currency+platinum), the DEBUG_* grants

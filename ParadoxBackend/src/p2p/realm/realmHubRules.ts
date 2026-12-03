@@ -155,6 +155,8 @@ export interface HubTickInput {
     emergencyStop: boolean;
     /** MYSTICPARADOX_REALMS_HOSTING and P2P_HUNTS_ENABLED are both on. */
     hostingEnabled: boolean;
+    /** [2026-10-23] Maintenance closed the realms (its "close" way, countdown over) and this hub's host is not an admin. */
+    realmsClosed?: boolean;
 }
 
 function Lapsed(at: string | undefined, nowMs: number): boolean {
@@ -174,6 +176,7 @@ export function DecideHubTick(
     if (!IsHubLive(hub.state)) return { action: "NONE" };
     if (input.emergencyStop) return { action: "END", terminal: "ABORTED", reason: "OPERATOR_P2P_STOP" };
     if (!input.hostingEnabled) return { action: "END", terminal: "ABORTED", reason: "REALM_HOSTING_DISABLED" };
+    if (input.realmsClosed === true) return { action: "END", terminal: "ABORTED", reason: "SERVER_MAINTENANCE" };
     if (Lapsed(hub.expiresAt, input.nowMs)) return { action: "END", terminal: "ABORTED", reason: "HUB_SESSION_EXPIRED" };
     switch (hub.state) {
         case "HOST_OFFERED":
@@ -209,7 +212,8 @@ export function HubEndCountsAsHostFailure(reason: string): boolean {
 //   PENDING --join-bootstrap--> TICKETED --tickets/consume--> ADMITTED
 //   PENDING / TICKETED past their expiry --> EXPIRED;  ADMITTED --peer disconnect--> LOST
 //   ADMITTED --went to a hunt--> LEFT;  any live row --kick, ban, release--> REMOVED;  hub ended --> LOST
-//   an ADMITTED, LOST, LEFT, EXPIRED or REMOVED row (or an expired one) starts over with a new entry
+//   an ADMITTED row whose route is up (same generation) is kept as it is; an ADMITTED row without a route, and a LOST, LEFT,
+//   EXPIRED or REMOVED row (or an expired one), starts over with a new entry
 // ---------------------------------------------------------------------------------------------------------------
 
 /** "Present" in the hub is exactly ADMITTED. */
@@ -262,16 +266,45 @@ export function IsPresenceLive(row: Pick<RealmHubPresenceRecord, "state" | "expi
     return PRESENCE_LIVE_STATES.includes(row.state) && !IsPresenceExpired(row, nowIso);
 }
 
-export type EntryRequestDecision = "CREATE" | "REUSE" | "REENTER";
+export type EntryRequestDecision = "CREATE" | "REUSE" | "KEEP" | "REENTER";
 
 /**
  * What an entry request does with the account's existing row (see RealmHubRepository.requestEntry): create one, reuse a
- * waiting one (so a repeated request of the same attempt neither churns the candidate nor invalidates a ticket in flight), or
- * start over (ADMITTED, LOST, LEFT, EXPIRED, REMOVED or an expired wait).
+ * waiting one (so a repeated request of the same attempt neither churns the candidate nor invalidates a ticket in flight), keep
+ * an admitted one whose route is up in this generation, or start over (LOST, LEFT, EXPIRED, REMOVED, an expired wait, an
+ * ADMITTED row without a route, or a row of another generation).
+ * [2026-10-18] KEEP: at the end of a co-op hunt the party leader's request for the hub places every member, so a member's launcher
+ * joins the hub and is admitted while the member's game is still on the results screen; the member's game then asks for the hub
+ * itself. Starting that working entry over cleared its port and sent a new join, which needs a new relay link; that took longer
+ * than the game waits at that point, so it gave up and returned to the login screen. A kept entry answers with the port that
+ * already works.
  */
-export function DecideEntryRequest(existing: Pick<RealmHubPresenceRecord, "state" | "expiresAt"> | undefined, nowIso: string): EntryRequestDecision {
+export function DecideEntryRequest(
+    existing: Pick<RealmHubPresenceRecord, "state" | "expiresAt"> & Partial<Pick<RealmHubPresenceRecord, "generation" | "localBridgePort">> | undefined,
+    nowIso: string,
+    generation?: number
+): EntryRequestDecision {
     if (existing == undefined) return "CREATE";
-    return PRESENCE_EXPIRING_STATES.includes(existing.state) && !IsPresenceExpired(existing, nowIso) ? "REUSE" : "REENTER";
+    if (PRESENCE_EXPIRING_STATES.includes(existing.state) && !IsPresenceExpired(existing, nowIso)) return "REUSE";
+    if (existing.state === "ADMITTED" && existing.localBridgePort != undefined
+        && (generation === undefined || existing.generation === generation)) return "KEEP";
+    return "REENTER";
+}
+
+/** [2026-10-28] How long a kept entry's travel may take, from the game fetching its key to the hub's server collecting it. */
+export const KEPT_ENTRY_UNUSED_AFTER_MS = 10_000;
+
+/**
+ * [2026-10-28] Whether the requester's own kept entry was already handed to its game and never used: the game fetched the entry's
+ * key (/key/generate names the candidate) at least KEPT_ENTRY_UNUSED_AFTER_MS ago and no game server collected it (/key/consume).
+ * The game asks again only when that travel did not happen (a player who closed the matchmaking screen before leaving, then
+ * retried). Keeping the entry answered every retry with the same candidate, ready at once, and the game closed its matchmaking
+ * display without travelling each time, until the hub ended. Such an entry starts over instead. An entry the game was never
+ * handed (the end of a co-op hunt, KEEP above) and one the game did travel on are kept as before; with no record of the key (a
+ * restarted backend) the entry is kept.
+ */
+export function IsKeptEntryUnused(keyUse: { issuedAt: number; consumedAt?: number } | undefined, nowMs: number): boolean {
+    return keyUse !== undefined && keyUse.consumedAt === undefined && nowMs - keyUse.issuedAt >= KEPT_ENTRY_UNUSED_AFTER_MS;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

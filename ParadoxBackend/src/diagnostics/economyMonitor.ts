@@ -215,6 +215,18 @@ function DraftDataSummary(value: any): string {
 }
 
 const RawBountySaveBudget = { remaining: 8 };
+const RawBountyDeleteBudget = { remaining: 8 };
+
+// [2026-10-17] POST /bounty/delete/:userId (a claimed drafted bounty, or the game's reset): the first 8 raw bodies per process with
+// their content type, to confirm the wire shape ({ bounty_ids: [...] }). The outcome line is the route's own.
+export function MonitorBountyDeleteRaw(userId: string, source: MonitorSource, contentType: unknown, body: unknown): void {
+    Safe(() => {
+        if (RawBountyDeleteBudget.remaining <= 0) return;
+        RawBountyDeleteBudget.remaining--;
+        logger.info(`[DraftMon] BOUNTY-DELETE-RAW user=${JSON.stringify(userId)} src=${source} type=${JSON.stringify(String(contentType ?? "-")).slice(0, 80)}`
+            + ` ${JSON.stringify(body ?? null).slice(0, 2000)}`);
+    });
+}
 
 function BountySummary(bounty: any): string {
     const Progress = ToArray(bounty?.objectives).map((Objective) => Objective?.progress ?? "?").join("/");

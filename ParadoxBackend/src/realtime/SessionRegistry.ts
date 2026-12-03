@@ -78,6 +78,22 @@ export class SessionRegistry {
         return this.byAccount.get(accountId)?.get(resource);
     }
 
+    /**
+     * [2026-10-25] Closes every connection of the account (a ban or a disable: XMPPAuth then refuses its reconnect). Each connection
+     * unbinds itself as it closes. Returns how many were closed.
+     */
+    closeAccount(accountId: string, code: number, reason: string): number {
+        const connections = this.connectionsFor(accountId);
+        for (const connection of connections) {
+            try {
+                connection.close(code, reason);
+            } catch (error) {
+                logger.warn(`[XMPP] registry: closing conn ${connection.connId} failed: ${error}`);
+            }
+        }
+        return connections.length;
+    }
+
     onlineAccountCount(): number {
         return this.byAccount.size;
     }

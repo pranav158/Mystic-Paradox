@@ -25,6 +25,7 @@ import type { MatchmakingResult } from "../controllers/matchmaking";
 import type { MetagameServiceRole } from "../config/serviceRole";
 import { logger } from "../logger";
 import type { ReleaseGate } from "../observability/releaseGates";
+import type { SettingWarning } from "../services/operationsPolicy";
 
 export interface ExtensionHttpResponse {
     status: number;
@@ -50,21 +51,27 @@ export interface ExtensionInventoryTransaction {
  * What a hosting runtime writes for a player, besides inventory (hostWrites hooks).
  * [2026-10-14 realms S4] REFORGE: the weapon reforge reset and its banked restore (DELETE /progression/:u/:track,
  * POST /progression/purchase/...). Only a realm's Ramsgate hub may make it; a hunt, a Training hub and the dedicated-only
- * build refuse it. The same kind also carries a weapon's prestige +1 (POST /progression/:u/PrestigeTrack_Weapon_X/1) in a
- * Ramsgate hub, where XP is refused; a hunt takes that +1 as XP as before.
+ * build do not take it. The same kind also carries a weapon's prestige +1 (POST /progression/:u/PrestigeTrack_Weapon_X/1) in a
+ * Ramsgate hub, where XP is not taken; a hunt takes that +1 as XP as before.
+ * [2026-10-30] "Does not take" a kind is not a refusal: since 17 Oct the host policy logs such a write as a would-be refusal and lets
+ * it through (one rule set). Who may write is always enforced, whatever the kind.
  * [2026-10-14 realms S4] RANK_CONFIRM: a public rank confirm (POST /progression/:u/:track/:rank/confirm/public). Hunts: an
- * admitted roster member; the realm's Ramsgate: a present member; a Training hub refuses it.
+ * admitted roster member; the realm's Ramsgate: a present member; a Training hub does not take it.
  * [2026-10-15] LOADOUT_UNLOCK: a loadout slot unlock (POST /loadout/:u/:character/unlock/:n). The slot count is still derived from
  * the player's persisted Slayer's Path, so a host can only reach what the player has unlocked. The same membership rule as
- * RANK_CONFIRM: a hunt's admitted member; a realm's Ramsgate hub's present member; a Training hub refuses it.
+ * RANK_CONFIRM: a hunt's admitted member; a realm's Ramsgate hub's present member; a Training hub does not take it.
  * [2026-10-16] HUNT_PASS_XP: XP on the active Hunt Pass track (ACTIVE_HUNTPASS_PROGRESSION_ID) from a realm hub, which takes
  * no other XP. The game awards Hunt Pass XP in town; the XP
- * route authorizes such a grant as this kind when XP is refused, and the per-track ceiling (CheckHostXpGrant) still applies.
+ * route authorizes such a grant as this kind when XP is not taken; the per-track ceiling (CheckHostXpGrant) is only logged (since 17 Oct).
  * [2026-10-16] A realm's Training hub writes what its Ramsgate writes, except the reforge (hubAuthorization.ts).
  */
 export type HostWriteKind =
     | "XP" | "MASTERY" | "OBJECTIVES" | "ESCALATION" | "COOLDOWN" | "BOUNTY" | "SLAYERS_PATH" | "REFORGE" | "RANK_CONFIRM"
-    | "LOADOUT_UNLOCK" | "HUNT_PASS_XP" | "ITEM_SAVE";
+    | "LOADOUT_UNLOCK" | "HUNT_PASS_XP" | "ITEM_SAVE" | "GAUNTLET" | "TRIALS" | "ENTITLEMENT";
+// [2026-10-29] ENTITLEMENT: a reward's entitlement the server grants a player (POST /entitlementv2/{accountid}), such as a Hunt Pass level's
+// cosmetic; only what a reward row of the game data grants (controllers/serverEntitlementGrants.ts). Hubs and hunts take it.
+// [2026-10-18] GAUNTLET: a hunt server's level-completed report (PUT /process_run on the Gauntlet host), for each player it names.
+// [2026-10-23] TRIALS: a Trials hunt server's won-trial report (POST /trials/leaderboards), for each party member it names.
 // [2026-10-16] ITEM_SAVE: POST /inventory/instanceditem, one owned item's itemData (the cells slotted into gear from the armoury), as a
 // dedicated server saves it. Every hub and hunt takes it (hubAuthorization.ts).
 
@@ -75,8 +82,8 @@ export interface HostWriteAuthorizeOptions {
     /**
      * [2026-10-17] Dedicated parity: a dedicated server's own work for a
      * player of its session, such as finishing an interrupted reforge at the player's load or the Slayer's Path reward catch-up at
-     * login. Only who may write is checked (the session runs and the player is in it), never the write kind, and quietly. Allowed only
-     * in the host policy's observe mode (the default); enforce keeps these paths for dedicated servers.
+     * login. Only who may write is checked (the session runs and the player is in it), never the write kind, and quietly. [2026-10-30]
+     * There is no enforce mode any more (one rule set since 17 Oct), so these paths are not refused by the host policy at all.
      */
     parity?: boolean;
 }
@@ -88,6 +95,22 @@ export interface HostWriteRecordInput {
     summary: Record<string, unknown>;
 }
 
+/** [2026-10-18] What a route may know of the session a hosting runtime belongs to. */
+export interface HostSessionFacts {
+    sessionId: string;
+    generation: number;
+    isHub: boolean;
+    huntDefinitionId: string;
+    /** A Gauntlet hunt's approved level (season table x 10,000,000 + level). */
+    gauntletLevel?: number;
+    /** [2026-10-23] The hunt's frozen matchmaker row (a Trials hunt: its weekly Arena_MatchmakerHunt_* row). */
+    matchmakerHuntId?: string;
+    /** [2026-10-23] The account hosting the session (kept on a Trials run, so a host's runs can be found). */
+    hostAccountId?: string;
+    rosterAccountIds: string[];
+    createdAt: string;
+}
+
 export interface HuntRouteContext {
     gameMode: string;
     huntId: string;
@@ -97,6 +120,16 @@ export interface HuntRouteContext {
     partyRevision?: number;
     /** [2026-10-14] The client's build id from the join body; a solo party created for the request carries it, as POST /party does. */
     buildId?: string;
+    /**
+     * [2026-10-18] A Gauntlet hunt's approved level (season table x 10,000,000 + level, controllers/gauntlet.ts CheckGauntletJoin). The
+     * hunt server reads it from its map URL option GauntletLevel.
+     */
+    gauntletLevel?: number;
+    /**
+     * [2026-11-09 open hunts] The client's own public/private choice from the join body (`privateMatch`; captured Candidate/Join): false =
+     * a public hunt ("look for party"), true = private. Absent: treated as private (nothing is ever opened to others by default).
+     */
+    privateMatch?: boolean;
     /** Ramsgate, the city and the Training Dojo: persistent shared servers. */
     isHub: boolean;
     /** Publishes the travel candidate of one account. */
@@ -123,6 +156,8 @@ export interface OperationsOverviewExtension {
     policy: Record<string, unknown>;
     /** Merged into the overview response. */
     sections: Record<string, unknown>;
+    /** [2026-10-30] The stored settings the module used as a fallback (the overview's settingWarnings, staff only). */
+    settingWarnings?: SettingWarning[];
 }
 
 export interface P2PExtension {
@@ -188,14 +223,15 @@ export interface P2PExtension {
         authorize(req: Request, kind: HostWriteKind, targetUserId: string, options?: HostWriteAuthorizeOptions): Promise<ExtensionHttpResponse | undefined>;
         /** Tags an accepted write (who hosted, which session, what changed). Never throws. */
         record(req: Request, write: HostWriteRecordInput): Promise<void>;
+        /** [2026-10-18] The hosting runtime's own session, for checks a route makes beyond who may write (Gauntlet). Never throws. */
+        session?(req: Request): Promise<HostSessionFacts | undefined>;
     };
     /**
-     * [2026-10-17] The host policy (MYSTICPARADOX_HOST_POLICY, the module's security/hostPolicyMode.ts) for limits the core applies to
-     * a host's writes, such as the per-grant XP ceilings and the full player-level track (controllers/progression.ts): `refuses` is
-     * true only in enforce mode; in observe mode the core logs the would-be refusal through `noteWouldRefuse` and lets it through.
+     * [2026-10-17] The host policy (the module's security/hostPolicyMode.ts) for limits the core applies to a host's writes, such as
+     * the per-grant XP ceilings and the full player-level track (controllers/progression.ts): monitor only since 17 Oct (one rule set,
+     * no enforce mode); the core logs the would-be refusal through `noteWouldRefuse` and lets it through.
      */
     hostPolicy: {
-        refuses(): boolean;
         noteWouldRefuse(what: string, detail: string): void;
     };
     matchmaking: {
@@ -212,11 +248,18 @@ export interface P2PExtension {
         candidateStatus(playerId: string, current: MatchmakingResult): Promise<MatchmakingResult | undefined>;
         /** Shared candidate of a party whose hunt the module owns. */
         partyInstance(partyId: string): Promise<MatchmakingResult | undefined>;
+        /** [2026-10-21] The accounts on the roster of that hunt (undefined without one): POST /party gives the hunt only to them. */
+        partyHuntRoster(partyId: string): Promise<string[] | undefined>;
         routeHunt(context: HuntRouteContext): Promise<HuntRouteOutcome>;
         /** [2026-10-14 cancel] The client's Cancel of a search the module owns (a player-hosted or realm hunt, or a realm hub entry). */
         cancelCandidate(playerId: string, current: MatchmakingResult): Promise<CandidateLeaveResult>;
         /** [2026-10-14] A member left the party or was kicked (DELETE /party/member): a forming hunt of his stops waiting for him. */
         partyMemberLeft(accountId: string): Promise<void>;
+        /**
+         * [2026-11-01] True for a short while after the party's leader started its hunt again while this member had not arrived: POST /party
+         * then shows this member the party as idle, so its game lets its old search go (p2pMatchmaking.ts PartyRestartIdle).
+         */
+        partyRestartIdle(accountId: string): boolean;
     };
     launcher: {
         /** Extra fields of GET /launcher/v1/policy. */
@@ -230,10 +273,24 @@ export interface P2PExtension {
         overview(): Promise<OperationsOverviewExtension>;
     };
     /**
+     * [2026-10-25] An operator takes a player out of the game now (controllers/admin.ts KickPlayer): out of every realm hub and realm
+     * hunt it is in, and every hub it hosts ends; the player is told `message`. The account is not touched.
+     */
+    moderation: {
+        kickAccount(input: { accountId: string; message: string; reasonText?: string }): Promise<OperatorKickSummary>;
+    };
+    /**
      * [2026-10-14] The module's gates for the manager preflight (GET /health/release-gates, observability/releaseGates.ts): the P2P env
      * policy, the durable emergency stop and the Tier 1 grants. Optional; absent contributes none (the dedicated-only build).
      */
     releaseGates?(): Promise<ReleaseGate[]>;
+}
+
+/** [2026-10-25] What an operator kick did (the module's controllers/operatorKick.ts). */
+export interface OperatorKickSummary {
+    realms: string[];
+    hostedEnded: number;
+    nothingLive: boolean;
 }
 
 const DEDICATED_ONLY: P2PExtension = {
@@ -263,11 +320,11 @@ const DEDICATED_ONLY: P2PExtension = {
     hostWrites: {
         authorize: async () => ({ status: 403,
             body: { code: "forbidden", message: "This runtime cannot write player state.", payload: null } }),
-        record: async () => undefined
+        record: async () => undefined,
+        session: async () => undefined
     },
     // Without the module no host writes exist; strict answers keep it that way.
     hostPolicy: {
-        refuses: () => true,
         noteWouldRefuse: () => undefined
     },
     matchmaking: {
@@ -276,9 +333,11 @@ const DEDICATED_ONLY: P2PExtension = {
         restoreCandidate: async () => undefined,
         candidateStatus: async () => undefined,
         partyInstance: async () => undefined,
+        partyHuntRoster: async () => undefined,
         routeHunt: async () => ({ handled: false }),
         cancelCandidate: async () => ({ handled: false }),
-        partyMemberLeft: async () => undefined
+        partyMemberLeft: async () => undefined,
+        partyRestartIdle: () => false
     },
     launcher: {
         policyFields: () => ({}),
@@ -287,6 +346,10 @@ const DEDICATED_ONLY: P2PExtension = {
     operations: {
         policyFieldsValid: () => true,
         overview: async () => ({ policy: {}, sections: {} })
+    },
+    // Without the module nobody plays in a realm: there is nothing to take a player out of.
+    moderation: {
+        kickAccount: async () => ({ realms: [], hostedEnded: 0, nothingLive: true })
     },
     releaseGates: async () => []
 };

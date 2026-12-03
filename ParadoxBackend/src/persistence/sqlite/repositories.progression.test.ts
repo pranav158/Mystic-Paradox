@@ -54,6 +54,11 @@ test("tracks: max-guards never regress a value, spend never goes negative", asyn
     assert.equal(Ranked.confirmedFremiumRank, 4);
     assert.equal(Ranked.progress, 0, "a rank confirm before any grant creates the row at 0");
     assert.equal((await repos.progressionTracks.setConfirmedFremiumRank("u1", "Rank_B", 2)).confirmedFremiumRank, 4);
+    // [2026-10-29] The premium rank has its own max-guard and leaves the public rank alone.
+    const Premium = await repos.progressionTracks.setConfirmedPremiumRank("u1", "Rank_B", 3);
+    assert.equal(Premium.confirmedPremiumRank, 3);
+    assert.equal(Premium.confirmedFremiumRank, 4);
+    assert.equal((await repos.progressionTracks.setConfirmedPremiumRank("u1", "Rank_B", 1)).confirmedPremiumRank, 3);
 
     await repos.progressionTracks.increment("u1", "Banked", 100);
     assert.equal((await repos.progressionTracks.spend("u1", "Banked", 60))?.progress, 40);
@@ -167,6 +172,31 @@ test("objectives: max-guarded value and completed count, bulk merge, targeted re
 
     await repos.progressionTracks.appendObjectiveEvent({ userId: "u1", rawBody: "{\"n\":1}", receivedAt: NOW });
     await repos.progressionTracks.appendObjectiveEvent({ userId: "u1", rawBody: "{\"n\":1}", receivedAt: NOW });
+});
+
+test("objectives: a mastery card XP bar is one state, replaced only by a later one (level, then value)", async () => {
+    const { repos } = Realm("prog-xpbar");
+    const BAR = "MasteryObjective_Weapon_Axe_Mantis_PrestigeXP";
+    const Bar = async () => {
+        const Row = (await repos.progressionTracks.getObjectives("u1", [BAR]))[0]!;
+        return [Row.value, Row.completedCount];
+    };
+    await repos.progressionTracks.mergeObjectives("u1", [{ objectiveId: BAR, value: 950, completedCount: 10, xpBar: true }]);
+    assert.deepEqual(await Bar(), [950, 10]);
+    await repos.progressionTracks.mergeObjectives("u1", [{ objectiveId: BAR, value: 50, completedCount: 11, xpBar: true }]);
+    assert.deepEqual(await Bar(), [50, 11], "a filled bar keeps its remainder at the new level");
+    await repos.progressionTracks.mergeObjectives("u1", [{ objectiveId: BAR, value: 990, completedCount: 10, xpBar: true }]);
+    assert.deepEqual(await Bar(), [50, 11], "an older report cannot take it back");
+    await repos.progressionTracks.mergeObjectives("u1", [{ objectiveId: BAR, value: 70, completedCount: 11, xpBar: true }]);
+    assert.deepEqual(await Bar(), [70, 11]);
+    await repos.progressionTracks.mergeObjectives("u1", [
+        { objectiveId: BAR, value: 60, completedCount: 11, xpBar: true },
+        { objectiveId: "Plain", value: 5, completedCount: 2 },
+        { objectiveId: "Plain", value: 9, completedCount: 1 }
+    ]);
+    assert.deepEqual(await Bar(), [70, 11], "less progress at the same level is not stored");
+    const Plain = (await repos.progressionTracks.getObjectives("u1", ["Plain"]))[0]!;
+    assert.deepEqual([Plain.value, Plain.completedCount], [9, 2], "other objectives keep their per-field guard");
 });
 
 function Grant(id: string, amount: number): ProgressionGrantRecord {

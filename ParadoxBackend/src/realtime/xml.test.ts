@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { escapeXml, redacted, sanitizeName } from "./xml";
+import { escapeXml, PingReply, redacted, sanitizeName } from "./xml";
 
 test("escapeXml escapes all five XML metacharacters", () => {
     assert.equal(escapeXml(`<a href="x" id='y'>&</a>`), "&lt;a href=&quot;x&quot; id=&apos;y&apos;&gt;&amp;&lt;/a&gt;");
@@ -40,4 +40,11 @@ test("sanitizeName strips control chars and caps length", () => {
     const out = sanitizeName(long, 16);
     assert.ok(out.length <= 16 + 3);
     assert.ok(out.endsWith("..."));
+});
+
+// [2026-10-22] The game takes a keepalive reply only with the ping element; an empty result counted as a missed ping (reconnects every ~151 s).
+test("the ping reply names the server and the client and carries the urn:xmpp:ping element", () => {
+    assert.equal(PingReply("p-1", "prod.ol.epicgames.com", "acc@prod.ol.epicgames.com/V2:Jackal:WIN::AB"),
+        '<iq type="result" id="p-1" from="prod.ol.epicgames.com" to="acc@prod.ol.epicgames.com/V2:Jackal:WIN::AB"><ping xmlns="urn:xmpp:ping"/></iq>');
+    assert.equal(PingReply('a"b', "d"), '<iq type="result" id="a&quot;b" from="d"><ping xmlns="urn:xmpp:ping"/></iq>');
 });

@@ -74,8 +74,10 @@ export interface RealmsRouterDeps {
      * [2026-10-14] Account guards (middleware/RequireActiveAccount.ts): `hosting` on the routes that claim, run or change a realm (a
      * deactivated account, or one without the current consent when enforced); `active` on the routes that join a realm or keep its
      * presence (a deactivated account only). Tests substitute pass-through guards.
+     * [2026-10-23] `managing` on the routes that keep a running realm going or change who may join it (heartbeat, release, settings,
+     * invites, kick, ban, requests). Defaults to the `hosting` guard a test passes.
      */
-    guards?: { hosting?: RequestHandler; active?: RequestHandler };
+    guards?: { hosting?: RequestHandler; active?: RequestHandler; managing?: RequestHandler };
 }
 
 function Unwrap<T>(parsed: Parsed<T>): T {
@@ -116,6 +118,7 @@ export function CreateRealmsRouter(deps: RealmsRouterDeps): Router {
     router.use(BASE, deps.auth ?? HasLauncherAuth);
     const hosting = deps.guards?.hosting ?? RequireActiveAccount({ consent: true });
     const active = deps.guards?.active ?? RequireActiveAccount({ consent: false });
+    const managing = deps.guards?.managing ?? deps.guards?.hosting ?? RequireActiveAccount({ consent: true });
 
     router.post(BASE, hosting, (req, res) =>
         Handle(res, async () => service.createRealm(AccountIdOf(req), Unwrap(ParseCreateRealmBody(req.body))), 201)
@@ -147,62 +150,66 @@ export function CreateRealmsRouter(deps: RealmsRouterDeps): Router {
         Handle(res, async () => service.leave(AccountIdOf(req), Unwrap(ParseNameParam(req.params.name))))
     );
 
-    router.post(`${BASE}/mine/settings`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/settings`, managing, (req, res) =>
         Handle(res, async () => service.updateSettings(AccountIdOf(req), Unwrap(ParseSettingsBody(req.body))))
     );
 
-    router.post(`${BASE}/mine/invites`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/invites`, managing, (req, res) =>
         Handle(res, async () => service.createInvite(AccountIdOf(req), Unwrap(ParseInviteBody(req.body))), 201)
     );
 
     router.get(`${BASE}/mine/invites`, (req, res) => Handle(res, async () => service.listInvites(AccountIdOf(req))));
 
-    router.post(`${BASE}/mine/invites/:code/revoke`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/invites/:code/revoke`, managing, (req, res) =>
         Handle(res, async () => service.revokeInvite(AccountIdOf(req), Unwrap(ParseInviteCodeParam(req.params.code))))
     );
 
-    router.post(`${BASE}/mine/members/:accountId/kick`, hosting, (req, res) =>
-        Handle(res, async () => service.kick(AccountIdOf(req), MemberParam(req)))
+    router.post(`${BASE}/mine/members/:accountId/kick`, managing, (req, res) =>
+        Handle(res, async () => {
+            // [2026-10-21] An optional reason, read as a ban's: the kicked player is told it. A body-less kick stays valid.
+            const { reason } = Unwrap(ParseBanBody(req.body ?? {}));
+            return service.kick(AccountIdOf(req), MemberParam(req), reason);
+        })
     );
 
-    router.post(`${BASE}/mine/members/:accountId/ban`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/members/:accountId/ban`, managing, (req, res) =>
         Handle(res, async () => {
             const { reason } = Unwrap(ParseBanBody(req.body));
             return service.ban(AccountIdOf(req), MemberParam(req), reason);
         })
     );
 
-    router.post(`${BASE}/mine/members/:accountId/unban`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/members/:accountId/unban`, managing, (req, res) =>
         Handle(res, async () => service.unban(AccountIdOf(req), MemberParam(req)))
     );
 
-    router.post(`${BASE}/mine/heartbeat`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/heartbeat`, managing, (req, res) =>
         Handle(res, async () => service.heartbeat(AccountIdOf(req), Unwrap(ParseHeartbeatBody(req.body))))
     );
 
-    router.post(`${BASE}/mine/release`, hosting, (req, res) => Handle(res, async () => service.release(AccountIdOf(req))));
+    router.post(`${BASE}/mine/release`, managing, (req, res) => Handle(res, async () => service.release(AccountIdOf(req))));
 
     // [2026-10-15] Join requests and adding players by username: the host's side, like kick and ban.
     router.get(`${BASE}/mine/requests`, (req, res) => Handle(res, async () => service.listJoinRequests(AccountIdOf(req))));
 
-    router.post(`${BASE}/mine/requests/:accountId/approve`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/requests/:accountId/approve`, managing, (req, res) =>
         Handle(res, async () => service.approveJoinRequest(AccountIdOf(req), MemberParam(req)))
     );
 
-    router.post(`${BASE}/mine/requests/:accountId/deny`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/requests/:accountId/deny`, managing, (req, res) =>
         Handle(res, async () => service.denyJoinRequest(AccountIdOf(req), MemberParam(req)))
     );
 
-    router.post(`${BASE}/mine/members/add`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/members/add`, managing, (req, res) =>
         Handle(res, async () => service.addMemberByUsername(AccountIdOf(req), Unwrap(ParseUsernameBody(req.body)).username))
     );
 
     // [2026-10-16] Player invites: the host invites by username; the player sees the invite and accepts or declines it.
-    router.post(`${BASE}/mine/player-invites`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/player-invites`, managing, (req, res) =>
         Handle(res, async () => service.invitePlayerByUsername(AccountIdOf(req), Unwrap(ParseUsernameBody(req.body)).username), 201)
     );
 
-    router.post(`${BASE}/mine/player-invites/:accountId/cancel`, hosting, (req, res) =>
+    router.post(`${BASE}/mine/player-invites/:accountId/cancel`, managing, (req, res) =>
         Handle(res, async () => service.cancelPlayerInvite(AccountIdOf(req), MemberParam(req)))
     );
 

@@ -7,7 +7,7 @@
  */
 
 import { RecordChallengeClaimsActivity } from "../activity/activityMonitor";
-import { BountyMergeSummary, BountyStatePayload, MergeBountyState, NewlyClaimedBountyIds } from "../bountyState";
+import { ApplyBountyDelete, BountyDeleteResult, BountyMergeSummary, BountyStatePayload, MergeBountyState, NewlyClaimedBountyIds } from "../bountyState";
 import { BountyStateRecord, GetRepositories } from "../persistence";
 import { PerAccountQueue } from "./perAccountQueue";
 
@@ -36,5 +36,21 @@ export function SaveBountyState(userId: string, body: unknown): Promise<{ payloa
             }
         }
         throw new Error(`Bounty state save remained contended for ${userId}`);
+    });
+}
+
+// [2026-10-17] POST /bounty/delete/:userId (src/bountyState.ts, "Deletes"): marks the named instances deleted, in the same
+// per-account queue as the saves and with the same compare-and-retry, so a delete and a save racing from two servers both apply.
+export function DeleteBountyInstances(userId: string, bountyIds: readonly string[]): Promise<BountyDeleteResult> {
+    return SaveQueue.run(userId, async () => {
+        const Repository = GetRepositories().bountyStates;
+        for (let Attempt = 0; Attempt < MAX_SAVE_ATTEMPTS; Attempt++) {
+            const Previous = await Repository.get(userId);
+            const Result = ApplyBountyDelete(Previous, bountyIds);
+            if (Result.record === undefined) return Result;
+            const Saved = await Repository.saveIfVersion(Result.record, Previous?.updateVersion);
+            if (Saved !== undefined) return { ...Result, record: Saved };
+        }
+        throw new Error(`Bounty state delete remained contended for ${userId}`);
     });
 }

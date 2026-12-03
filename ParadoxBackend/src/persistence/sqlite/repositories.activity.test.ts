@@ -45,6 +45,18 @@ test("daily counters: dotted paths add up atomically and the row comes back as i
     assert.equal(Second.day, "2026-10-14");
 });
 
+test("daily last played: a touch-only write keeps the later time and adds no counters", async () => {
+    const { repos } = Realm("activity-last-played");
+    await repos.activity.addToDaily({ userId: "u9", day: "2026-10-26" }, { playtimeMinutes: 1 }, TTL, "2026-10-26T09:00:05.000Z");
+    const Touch = await repos.activity.addToDaily({ userId: "u9", day: "2026-10-26" }, {}, TTL, "2026-10-26T09:10:00.000Z");
+    assert.equal(Touch.lastPlayedAt, "2026-10-26T09:10:00.000Z");
+    assert.equal(Touch.playtimeMinutes, 1);
+    const Older = await repos.activity.addToDaily({ userId: "u9", day: "2026-10-26" }, { sessions: 1 }, TTL, "2026-10-26T08:00:00.000Z");
+    assert.equal(Older.lastPlayedAt, "2026-10-26T09:10:00.000Z", "an older time never moves it back");
+    const NoTime = await repos.activity.addToDaily({ userId: "u9", day: "2026-10-26" }, { sessions: 1 }, TTL);
+    assert.equal(NoTime.lastPlayedAt, "2026-10-26T09:10:00.000Z", "a write without a time keeps it");
+});
+
 test("daily rows: one account's rows in a range, oldest first; the range across accounts; the limit", async () => {
     const { repos } = Realm("activity-range");
     for (const Day of ["2026-10-13", "2026-10-14", "2026-10-16"]) {
@@ -89,6 +101,27 @@ test("hunt rows: an insert happens once, a hunt ends once, kills accumulate, and
     assert.equal(Ended.length, 0, "ended before the grace floor");
     const Recent = await repos.activity.findHuntsForAccount("u4", 10);
     assert.equal(Recent.length, 1);
+});
+
+// [2026-10-30] A profile's "played with" (every row of given hunts) and its play sessions (lastSeenAt and minutes only grow).
+test("hunts by ref and play sessions", async () => {
+    const { repos } = Realm("activity-sessions");
+    await repos.activity.insertHuntIfAbsent(Hunt("p2p:s1:a:participant", "a", "2026-10-14T12:00:00.000Z", { huntRef: "s1", kind: "p2p" as any }));
+    await repos.activity.insertHuntIfAbsent(Hunt("p2p:s1:b:host", "b", "2026-10-14T12:00:00.000Z", { huntRef: "s1", kind: "p2p" as any, role: "host" }));
+    await repos.activity.insertHuntIfAbsent(Hunt("p2p:s2:c:participant", "c", "2026-10-14T13:00:00.000Z", { huntRef: "s2", kind: "p2p" as any }));
+    assert.deepEqual((await repos.activity.findHuntsByRefs(["s1"], 10)).map((Row) => Row.userId).sort(), ["a", "b"]);
+    assert.deepEqual(await repos.activity.findHuntsByRefs([], 10), []);
+
+    const Base = { _id: "a:1", userId: "a", startedAt: "2026-10-14T12:00:00.000Z", lastSeenAt: "2026-10-14T12:10:00.000Z", minutes: 10, ttlAt: TTL };
+    await repos.activity.upsertSession(Base);
+    await repos.activity.upsertSession({ ...Base, lastSeenAt: "2026-10-14T12:05:00.000Z", minutes: 5, startedAt: "2026-10-14T12:01:00.000Z" });
+    await repos.activity.upsertSession({ ...Base, _id: "a:2", startedAt: "2026-10-14T14:00:00.000Z", lastSeenAt: "2026-10-14T14:00:00.000Z", minutes: 0 });
+    const Sessions = await repos.activity.findSessionsForAccount("a", 10);
+    assert.deepEqual(Sessions.map((Row) => [Row._id, Row.startedAt, Row.lastSeenAt, Row.minutes]), [
+        ["a:2", "2026-10-14T14:00:00.000Z", "2026-10-14T14:00:00.000Z", 0],
+        ["a:1", "2026-10-14T12:00:00.000Z", "2026-10-14T12:10:00.000Z", 10]
+    ]);
+    assert.deepEqual(await repos.activity.findSessionsForAccount("b", 10), []);
 });
 
 test("unlocks: once per node, newest first", async () => {

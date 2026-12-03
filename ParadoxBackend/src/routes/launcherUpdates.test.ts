@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import express from "express";
 import {
     AllowedRuntimeExtraFiles,
     DecideLauncherUpdate,
     LauncherDownloadTarget,
     LauncherInstallerPath,
     LauncherUpdateUrlPrefixes,
+    ParseByteRange,
+    SendFeedFile,
     UpdaterManifest,
     validateGuardManifestWindow,
+    WithPublicRuntimeUrls,
 } from "./launcherUpdates";
 
 const NOW = Date.parse("2026-09-09T00:00:00.000Z");
@@ -168,5 +177,75 @@ test("the versioned installer route serves only this version's installer names, 
         ["windows", "x86_64", "../0.1.64", ownName("0.1.64")],
     ]) {
         assert.equal(LauncherInstallerPath(root, target, arch, version, file), undefined, `${target}/${arch}/${version}/${file}`);
+    }
+});
+
+// [2026-10-22] The test server's launchers download only from the test server: the served links follow this server's address.
+test("a served runtime manifest names this server's own download links; the signed fields are untouched", () => {
+    const stored = {
+        version: "0.2.153", sha256: "ab", signature: "sig", file: "MysticParadox-0.2.153-client-647472.dll",
+        url: "https://paradox.example.com/launcher/v1/runtime/client/dev/windows-x86_64/download",
+        extraFiles: [{ name: "winmm.dll", size: 1, sha256: "cd", signature: "s2",
+            url: "https://paradox.example.com/launcher/v1/runtime/client/dev/windows-x86_64/extra/winmm.dll" }],
+    };
+    const served = WithPublicRuntimeUrls(stored, "client", "dev", "windows-x86_64", "https://test.example.com");
+    assert.equal(served.url, "https://test.example.com/launcher/v1/runtime/client/dev/windows-x86_64/download");
+    assert.equal(served.extraFiles[0].url, "https://test.example.com/launcher/v1/runtime/client/dev/windows-x86_64/extra/winmm.dll");
+    assert.equal(served.extraFiles[0].signature, "s2");
+    assert.equal(served.signature, "sig");
+    assert.equal(stored.url.startsWith("https://paradox.example.com/"), true, "the stored manifest is not changed");
+    assert.deepEqual(WithPublicRuntimeUrls(stored, "client", "dev", "windows-x86_64", "https://paradox.example.com"), stored,
+        "on the main server the links are the stored ones");
+});
+
+// [2026-11-01] A launcher resumes a stopped download with one byte range (launcher 0.1.100).
+test("a byte range is one start-to-end or start-to-the-end range inside the file; anything else is the whole file", () => {
+    assert.deepEqual(ParseByteRange("bytes=100-", 1000), { start: 100, end: 999 });
+    assert.deepEqual(ParseByteRange("bytes=0-499", 1000), { start: 0, end: 499 });
+    assert.deepEqual(ParseByteRange("bytes=900-5000", 1000), { start: 900, end: 999 }, "an end past the file stops at its last byte");
+    assert.equal(ParseByteRange("bytes=1000-", 1000), "unsatisfiable");
+    assert.equal(ParseByteRange("bytes=2000-", 1000), "unsatisfiable");
+    for (const header of [undefined, "", "bytes=-500", "bytes=0-10,20-30", "items=0-10", "bytes=500-100", "bytes=abc-"]) {
+        assert.equal(ParseByteRange(header, 1000), undefined, String(header));
+    }
+});
+
+test("a feed file is served whole, or from the byte the launcher already has (206), and a start past the end is 416", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feed-range-"));
+    const file = path.join(dir, "runtime-extra.bin");
+    const bytes = Buffer.from(Array.from({ length: 4096 }, (_, index) => index % 251));
+    fs.writeFileSync(file, bytes);
+    const app = express();
+    app.get("/file", (req, res) => SendFeedFile(req, res, file));
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const get = async (headers: Record<string, string>) => {
+        const response = await fetch(`http://127.0.0.1:${port}/file`, { headers });
+        return { status: response.status, headers: response.headers, body: Buffer.from(await response.arrayBuffer()) };
+    };
+    try {
+        const whole = await get({});
+        assert.equal(whole.status, 200);
+        assert.equal(whole.headers.get("accept-ranges"), "bytes");
+        assert.equal(whole.headers.get("content-length"), "4096");
+        assert.ok(whole.body.equals(bytes));
+
+        const rest = await get({ Range: "bytes=1000-" });
+        assert.equal(rest.status, 206);
+        assert.equal(rest.headers.get("content-range"), "bytes 1000-4095/4096");
+        assert.equal(rest.headers.get("content-length"), "3096");
+        assert.ok(rest.body.equals(bytes.subarray(1000)));
+
+        const past = await get({ Range: "bytes=4096-" });
+        assert.equal(past.status, 416);
+        assert.equal(past.headers.get("content-range"), "bytes */4096");
+
+        const several = await get({ Range: "bytes=0-1,5-6" });
+        assert.equal(several.status, 200, "several ranges get the whole file");
+        assert.equal(several.body.length, 4096);
+    } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });

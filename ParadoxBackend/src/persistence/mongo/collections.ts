@@ -33,10 +33,32 @@ export const Collections = {
     ProgressionObjectiveEvents: "progressionObjectiveEvents",
     ProgressionTransactions: "progressionTransactions",
     EscalationProgress: "escalationProgress",
+    // [2026-10-18] Gauntlet progress per account and season (gauntlet/gauntletProgress.ts). _id = userId::seasonId.
+    GauntletProgress: "gauntletProgress",
+    // [2026-10-23] The won trials, one document per player and run (controllers/trials.ts). _id = runKey::userId.
+    TrialsRuns: "trialsRuns",
     // Per-account bounty state for GET/POST /bounty/:userId (src/bountyState.ts). _id = userId.
     BountyStates: "bountyStates",
     // Per-account cooldowns for GET /cooldown/:userId and PUT /cooldown/batch/:userId (src/cooldownState.ts). _id = userId.
     CooldownStates: "cooldownStates",
+    // [2026-10-20] The quests and craftables an account tracks (GET/POST /progression/tracked_objectives). _id = userId.
+    TrackedObjectives: "trackedObjectives",
+    // [2026-11-04] Slayer Link: an account's link slots and link requests (services/slayerLink.ts). _id = userId.
+    SlayerLinks: "slayerLinks",
+    // [2026-11-07] A weapon's trackers and their counts (routes/progression.ts /weapon_tracker). _id = userId:weaponId.
+    WeaponTrackers: "weaponTrackers",
+    // [2026-10-21] The accounts the dashboard put on the test (dev) channel. _id = userId.
+    TestChannelAccounts: "testChannelAccounts",
+    // [2026-10-24] Support a Creator (services/creatorProgram.ts): the settings singleton (_id "settings"), reward kits
+    // (_id = kitId), creators (_id = creatorId), codes (_id = the lower-case code), whom each player supports now (_id = userId),
+    // every (creator, player) pair (_id = creatorId:userId) and the reward claims (_id = claimId = the inventory transaction id).
+    CreatorProgram: "creatorProgram",
+    CreatorKits: "creatorKits",
+    Creators: "creators",
+    CreatorCodes: "creatorCodes",
+    CreatorSupports: "creatorSupports",
+    CreatorSupporters: "creatorSupporters",
+    CreatorClaims: "creatorClaims",
 
     // [2026-10-14] Per-account, per-UTC-day economy totals (diagnostics/economyLedgerMonitor.ts; monitoring only, ~400 days).
     // _id = `${userId}:${day}:${currency}`.
@@ -46,8 +68,12 @@ export const Collections = {
     // per-account, per-UTC-day counters; hunt participation rows (dedicated and P2P); Slayer's Path unlock history; review flags.
     PlayerActivityDaily: "playerActivityDaily",
     ActivityHunts: "activityHunts",
+    // [2026-10-30] Play sessions (contracts/ActivityRepository.ts ActivitySessionRecord).
+    ActivitySessions: "activitySessions",
     SlayersPathUnlocks: "slayersPathUnlocks",
     ActivityFlags: "activityFlags",
+    // [2026-10-27] Item packs queued for an account (services/grantPacks.ts). _id = deliveryId.
+    PackDeliveries: "packDeliveries",
 
     // [hardening] Idempotency ledger for POST /inventory transactions (see
     // contracts/InventoryTransactionRepository.ts). _id = sha256(userId, characterId,
@@ -92,5 +118,11 @@ export const Collections = {
     Parties: "parties",
     PartyMemberships: "partyMemberships",
     PartyInvites: "partyInvites",
-    PartyOutbox: "partyOutbox"
+    PartyOutbox: "partyOutbox",
+
+    // [2026-10-21] Guilds (contracts/GuildRepository.ts): the guild with its member list, one membership per account (_id),
+    // and the invites.
+    Guilds: "guilds",
+    GuildMemberships: "guildMemberships",
+    GuildInvites: "guildInvites"
 } as const;

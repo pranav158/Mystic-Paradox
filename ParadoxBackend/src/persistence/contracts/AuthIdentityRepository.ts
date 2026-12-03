@@ -29,4 +29,13 @@ export interface AuthIdentityRepository {
     create(identity: AuthIdentityRecord, session?: ClientSession): Promise<void>;
     /** [2026-10-15] Unlinks the account's identity of the provider (DELETE /launcher/v1/account/discord). Returns the rows removed. */
     deleteForUser(provider: "discord", userId: string): Promise<number>;
+    /** [2026-10-23] The identities of these accounts (for their Discord pictures in the realm lists). */
+    findByUserIds(provider: "discord", userIds: string[]): Promise<AuthIdentityRecord[]>;
+    /** [2026-10-23] Keeps the Discord username and picture current: written at each Discord sign-in. */
+    updateProfile(provider: "discord", providerSubject: string, providerUsername: string, providerAvatarUrl: string | undefined): Promise<void>;
+    /**
+     * [2026-10-26] The identities whose Discord user id is
+     * exactly `text` or whose Discord username contains it (case-insensitive), at most `limit` (the admin player search).
+     */
+    searchByDiscord(text: string, limit: number): Promise<AuthIdentityRecord[]>;
 }

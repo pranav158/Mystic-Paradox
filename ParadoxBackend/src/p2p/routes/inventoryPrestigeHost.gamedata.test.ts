@@ -20,8 +20,9 @@ import type { TestRealm } from "../../persistence/sqlite/testSupport";
  * [2026-10-14 realms S4] POST /inventory from a realm hub's host through the real route, the real P2P authorization and grant
  * policy (p2p module), and the real inventory transaction and wallet on a throwaway SQLite realm (persistence/sqlite/testSupport).
  * A weapon's prestige-gated reward (the Aetherheart, CURRENCY_PJM_PRESTIGE_FILLED) is paid only when banked prestige funds it in
- * the same transaction (wallet.ts SpendBankedPrestigeForReward); an unfunded one aborts the whole transaction. Every other Hunt
- * Pass item stays refused to a hub's host, and a Training hub refuses every grant. Only the auth middleware is replaced (x-test-role
+ * the same transaction (wallet.ts SpendBankedPrestigeForReward); an unfunded one aborts the whole transaction. [2026-10-17] Every other
+ * Hunt Pass item, Platinum and cosmetic a hub's host grants is logged, not refused (one rule set); a Training hub pays the
+ * prestige-gated reward as a Ramsgate hub does. Only the auth middleware is replaced (x-test-role
  * picks the caller, a host presents its hub capability) and the logger. A .gamedata test: the inventory controller reads the
  * storage policy and the progression paths when it loads.
  *
@@ -203,19 +204,21 @@ test("the same reward without banked prestige is refused (409), and the transact
     });
 });
 
-test("the rest of the Hunt Pass class, Platinum and cosmetics stay refused to a hub's host even with prestige banked", async () => {
+// [2026-10-17] One rule set: the Hunt Pass class, Platinum and cosmetics a hub's host grants are logged as [HostPolicyObserve] and the
+// grant goes through. The prestige gate is not part of that rule: none of these pays a prestige reward, so no banked level is claimed.
+test("a hub's host is granted the rest of the Hunt Pass class, Platinum and cosmetics even with prestige banked: logged, not refused (2026-10-17)", async () => {
     await WithRealm("RAMSGATE", async ({ hub }) => {
         await Realm!.repos.progressionTracks.increment(Kit_.MEMBER, PRESTIGE_SWORD, 5);
         for (const [index, catalogId] of ["CURRENCY_REWARDCACHE", "TOKEN_HUNTPASS_PRESTIGE_S08A", "CURRENCY_PLATINUM"].entries()) {
-            const Result = await Post(hub, `hub-denied-${index}`, [{ catalogId, quantity: 1 }]);
-            assert.equal(Result.status, 403, catalogId);
-            assert.equal(Result.json.code, "P2P_HOST_GRANT_DENIED", catalogId);
+            const Result = await Post(hub, `hub-granted-${index}`, [{ catalogId, quantity: 1 }]);
+            assert.equal(Result.status, 200, `${catalogId}: ${JSON.stringify(Result.json)}`);
         }
-        const Cosmetic = await Post(hub, "hub-denied-cosmetic", [], { addInstancedItems: [{ catalogId: "DYE_BABYBLUE_DURABLE", instanceId: "dye-1" }] });
-        assert.equal(Cosmetic.status, 403);
-        assert.equal(Cosmetic.json.code, "P2P_HOST_GRANT_DENIED");
+        assert.equal(await Balance("CURRENCY_REWARDCACHE"), 1);
+        assert.equal(await Balance("CURRENCY_PLATINUM"), 1);
+        const Cosmetic = await Post(hub, "hub-granted-cosmetic", [], { addInstancedItems: [{ catalogId: "DYE_BABYBLUE_DURABLE", instanceId: "dye-1" }] });
+        assert.equal(Cosmetic.status, 200, JSON.stringify(Cosmetic.json));
         assert.equal(await Balance(AETHERHEART), 0);
-        assert.equal(await Claimed(), 0);
+        assert.equal(await Claimed(), 0, "no prestige level is used by these grants");
     });
 });
 
@@ -230,7 +233,8 @@ function TurnIntoHunt(kit: Kit.HubKit, hub: Kit.RunningHub): void {
         guardCompletionMode: "END_OF_HUNT", roster, frozenLoadouts: [{ accountId: Kit_.MEMBER, characterId: CHARACTER }] } as any);
 }
 
-test("in a hunt the host's prestige-gated reward is paid the same way: the hunt's member, on her frozen character, with banked prestige", async () => {
+// [2026-10-17] The Hunt Pass item is logged as a grant the hunt's class rule denies, and goes through (one rule set).
+test("in a hunt the host's prestige-gated reward is paid the same way (the hunt's member, on her frozen character, with banked prestige), and a Hunt Pass item is logged, not refused (2026-10-17)", async () => {
     await WithRealm("RAMSGATE", async ({ kit, hub }) => {
         TurnIntoHunt(kit, hub);
         await Realm!.repos.progressionTracks.increment(Kit_.MEMBER, PRESTIGE_SWORD, 1);
@@ -238,9 +242,36 @@ test("in a hunt the host's prestige-gated reward is paid the same way: the hunt'
         assert.equal(Result.status, 200, JSON.stringify(Result.json));
         assert.equal(await Balance(AETHERHEART), 1);
         assert.equal(await Claimed(), 1);
-        const Denied = await Post(hub, "hunt-denied-1", [{ catalogId: "CURRENCY_REWARDCACHE", quantity: 1 }]);
-        assert.equal(Denied.status, 403);
-        assert.equal(Denied.json.code, "P2P_HOST_GRANT_DENIED");
+        const Granted = await Post(hub, "hunt-granted-1", [{ catalogId: "CURRENCY_REWARDCACHE", quantity: 1 }]);
+        assert.equal(Granted.status, 200, JSON.stringify(Granted.json));
+        assert.equal(await Balance("CURRENCY_REWARDCACHE"), 1);
+        assert.equal(await Claimed(), 1, "the Hunt Pass item pays no prestige");
+    });
+});
+
+// [2026-10-17] A bounty claim (source UBountyComponent::OnClaimBountyComplete) adds the tuning's premium draft token and 5 Vault Coins
+// (CURRENCY_PRESTIGE) in one transaction. The prestige gate refused it whole, the token too (every attempt
+// refused); the claim now pays its Vault Coins, at most the tuning's 5, and only with that source.
+const VAULT_COINS = "CURRENCY_PRESTIGE";
+const BountyClaim = (hub: Kit.RunningHub, transactionId: string, coins: number, source = "UBountyComponent::OnClaimBountyComplete") =>
+    Post(hub, transactionId, [{ catalogId: "TOKEN_BOUNTY_DRAFT_PREMIUM", quantity: 1 }, { catalogId: VAULT_COINS, quantity: coins }], { source });
+
+test("a bounty claim pays its own 5 Vault Coins without banked prestige (2026-10-17)", async () => {
+    await WithRealm("RAMSGATE", async ({ hub }) => {
+        const Result = await BountyClaim(hub, "bounty-claim-vault-1", 5);
+        assert.equal(Result.status, 200, JSON.stringify(Result.json));
+        assert.equal(await Balance(VAULT_COINS), 5);
+        assert.equal(await Claimed(), 0, "no prestige level is used");
+    });
+});
+
+test("Vault Coins outside a bounty claim, or more than the claim's 5, still need banked prestige (2026-10-17)", async () => {
+    await WithRealm("RAMSGATE", async ({ hub }) => {
+        assert.equal((await BountyClaim(hub, "bounty-claim-vault-2", 5, "SomethingElse")).status, 409, "another source");
+        assert.equal((await BountyClaim(hub, "bounty-claim-vault-3", 6)).status, 409, "more than the claim pays");
+        assert.equal((await Post(hub, "bounty-claim-vault-4", [{ catalogId: VAULT_COINS, quantity: 5 }, { catalogId: VAULT_COINS, quantity: 5 }],
+            { source: "UBountyComponent::OnClaimBountyComplete" })).status, 409, "the claim pays once per transaction");
+        assert.equal(await Balance(VAULT_COINS), 0);
     });
 });
 
@@ -313,5 +344,35 @@ test("a Training hub pays the prestige-gated reward the way a Ramsgate hub does"
         assert.equal(Result.status, 200, JSON.stringify(Result.json));
         assert.equal(await Balance(AETHERHEART), 1);
         assert.equal(await Claimed(), 1);
+    });
+});
+
+// [2026-10-30] A Hunt Pass claim (source "Progression Track <id> Claim Rewards", routes/inventory.ts) pays its Reward Cache coins from banked
+// season prestige only. A fundable season challenge's credit is left for that challenge's own coins, and a claim with no banked level is
+// refused even while the credit is there.
+test("a hub's host posts a Hunt Pass claim: banked season prestige pays it, a fundable challenge credit is left, no banked level refuses it (2026-10-30)", async () => {
+    await WithRealm("RAMSGATE", async ({ hub }) => {
+        const SEASONAL_COIN = "CURRENCY_SEASONAL_COIN";
+        const Now = new Date().toISOString();
+        await Realm!.repos.bountyStates.saveIfVersion({
+            userId: Kit_.MEMBER,
+            bounties: [{ group: "weekly", bounty: { bounty_id: "Challenge_Season43_Week1_Slot1", claimed: true }, claimedAt: Now }],
+            draftData: {}, updateVersion: 0, createdAt: Now, updatedAt: Now,
+        } as any, undefined);
+        // Season 43's top regular rank is 10,000 XP, and one prestige level is 100 XP beyond it.
+        await Realm!.repos.progressionTracks.increment(Kit_.MEMBER, "season43", 10_100);
+        const HuntPassSource = { source: "Progression Track season43 Claim Rewards" };
+
+        const Paid = await Post(hub, "hunt-pass-claim-1", [{ catalogId: SEASONAL_COIN, quantity: 5 }], HuntPassSource);
+        assert.equal(Paid.status, 200, JSON.stringify(Paid.json));
+        assert.equal(await Balance(SEASONAL_COIN), 5);
+        assert.equal((await Realm!.repos.progressionTracks.get(Kit_.MEMBER, "season43"))?.prestigeClaimed, 1, "the banked level is claimed");
+        assert.equal((await Realm!.repos.bountyStates.get(Kit_.MEMBER))?.bounties[0].rewardCredit, undefined, "the challenge credit is left");
+
+        const Unbanked = await Post(hub, "hunt-pass-claim-2", [{ catalogId: SEASONAL_COIN, quantity: 5 }], HuntPassSource);
+        assert.equal(Unbanked.status, 409, JSON.stringify(Unbanked.json));
+        assert.equal(Unbanked.json.message, "Insufficient banked prestige progress");
+        assert.equal(await Balance(SEASONAL_COIN), 5, "the refused claim paid nothing");
+        assert.equal((await Realm!.repos.bountyStates.get(Kit_.MEMBER))?.bounties[0].rewardCredit, undefined, "and it spent no credit");
     });
 });
