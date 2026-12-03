@@ -28,6 +28,6 @@ Do not list untrusted DLLs. Every configured library executes inside the game pr
 ## Origin and license
 
 This loader is derived from
-https://github.com/denuvosanctuary/coldloader-proxy and remains available under
-the Apache License 2.0. See LICENSE in this directory. Mystic Paradox does not require or ship
-coldloader.dll.
+https://github.com/denuvosanctuary/coldloader-proxy, which is licensed under the GNU Lesser
+General Public License v3.0; that licence (LICENSE in this directory) covers the parts that come
+from it. Mystic Paradox does not require or ship coldloader.dll.

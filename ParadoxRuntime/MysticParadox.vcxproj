@@ -156,6 +156,11 @@
     <ClInclude Include="P2PHooks.h" />
     <ClInclude Include="RuntimeShared.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="UpscalerProbe.h" />
+    <ClInclude Include="fsr\UpscalerMotionCs.h" />
+    <ClInclude Include="fsr\FsrDx11Backend.h" />
+    <ClInclude Include="fsr\FsrUpscaler.h" />
+    <ClInclude Include="fsr\generated\fsr2_dx11_shaders.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="MysticParadox.rc" />
@@ -180,6 +185,13 @@
     <!-- Optional anti-cheat module of the player-hosted mode (p2p\AntiCheatHooks.h): its sources when present, otherwise the stub. -->
     <ClCompile Include="p2p\AntiCheatHooksStub.cpp" Condition="Exists('p2p\PlayerHost.cpp') And !Exists('anticheat\HuntGuard.cpp')" />
     <ClCompile Include="anticheat\HuntGuard.cpp" Condition="Exists('p2p\PlayerHost.cpp') And Exists('anticheat\HuntGuard.cpp')" />
+    <!-- [2026-10-29] AMD FSR 2.2 in place of the engine's TAA (fsr/): AMD's FSR 2.2 API (fsr/ffx-fsr2-api, MIT) and our Direct3D 11
+         backend and hook. -->
+    <ClCompile Include="fsr\FsrProbe.cpp" />
+    <ClCompile Include="fsr\ffx-fsr2-api\ffx_fsr2.cpp" />
+    <ClCompile Include="fsr\ffx-fsr2-api\ffx_assert.cpp" />
+    <ClCompile Include="fsr\FsrDx11Backend.cpp" />
+    <ClCompile Include="fsr\FsrUpscaler.cpp" />
     <ClCompile Include="SDK\Archon_functions.cpp" />
     <ClCompile Include="SDK\Basic.cpp" />
     <ClCompile Include="SDK\BPGM_Archon_Prototype_functions.cpp" />

@@ -38,6 +38,7 @@
 #include "deployment_config.generated.h"
 #include "BackendUrl.h"
 #include "resource.h"
+#include "UpscalerProbe.h"
 
 #include "SDK/GameplayAbilities_parameters.hpp"
 #include "SDK/Archon_parameters.hpp"
@@ -272,6 +273,8 @@ static const char* MpFlagCacheModeText() {
                     : "not decided yet";
 }
 
+static void MpRefreshClientTrace();   // [2026-11-03] the client's trace switch (MpLogLineAllowed)
+
 /*
  * [2026-07-19] VERBOSE_DIAG.flag — master switch for high-volume per-tick / startup tracing.
  *
@@ -341,6 +344,84 @@ bool MpProductionLogProfile() {
         InterlockedExchange(&s_mode, Mode);
     }
     return Mode == 1;
+}
+
+/*
+ * [2026-11-03] Which lines a runtime log on a player's PC may hold. Every one of these logs (the game client's, and the servers a realm
+ * host runs) is readable by that player and goes into a log upload, so MpLogLineAllowed decides each line by its leading tag:
+ *   - security lines (the hunt guard) are never written, by any process;
+ *   - on the game client, lines about the runtime's inner workings (hook and patch addresses, the engine command-line switches, URL and
+ *     chat redirects, text patching) are never written either;
+ *   - on the game client, the high-volume traces (actor samples, the upscaler's per-frame lines, input, party, HUD, login screen and
+ *     census lines) are written only while CLIENT_TRACE.flag is beside the game (read again every few seconds on the game thread).
+ * Crash and exit forensics ([CrashCapture] [ExitTrace] [ExceptionTrace]) and the travel lines stay. Only the line is skipped: the code
+ * around it runs unchanged. Building with MP_FULL_RUNTIME_LOG defined writes every line (local test builds only).
+ */
+static volatile LONG g_MpClientTrace = 0;   // refreshed by MpRefreshClientTrace (game thread); read by every MpLog call
+
+static void MpRefreshClientTrace() {
+    InterlockedExchange(&g_MpClientTrace, MpExeRelativeFlagPresent(L"CLIENT_TRACE.flag") ? 1 : 0);
+}
+
+static bool MpLogIsClientProcess() {
+    static volatile LONG s_client = -1;   // decided from the command line, so it holds before Init sets Globals::AmServer
+    LONG Client = s_client;
+    if (Client < 0) {
+        const char* Line = GetCommandLineA();
+        Client = (Line && strstr(Line, "-server")) ? 0 : 1;
+        InterlockedExchange(&s_client, Client);
+    }
+    return Client == 1;
+}
+
+static bool MpLogStartsWithAny(const std::string& Msg, const char* const* Prefixes, size_t Count) {
+    for (size_t i = 0; i < Count; ++i) {
+        const size_t Len = strlen(Prefixes[i]);
+        if (Msg.size() >= Len && Msg.compare(0, Len, Prefixes[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool MpLogLineAllowed(const std::string& Msg) {
+#if defined(MP_FULL_RUNTIME_LOG)
+    (void)Msg;
+    return true;
+#else
+    static const char* const kSecurity[] = { "[HuntGuard" };
+    if (MpLogStartsWithAny(Msg, kSecurity, std::size(kSecurity))) return false;
+    if (!MpLogIsClientProcess()) return true;
+
+    // Crash and exit forensics keep their addresses: they are how a crash report is read.
+    static const char* const kForensics[] = { "[CrashCapture]", "[ExitTrace]", "[ExceptionTrace]" };
+    if (MpLogStartsWithAny(Msg, kForensics, std::size(kForensics))) return true;
+
+    static const char* const kInternal[] = {
+        "[CommandLine]", "[EACFix]", "[EACFlags]", "[EACPopup]", "[IsEOSEnabled]", "[UrlRedirect]", "[UrlPathDiag]", "[XmppConfig]",
+        "[QoSFix]", "[BackendAddress]", "[BytePatch]", "[BootPatch]", "[ServerPatch]", "[IdentityDiag]", "[InitClientHooks]",
+        "[ProcessEventClientHook]", "[ProcessEventHook]", "[vhook]", "[vtable]", "[IfaceVtable]", "[IfaceQueryCall]",
+        "[NodeVtable]", "[FlagCache]", "[ParadoxText]", "[Init]", "[MainThread]", "[Diag]",
+    };
+    if (MpLogStartsWithAny(Msg, kInternal, std::size(kInternal))) return false;
+    // A hook or patch report under any other tag: its target address and install result.
+    if (Msg.find("create=MH_") != std::string::npos || Msg.find("MH_OK") != std::string::npos
+        || Msg.find("MH_Initialize") != std::string::npos || Msg.find("RVA 0x") != std::string::npos
+        || Msg.find("target=+0x") != std::string::npos) return false;
+    // A request through the backend's origin routes (the game's own log names the address it called).
+    if (Msg.find("/__origin/") != std::string::npos || Msg.find("steelyard.ca") != std::string::npos) return false;
+    // A line naming a switch file ("... .flag turns it off"): the runtime's switches are not the player's business.
+    if (Msg.find(".flag") != std::string::npos) return false;
+
+    if (InterlockedCompareExchange(&g_MpClientTrace, 0, 0) != 0) return true;
+    static const char* const kTrace[] = {
+        "[NpcCollision]", "[MovementDiag]", "[InputModeVal]", "[K2_OnMovementModeChanged]", "[InputConfigCascade]",
+        "[ArchonInputActivate]", "[PlayerRoleInput]", "[PlayerRoleRepNotify]", "[HUDTrace]", "[AirshipHUD]", "[EscalationFlow]",
+        "[RelicClickDiagnostic]", "[WeaponXP]", "[HuntPassProbe]", "[TempestPerfectDodge]", "[KnockdownTrace]", "[FeatureFlags]",
+        "[WorldCensus]", "[GauntletCensus]", "[PSGapCensus]", "[ArrivalCensus]", "[PawnRoleCensus]", "[AsyncFlagCensus]",
+        "[ReadinessCompat]", "[LoginOpSuccess]", "[LoginScreenDiag]", "[LoginBranding]", "[PressStartBranding]",
+        "[CreditsBranding]", "[ClientTravelGuard]", "[UpscalerProbe] frame ", "[UpscalerProbe] camera cut", "[PlayerRoleState",
+    };
+    return !MpLogStartsWithAny(Msg, kTrace, std::size(kTrace));
+#endif
 }
 
 /*
@@ -464,6 +545,7 @@ void MpLog(const std::string& Msg) {
     if (MpProcessDetaching()) {
         return;
     }
+    if (!MpLogLineAllowed(Msg)) return;   // [2026-11-03] what a log on a player's PC may hold
     char Path[MAX_PATH];
     const int Port = Globals::Port;
     sprintf_s(Path, "%smysticparadox_dll_port%d.log", MpLogDir(), Port);
@@ -500,6 +582,7 @@ void MpLog(const std::string& Msg) {
 // A line for another port than the open handle's is written with a private open so the shared handle never thrashes.
 void MpLogRawPort(int Port, const std::string& Msg) {
     if (MpProcessDetaching()) return;
+    if (!MpLogLineAllowed(Msg)) return;
     char Path[MAX_PATH];
     sprintf_s(Path, "%smysticparadox_dll_port%d.log", MpLogDir(), Port);
     if (MpLogMode() == 0) {
@@ -3995,6 +4078,7 @@ static void MpApplyAfkTimeout(SDK::UObject* HintGameMode, const char* Why) {
     }
 }
 
+static void MpKnockdownServerTick();   // [2026-10-18 0.2.149] KnockdownTrace + server backstop, defined with the trace below
 // GAME-THREAD ONLY (walks GObjects / reads FName). Returns: 1 empty, 0 occupied, -1 unknown.
 static int GameModeEmptyState() {
     if (!SDK::UObject::GObjects) return -1;
@@ -4038,6 +4122,7 @@ static int GameModeEmptyState() {
 
     EnsureBleedoutDuration(g_CachedGameMode);
     BleedoutWatchTick();
+    MpKnockdownServerTick();   // [2026-10-18 0.2.149] [KnockdownTrace]/[KnockdownRescue], every 100 ms on servers
     AfkExemptionTick();   // returns at once unless a phantom local controller exists (no-local-player patch failed)
     {
         // [2026-10-10 1.14.7 AFK] Once a second, first call immediate; see MpApplyAfkTimeout.
@@ -6269,6 +6354,9 @@ static void MpCoinTossClientProbe(UObject* PC);        // [1.14.7 2026-10-10] re
 static void MpStartMatchWithoutPhantom(void* GameMode);  // [1.14.7 phantom removal: match start at the first login]
 static bool IsClientRolePumpPossessionStable(UObject* PC, UObject** OutPawn);
 static void TickFrankDroneClientDiag(void* Pawn, const char* Trigger);
+// [2026-10-18 0.2.149] KnockdownTrace on the client: the local character (set by the role pump) and the 100 ms watch.
+static void* s_kdLocalPawn = nullptr;
+static void MpKnockdownClientTick();
 static std::string FrankDroneGateSummary(void* PlayerRole);
 static void TraceArtificerDroneEvent(
     const char* Side, const char* Phase, UObject* Object,
@@ -13806,6 +13894,7 @@ static bool RunClientRolePumpGuarded(UObject* PC, UObject* Pawn) {
         ReconcileAirshipGameplayHUD("role-retry-pump");
         SampleRemotePawnPlayerRolesGuarded();
         TickFrankDroneClientDiag(Pawn, "periodic");
+        s_kdLocalPawn = Pawn;   // [2026-10-18 0.2.149] the character the client knockdown watch follows
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -14096,6 +14185,7 @@ struct MpFunctionNameCacheEntry {
     int32_t Index; int32_t NameIndex; uint32_t NameNumber; const void* Outer; std::string Name;
     uint64_t PeMask; bool PeMaskValid;
     int8_t TravelSkip;   // [2026-10-16 0.2.142] TravelCause: -1 unknown, 1 = a per-frame function the history leaves out
+    int8_t Knockdown;    // [2026-10-18 0.2.149] KnockdownTrace (client): -1 unknown, 1 = a hit/finishing-hit/bleedout function
 };
 static MpFunctionNameCacheEntry& CachedFunctionNameEntry(UFunction* Function) {
     static thread_local std::unordered_map<const void*, MpFunctionNameCacheEntry> s_names;
@@ -14114,8 +14204,13 @@ static MpFunctionNameCacheEntry& CachedFunctionNameEntry(UFunction* Function) {
     Slot.PeMask = 0;
     Slot.PeMaskValid = false;
     Slot.TravelSkip = -1;
+    Slot.Knockdown = -1;
     return Slot;
 }
+
+// [2026-10-18 0.2.149] KnockdownTrace on the client: the hit, finishing-hit and bleedout calls of the local character (defined
+// with the trace).
+static void MpKnockdownClientEvent(UObject* Object, MpFunctionNameCacheEntry* Entry, void* Parms);
 
 static const std::string& CachedFunctionFullName(UFunction* Function) {
     static const std::string s_null = "null";
@@ -14228,6 +14323,388 @@ namespace GauntletCensus {
 //    kDumpLines history entries.
 // The world context is the one LoadMap is given (EngineLoadMapDetour). Client only; TRAVEL_CAUSE_OFF.flag disables it.
 static std::string MpFStringAt(const void* Base, uintptr_t Offset);   // defined with the LoadMap probe
+
+// [2026-10-22] Keep the party when a connection is lost (client only). The game's party settings (Party.SocialSettings, a config object) have
+// bLeavePartyOnDisconnect on, so a client whose game server connection fails leaves its party. On the official servers the hunt server
+// sent everyone home before it closed; a realm hunt's server closes on its host's PC at the end, and a guest whose game has not left
+// yet sees a lost connection and leaves (a failed join into the next hunt does the same). With it off
+// the player stays in the party and lands in the leader's Ramsgate with it; leaving the party by hand is unchanged.
+// KEEP_PARTY_ON_DISCONNECT_OFF.flag keeps the game's own setting.
+namespace MpPartyKeep {
+    static bool s_done = false;
+    static uint64_t s_lastTryMs = 0;
+    static int s_tries = 0;
+
+    // Game thread, from the client's outermost ProcessEvent calls: once, as soon as the settings object exists (tried every 5 s).
+    static void Tick() {
+        if (s_done || Globals::AmServer) return;
+        const uint64_t NowMs = GetTickCount64();
+        if (NowMs - s_lastTryMs < 5000) return;
+        s_lastTryMs = NowMs;
+        if (MpExeRelativeFlagPresent(L"KEEP_PARTY_ON_DISCONNECT_OFF.flag")) {
+            s_done = true;
+            MpLog("[PartyKeep] KEEP_PARTY_ON_DISCONNECT_OFF.flag present: the game's leave-on-disconnect setting is kept");
+            return;
+        }
+        SDK::USocialSettings* Settings = SDK::USocialSettings::GetDefaultObj();
+        if (!Settings || !IsReadablePointer(Settings, sizeof(SDK::USocialSettings))) {
+            if (++s_tries == 60) MpLog("[PartyKeep] Party.SocialSettings not found after 5 minutes; still trying");
+            return;
+        }
+        const bool Was = Settings->bLeavePartyOnDisconnect;
+        Settings->bLeavePartyOnDisconnect = false;
+        s_done = true;
+        MpLog(std::string("[PartyKeep] bLeavePartyOnDisconnect ") + (Was ? "1 -> 0" : "was already 0")
+            + ": a lost game server connection no longer leaves the party");
+    }
+
+    // [2026-10-23 0.2.167] A party member still on a hunt's results screen left the party on its own after the leader returned to a
+    // hub. After a hunt each member's game runs
+    // UArchonOnlineSessionClient's end-of-hunt check (Ghidra 0x141CC9750): a member (not solo, not the leader) whose own
+    // return-to-city matchmaking has not completed waits AArchonGameState::AdditionalTimeToWaitForMatchmaking (+0x2F0, a Blueprint
+    // default) after the hunt's end for the leader to start the party's, then logs "Party leader failed to initiate matchmaking in a
+    // reasonable time. Party member leaving party." and calls UArchonPartyPrimary::LeaveParty (0x141C75C80). Here the leader returns on
+    // its own and the backend leaves a member still in its hunt out (a hub request places it when it asks, with its party), so that
+    // wait always ran out and the party broke. Each world's game state gets 30 minutes: the member stays in the party until it
+    // returns itself. KEEP_PARTY_ON_DISCONNECT_OFF.flag also keeps the game's value.
+    static void* s_waitGameState = nullptr;
+    static void WaitTick() {
+        if (Globals::AmServer || MpExeRelativeFlagPresent(L"KEEP_PARTY_ON_DISCONNECT_OFF.flag")) return;
+        SDK::UWorld* World = SDK::UWorld::GetWorld();
+        if (!World || !IsReadablePointer(World, 0x128)) return;
+        void* GameState = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(World) + 0x120);
+        if (!GameState || GameState == s_waitGameState || !IsRegisteredLiveObject(GameState)) return;
+        s_waitGameState = GameState;
+        auto* Object = reinterpret_cast<SDK::UObject*>(GameState);
+        if (!Object->IsA(SDK::AArchonGameState::StaticClass()) || !IsReadablePointer(GameState, 0x2F4)) return;
+        auto* State = reinterpret_cast<SDK::AArchonGameState*>(GameState);
+        constexpr int32_t kWaitSeconds = 1800;
+        const int32_t Was = State->AdditionalTimeToWaitForMatchmaking;
+        if (Was >= kWaitSeconds) return;
+        State->AdditionalTimeToWaitForMatchmaking = kWaitSeconds;
+        static int s_logged = 0;
+        if (s_logged++ < 20) {
+            MpLog("[PartyKeep] " + (Object->Class ? Object->Class->GetName() : std::string("?")) + " AdditionalTimeToWaitForMatchmaking "
+                + std::to_string(Was) + " -> " + std::to_string(kWaitSeconds) + " s: a party member waits for its own return instead of"
+                " leaving the party when the leader returns first");
+        }
+    }
+}  // namespace MpPartyKeep
+
+// [2026-10-22] Paradox texts (client only). The game's account and friend texts name Epic ("Add Epic Friend", "ACTIVATE EPIC ACCOUNT",
+// "Enter an Epic Games display name"); on this server they are Paradox accounts and Paradox friends. Every localized text passes
+// FTextLocalizationManager::GetDisplayString (+0x025903F0, verified: manager, out shared string, namespace, key, source), so a hook
+// rewrites the string it returns, under the manager's own lock. Loading a localization file fills existing entries without that call,
+// so the manager's display-string table is also swept now and then from the game thread. Only account and friend phrases change: an
+// item's Epic rarity, the Epic graphics quality, the credits and the stories stay as they are; three labels that are only "Epic" change
+// by their namespace and key. A rewritten text gets a new engine buffer and its revision is bumped (+0x02586FB0), so open widgets
+// redraw; the old buffer is left alone because another thread may still be reading it. The USocialUser display-name format
+// "%s [No Epic Account]" (+0x050B7F78) is replaced in place by one of the same storage size. PARADOX_TEXT_OFF.flag turns all of it off.
+// [2026-10-22] Every language the game ships (en, de, es, fr, it, ja, pt-BR, ru): the social and account entries are known by
+// their namespace and key (kSocialKeys, from the English texts), and inside those entries alone the brand word Epic / Epic Games
+// becomes Paradox in any language. The rarity Epic is translated in the other languages and never sits in those entries.
+namespace MpParadoxText {
+    constexpr uintptr_t kGetDisplayStringRva = 0x025903F0;
+    constexpr uintptr_t kGetManagerRva = 0x0258F9C0;
+    constexpr uintptr_t kDirtyRevisionRva = 0x02586FB0;
+    constexpr uintptr_t kFMemoryReallocRva = 0x02564AB0;
+    constexpr uintptr_t kNoEpicAccountFormatRva = 0x050B7F78;
+    constexpr size_t kTableOffset = 0x30;   // TMap<FTextId, FDisplayStringEntry>: elements 0x40 bytes, the value at +0x20
+    constexpr size_t kLockOffset = 0x08;    // the manager's CRITICAL_SECTION
+    constexpr int kMaxLoggedRewrites = 60;
+
+    struct FStringRaw { wchar_t* Data; int32_t Num; int32_t Max; };
+    using GetDisplayStringFn = void** (*)(void*, void**, const void*, const void*, const void*);
+    using GetManagerFn = void* (*)();
+    using DirtyRevisionFn = void (*)(void*, const void*);
+    using ReallocFn = void* (*)(void*, size_t, uint32_t);
+
+    static GetDisplayStringFn s_orig = nullptr;
+    static std::atomic<bool> s_enabled{ false };
+    static std::atomic<int> s_rewritten{ 0 };
+    static std::atomic<int> s_logged{ 0 };
+    static std::atomic<int> s_faults{ 0 };
+    static uint64_t s_firstTickMs = 0;
+    static uint64_t s_lastSweepMs = 0;
+    static int s_sweeps = 0;
+
+    struct Phrase { const wchar_t* From; const wchar_t* To; };
+    // Longest first, so "an Epic Games account" is read before "Epic Games account".
+    static const Phrase kPhrases[] = {
+        { L"an Epic Games display name", L"a Paradox display name" },
+        { L"an Epic Games account", L"a Paradox account" },
+        { L"An Epic Games account", L"A Paradox account" },
+        { L"Epic Games friends list", L"Paradox friends list" },
+        { L"Epic Games display name", L"Paradox display name" },
+        { L"Epic Games account", L"Paradox account" },
+        { L"Epic Games Account", L"Paradox Account" },
+        { L"AN EPIC ACCOUNT", L"A PARADOX ACCOUNT" },
+        { L"an Epic account", L"a Paradox account" },
+        { L"An Epic account", L"A Paradox account" },
+        { L"EPIC ACCOUNT", L"PARADOX ACCOUNT" },
+        { L"Epic account", L"Paradox account" },
+        { L"Epic Account", L"Paradox Account" },
+        { L"Epic Friend", L"Paradox Friend" },
+        { L"Epic friend", L"Paradox friend" },
+        { L"Epic social", L"Paradox social" },
+    };
+    struct KeyedText { const wchar_t* Namespace; const wchar_t* Key; const wchar_t* To; };
+    // Labels that are only "Epic" (the same word is also an item rarity): these keys alone.
+    static const KeyedText kKeyed[] = {
+        { L"Social", L"EpicOSSName", L"PARADOX" },
+        { L"PlatformNames", L"DesktopPlatformName", L"Paradox" },
+        { L"OnlineSubsystemMcp", L"OnlineServiceName", L"Paradox" },
+    };
+    struct TextKey { const wchar_t* Namespace; const wchar_t* Key; };
+    // The social panel and account entries (any language): the friend menu, the add-friend box, the account screens and messages.
+    static const TextKey kSocialKeys[] = {
+        { L"", L"12B5BE8344BA0022C035F3B53599E5D4" },
+        { L"", L"2E145CE3477A8E01A9A367884547DA17" },
+        { L"", L"4104AD2D4DCD0D6070DDF49390F0F8FE" },
+        { L"", L"567C940C4253F48154EE50AB429D7841" },
+        { L"", L"6C5C5553480F1CBC575E38B4C4DBB502" },
+        { L"", L"933B6EF1474E11F3C00F00813309BB0B" },
+        { L"", L"A72492CF45216B5E2F898E9D186C3FFF" },
+        { L"", L"C08085604017A9BEC2510A895CE0A7CE" },
+        { L"", L"D12572CE4A308A0CAC68FFB0BB8F0BC9" },
+        { L"", L"E07C92A540315457ED88C7879E177F48" },
+        { L"", L"ECC640874F9E6E0A19F277800AE8A205" },
+        { L"", L"EE648B7C4AD7FA66E886C2A051928360" },
+        { L"ArchonCoreInteractions", L"AcceptEpicFriendInvite" },
+        { L"ArchonCoreInteractions", L"AddEpicFriend" },
+        { L"ArchonCoreInteractions", L"BlockUserConfirmation" },
+        { L"ArchonCoreInteractions", L"DeclineEpicFriendInvite" },
+        { L"ArchonCoreInteractions", L"RemoveEpicFriend" },
+        { L"UserInteractions", L"AcceptEpicFriendInvite" },
+        { L"UserInteractions", L"AddEpicFriend" },
+        { L"UserInteractions", L"DeclineEpicFriendInvite" },
+        { L"UserInteractions", L"RemoveEpicFriend" },
+        { L"LoginOperations", L"DauntlessInvalidCrossProgression" },
+        { L"LoginOperations", L"EpicAccountAlreadyLinked" },
+        { L"LoginOperations", L"EpicAccountAlreadyLinkedPSN" },
+        { L"LoginOperations", L"EpicAccountAlreadyLinkedXBL" },
+        { L"LoginOperations", L"EpicLaunchAutoLoginFailed" },
+        { L"LoginOperations", L"EpicTwoFactorAuthRequired" },
+    };
+    // The brand word inside a social or account entry, any language; a match touches no ASCII letter on either side.
+    static const Phrase kBrandWords[] = {
+        { L"Epic Games", L"Paradox" },
+        { L"Epic-Games", L"Paradox" },
+        { L"EPIC GAMES", L"PARADOX" },
+        { L"Epic", L"Paradox" },
+        { L"EPIC", L"PARADOX" },
+    };
+    // Two translations of "Epic Friends Only" that say "epic friends" without the brand word.
+    static const Phrase kWholeTexts[] = {
+        { L"Amis \u00E9piques seulement", L"Amis Paradox seulement" },
+        { L"\u0422\u043E\u043B\u044C\u043A\u043E \u044D\u043F\u0438\u0447\u0435\u0441\u043A\u0438\u0435 \u0434\u0440\u0443\u0437\u044C\u044F",
+          L"\u0422\u043E\u043B\u044C\u043A\u043E \u0434\u0440\u0443\u0437\u044C\u044F Paradox" },
+    };
+
+    static bool IsSocialKey(const wchar_t* Namespace, const wchar_t* Key) {
+        if (!Namespace || !Key) return false;
+        for (const auto& K : kSocialKeys) {
+            if (wcscmp(Namespace, K.Namespace) == 0 && wcscmp(Key, K.Key) == 0) return true;
+        }
+        return false;
+    }
+
+    static bool IsAsciiLetter(wchar_t C) { return (C >= L'A' && C <= L'Z') || (C >= L'a' && C <= L'z'); }
+
+    // Replaces each brand word that stands alone (no ASCII letter before or after it).
+    static bool ReplaceBrandWords(std::wstring& Text) {
+        bool Changed = false;
+        for (const auto& W : kBrandWords) {
+            const size_t FromLen = wcslen(W.From), ToLen = wcslen(W.To);
+            size_t At = Text.find(W.From);
+            while (At != std::wstring::npos) {
+                const bool Before = At > 0 && IsAsciiLetter(Text[At - 1]);
+                const bool After = At + FromLen < Text.size() && IsAsciiLetter(Text[At + FromLen]);
+                if (Before || After) {
+                    At = Text.find(W.From, At + FromLen);
+                    continue;
+                }
+                Text.replace(At, FromLen, W.To);
+                Changed = true;
+                At = Text.find(W.From, At + ToLen);
+            }
+        }
+        return Changed;
+    }
+
+    static std::string Narrow(const std::wstring& Text) {
+        if (Text.empty()) return std::string();
+        const int Size = WideCharToMultiByte(CP_UTF8, 0, Text.c_str(), (int)Text.size(), nullptr, 0, nullptr, nullptr);
+        std::string Out(Size > 0 ? Size : 0, '\0');
+        if (Size > 0) WideCharToMultiByte(CP_UTF8, 0, Text.c_str(), (int)Text.size(), &Out[0], Size, nullptr, nullptr);
+        return Out;
+    }
+
+    // The new text for this entry, or false when it stays. Namespace and key may be null.
+    static bool NewText(const wchar_t* Text, int32_t Num, const wchar_t* Namespace, const wchar_t* Key, std::wstring& Out) {
+        if (Namespace && Key) {
+            for (const auto& Keyed : kKeyed) {
+                if (wcscmp(Namespace, Keyed.Namespace) == 0 && wcscmp(Key, Keyed.Key) == 0) {
+                    if (wcscmp(Text, Keyed.To) == 0) return false;
+                    Out = Keyed.To;
+                    return true;
+                }
+            }
+        }
+        const bool Social = IsSocialKey(Namespace, Key);
+        if (Social) {
+            for (const auto& W : kWholeTexts) {
+                if (wcscmp(Text, W.From) == 0) {
+                    Out = W.To;
+                    return true;
+                }
+            }
+        }
+        if (!wcsstr(Text, L"Epic") && !wcsstr(Text, L"EPIC")) return false;
+        Out.assign(Text, wcsnlen(Text, (size_t)Num));
+        bool Changed = false;
+        for (const auto& P : kPhrases) {
+            const size_t FromLen = wcslen(P.From), ToLen = wcslen(P.To);
+            for (size_t At = Out.find(P.From); At != std::wstring::npos; At = Out.find(P.From, At + ToLen)) {
+                Out.replace(At, FromLen, P.To);
+                Changed = true;
+            }
+        }
+        // [2026-10-22] Any language: the brand word in a social or account entry.
+        if (Social && ReplaceBrandWords(Out)) Changed = true;
+        return Changed;
+    }
+
+    // Rewrites one shared display string (the caller holds the manager's lock).
+    static bool Rewrite(void* Manager, void** SharedRef, const wchar_t* Namespace, const wchar_t* Key) {
+        auto* S = reinterpret_cast<FStringRaw*>(SharedRef ? SharedRef[0] : nullptr);
+        if (!S || !S->Data || S->Num <= 1 || S->Num > 8192) return false;
+        std::wstring Out;
+        if (!NewText(S->Data, S->Num, Namespace, Key, Out)) return false;
+        const size_t Chars = Out.size() + 1;
+        auto* Buffer = static_cast<wchar_t*>(reinterpret_cast<ReallocFn>(Globals::BaseAddress + kFMemoryReallocRva)(nullptr, Chars * sizeof(wchar_t), 0));
+        if (!Buffer) return false;
+        memcpy(Buffer, Out.c_str(), Chars * sizeof(wchar_t));
+        // Data before Num: a reader that sees the old count reads less than the new buffer holds.
+        S->Max = (int32_t)Chars;
+        S->Data = Buffer;
+        std::atomic_thread_fence(std::memory_order_release);
+        S->Num = (int32_t)Chars;
+        reinterpret_cast<DirtyRevisionFn>(Globals::BaseAddress + kDirtyRevisionRva)(Manager, SharedRef);
+        s_rewritten.fetch_add(1);
+        if (s_logged.fetch_add(1) < kMaxLoggedRewrites) {
+            MpLog(std::string("[ParadoxText] [") + (Namespace ? Narrow(Namespace) : std::string()) + "] "
+                + (Key ? Narrow(Key) : std::string()) + " -> \"" + Narrow(Out).substr(0, 120) + "\"");
+        }
+        return true;
+    }
+
+    // Namespace and key are read through their FTextKey (whose first field is the string), guarded like the rest.
+    static int RewriteGuarded(void* Manager, void** SharedRef, const wchar_t* const* NamespaceKey, const wchar_t* const* KeyKey) {
+        __try {
+            return Rewrite(Manager, SharedRef, NamespaceKey ? *NamespaceKey : nullptr, KeyKey ? *KeyKey : nullptr) ? 1 : 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            s_faults.fetch_add(1);
+            return -1;
+        }
+    }
+
+    static void** Hook(void* Manager, void** Out, const void* Namespace, const void* Key, const void* Source) {
+        if (!s_enabled.load() || !Manager) return s_orig(Manager, Out, Namespace, Key, Source);
+        auto* Lock = reinterpret_cast<CRITICAL_SECTION*>(static_cast<char*>(Manager) + kLockOffset);
+        EnterCriticalSection(Lock);
+        void** Result = s_orig(Manager, Out, Namespace, Key, Source);
+        RewriteGuarded(Manager, Result, static_cast<const wchar_t* const*>(Namespace), static_cast<const wchar_t* const*>(Key));
+        LeaveCriticalSection(Lock);
+        return Result;
+    }
+
+    // Every allocated entry of the display-string table (the caller holds the lock). A sparse array: data, count, then its
+    // allocation bits (four inline words, a heap pointer, the bit count).
+    static int SweepLocked(void* Manager) {
+        char* Table = static_cast<char*>(Manager) + kTableOffset;
+        char* Data = *reinterpret_cast<char**>(Table + 0x00);
+        const int32_t Num = *reinterpret_cast<int32_t*>(Table + 0x08);
+        uint32_t* HeapBits = *reinterpret_cast<uint32_t**>(Table + 0x20);
+        const int32_t NumBits = *reinterpret_cast<int32_t*>(Table + 0x28);
+        const uint32_t* Bits = HeapBits ? HeapBits : reinterpret_cast<uint32_t*>(Table + 0x10);
+        if (!Data || Num <= 0 || Num > 2000000 || NumBits < Num) return 0;
+        int Changed = 0;
+        for (int32_t I = 0; I < Num; ++I) {
+            if (!(Bits[I >> 5] & (1u << (I & 31)))) continue;
+            char* Element = Data + (size_t)I * 0x40;
+            if (RewriteGuarded(Manager, reinterpret_cast<void**>(Element + 0x20), reinterpret_cast<const wchar_t* const*>(Element + 0x00),
+                    reinterpret_cast<const wchar_t* const*>(Element + 0x10)) == 1) {
+                ++Changed;
+            }
+        }
+        return Changed;
+    }
+
+    static int SweepGuarded(void* Manager) {
+        __try { return SweepLocked(Manager); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { s_faults.fetch_add(1); return -1; }
+    }
+
+    // Game thread: a sweep every 10 s for the first two minutes, then every 30 s (each takes a few milliseconds).
+    void Tick() {
+        if (!s_enabled.load()) return;
+        const uint64_t Now = GetTickCount64();
+        if (s_firstTickMs == 0) s_firstTickMs = Now;
+        const uint64_t Interval = (Now - s_firstTickMs) < 120000 ? 10000 : 30000;
+        if (s_lastSweepMs != 0 && Now - s_lastSweepMs < Interval) return;
+        s_lastSweepMs = Now;
+        void* Manager = reinterpret_cast<GetManagerFn>(Globals::BaseAddress + kGetManagerRva)();
+        if (!Manager) return;
+        auto* Lock = reinterpret_cast<CRITICAL_SECTION*>(static_cast<char*>(Manager) + kLockOffset);
+        EnterCriticalSection(Lock);
+        const int Changed = SweepGuarded(Manager);
+        LeaveCriticalSection(Lock);
+        ++s_sweeps;
+        if (Changed != 0 || s_sweeps <= 2) {
+            MpLog("[ParadoxText] sweep #" + std::to_string(s_sweeps) + " rewrote=" + std::to_string(Changed)
+                + " total=" + std::to_string(s_rewritten.load()) + " faults=" + std::to_string(s_faults.load()));
+        }
+    }
+
+    // The social panel's display name for a player with no account on the main service: "%s [No Epic Account]" (20 characters,
+    // then six zero bytes before the next string) becomes "%s [No Paradox Account]" (23 characters and the terminator: 48 bytes).
+    static void PatchNoAccountFormat() {
+        static const wchar_t kOld[] = L"%s [No Epic Account]";
+        static const wchar_t kNew[] = L"%s [No Paradox Account]";
+        static_assert(sizeof(kNew) == 48 && sizeof(kOld) == 42, "the replacement must fit the old string and its padding");
+        auto* Text = reinterpret_cast<unsigned char*>(Globals::BaseAddress + kNoEpicAccountFormatRva);
+        static const unsigned char kZero[sizeof(kNew) - sizeof(kOld)] = {};
+        if (memcmp(Text, kOld, sizeof(kOld)) != 0 || memcmp(Text + sizeof(kOld), kZero, sizeof(kZero)) != 0) {
+            MpLog("[ParadoxText] no-account format not patched: the bytes at +" + MpHex(kNoEpicAccountFormatRva) + " differ");
+            return;
+        }
+        DWORD OldProtect = 0;
+        if (!VirtualProtect(Text, sizeof(kNew), PAGE_READWRITE, &OldProtect)) {
+            MpLog("[ParadoxText] no-account format not patched: VirtualProtect failed " + std::to_string(GetLastError()));
+            return;
+        }
+        memcpy(Text, kNew, sizeof(kNew));
+        DWORD Ignored = 0;
+        VirtualProtect(Text, sizeof(kNew), OldProtect, &Ignored);
+        MpLog("[ParadoxText] no-account format patched at +" + MpHex(kNoEpicAccountFormatRva));
+    }
+
+    void Install() {
+        if (MpExeRelativeFlagPresent(L"PARADOX_TEXT_OFF.flag")) {
+            MpLog("[ParadoxText] off (PARADOX_TEXT_OFF.flag)");
+            return;
+        }
+        void* Target = reinterpret_cast<void*>(Globals::BaseAddress + kGetDisplayStringRva);
+        const MH_STATUS Create = MH_CreateHook(Target, reinterpret_cast<LPVOID>(&Hook), reinterpret_cast<LPVOID*>(&s_orig));
+        const MH_STATUS Enable = Create == MH_OK ? MH_EnableHook(Target) : Create;
+        s_enabled.store(Enable == MH_OK);
+        MpLog(std::string("[ParadoxText] GetDisplayString hook create=") + MH_StatusToString(Create) + " enable=" + MH_StatusToString(Enable)
+            + " target=+" + MpHex(kGetDisplayStringRva));
+        PatchNoAccountFormat();
+    }
+}  // namespace MpParadoxText
 
 namespace TravelCause {
     struct Entry { uint64_t Ms; const std::string* Name; uint8_t Depth; };
@@ -14459,6 +14936,26 @@ void ProcessEventClientHook(UObject* Object, UFunction* Function, void* Parms) {
     TraceArtificerDroneEvent("Client", "ENTER", Object, FunctionName, Parms);
     const int EscalationFlowClientSeq = TraceEscalationFlowEnter(
         "Client", Object, FunctionName, Parms);
+
+    // [2026-10-18 0.2.149] KnockdownTrace: the local character's hit, finishing-hit and bleedout calls (name test cached per
+    // UFunction), and its 100 ms knockdown watch on outermost calls (game thread).
+    MpKnockdownClientEvent(Object, FunctionNameEntry, Parms);
+    if (s_processEventDepthClient == 1) {
+        static uint64_t s_knockdownWatchMs = 0;
+        const uint64_t KnockdownNowMs = GetTickCount64();
+        if (KnockdownNowMs - s_knockdownWatchMs >= 100) {
+            s_knockdownWatchMs = KnockdownNowMs;
+            MpKnockdownClientTick();
+        }
+        static uint64_t s_clientTraceCheckedMs = 0;   // [2026-11-03] CLIENT_TRACE.flag, read again every few seconds
+        if (s_clientTraceCheckedMs == 0 || KnockdownNowMs - s_clientTraceCheckedMs >= kMpFlagRecheckMs) {
+            s_clientTraceCheckedMs = KnockdownNowMs;
+            MpRefreshClientTrace();
+        }
+        MpParadoxText::Tick();   // [2026-10-22] the account and friend texts swept for Paradox wording
+        MpPartyKeep::Tick();     // [2026-10-22] keep the party when a game server connection is lost
+        MpPartyKeep::WaitTick(); // [2026-10-23 0.2.167] and when the leader returns from a hunt first
+    }
 
     // Read-only amp-click diagnostic. Remember which UPlayerEscalationComponent opened the screen
     // so a rejected click can compare its original PC with ULocalPlayer->PlayerController.
@@ -16970,9 +17467,38 @@ enum MpPeCategory : int {
     MpPeCat_TryActivateAbility,    // ServerTryActivateAbility (covers ...WithEventData)
     MpPeCat_EscalationFlow,        // IsEscalationFlowFunction
     MpPeCat_DroneTrace,            // SetDronePositionActor (TraceArtificerDroneEvent's own first test)
+    MpPeCat_Knockdown,             // [2026-10-18 0.2.149] MpIsKnockdownFunction (hit flow, hit reaction, finishing hit, bleedout)
     MpPeCat_Count
 };
 static_assert(MpPeCat_Count <= 64, "MpPeCategory must fit the 64-bit mask");
+
+// [2026-10-18 0.2.149] The calls KnockdownTrace records (MpKnockdownNoteEvent): the client-authoritative hit flow of
+// ArchonHittableComponent, the hit reaction's On Received Hit / OnDamageReceived, the received-hit ability's damage event, the
+// character's OnRep_Health, and the bleedout component's finishing-hit and bleedout calls.
+static bool MpIsKnockdownFunction(const std::string& N) {
+    auto EndsWith = [&N](const char* Tail) {
+        const size_t Len = strlen(Tail);
+        return N.size() >= Len && N.compare(N.size() - Len, Len, Tail) == 0;
+    };
+    if (N.find("ArchonHittableComponent.") != std::string::npos) {
+        return EndsWith(".ClientTryHit") || EndsWith(".ServerAcceptHit") || EndsWith(".ServerRefuseHit")
+            || EndsWith(".BroadcastReceivedHitDelegate") || EndsWith(".BroadcastReceivedHitWhileInvulnerableDelegate")
+            || EndsWith(".ClientHandleReceiveHitWhileInvulnerable") || EndsWith(".OnHitAccepted_Client")
+            || EndsWith(".OnHitRefused_Client") || EndsWith(".ProcessHitOnServer");
+    }
+    if (N.find("hit_reaction_bpc_C.On Received Hit") != std::string::npos
+        || N.find("hit_reaction_bpc_C.OnDamageReceived") != std::string::npos
+        || N.find("received_hit_ab_C.K2_ActivateAbilityFromEvent") != std::string::npos
+        || N.find("BP_PlayerCharacter_C.OnRep_Health") != std::string::npos) {
+        return true;
+    }
+    if (N.find("BleedoutComponent.") != std::string::npos || N.find("bleedout_bpc_C.") != std::string::npos) {
+        return N.find("FinishingHit") != std::string::npos || N.find("BleedoutState") != std::string::npos
+            || N.find("TryStartBleedout") != std::string::npos;
+    }
+    return false;
+}
+static void MpKnockdownNoteEvent(bool Server, UObject* Object, const std::string& FunctionName, void* Parms);
 
 static uint64_t MpPeComputeCategoryMask(const std::string& N) {
     auto Has = [&N](const char* Token) { return N.find(Token) != std::string::npos; };
@@ -16997,6 +17523,7 @@ static uint64_t MpPeComputeCategoryMask(const std::string& N) {
     Set(MpPeCat_TryActivateAbility, Has("ServerTryActivateAbility"));
     Set(MpPeCat_EscalationFlow, IsEscalationFlowFunction(N));
     Set(MpPeCat_DroneTrace, Has("SetDronePositionActor"));
+    Set(MpPeCat_Knockdown, MpIsKnockdownFunction(N));
     return Mask;
 }
 
@@ -17355,6 +17882,8 @@ void ProcessEventHook(UObject* Object, UFunction* Function, void* Parms) {
     // ~all functions that are not bleedout-related, so the cost is a few string searches.
     // [2026-10-11 O3] Its first test is cached per UFunction (MpPeCat_Bleedout): still always on.
     if (PeMay(MpPeCat_Bleedout)) BleedoutNoteEvent(FunctionName, Object);
+    // [2026-10-18 0.2.149] KnockdownTrace: every player's hit flow, hit reaction, finishing hit and bleedout, kept per character.
+    if (PeMay(MpPeCat_Knockdown)) MpKnockdownNoteEvent(true, Object, FunctionName, Parms);
 
     // [2026-07-19 HANG DIAG] Always retain the raw innermost function/object pointers: these are two
     // cheap stores and remain useful in a production hang. The 160-byte name-ring write used to run on
@@ -18444,6 +18973,7 @@ void InitClientHooks() {
 
     InstallHudLegendaryWeaponGuard();   // [2026-10-10 1.14.7] late-join null-weapon guard, client only
     InstallLoadMapProbe();              // [2026-10-10 1.14.7] observe-only LoadMap probe (hunt -> Ramsgate crash)
+    UpscalerProbe::Install();           // [2026-10-29] AMD FSR 2.2 in place of the engine's TAA, client only, needs UPSCALER_FSR.flag
 
     // Artificer-specific native Blueprint-policy dispatcher.
     // [1.14.7]: 0x0230B750 is execCanActivateAbilityBP with 3-arg exec ABI (UObject*, FFrame&, RESULT_DECL),
@@ -18498,6 +19028,9 @@ void InitClientHooks() {
     // The old XMPP config detour target at +0x025E6890 does not yet have a verified
     // GetString ABI. Keep the optional redirect and observer uninstalled until mapped.
     MpLog("[InitClientHooks] XMPP config hook skipped (1.14.7 target ABI unresolved)");
+
+    // [2026-10-22] Paradox texts: the account and friend texts say Paradox instead of Epic (MpParadoxText).
+    MpParadoxText::Install();
 
     // [1.14.7 login fix 2026-10-03] IsEOSEnabled (+0x01C30030) decides EOS-SDK auth vs MCP auth.
     // The previous note ("Launcher supplies -DisableEOS ... preserve as-is") was disproved by an
@@ -19854,6 +20387,635 @@ static void TickFrankDroneDiagnostics(void* Graph) {
             + std::to_string(OwnerY) + "," + std::to_string(OwnerZ) + ")"
             + " distanceFromOwner=" + std::to_string(Distance)
             + " mutation=NONE");
+    }
+}
+
+// ============================================================================================================================
+// [2026-10-18] A character's health and a controller's account, read for the knockdown trace below.
+// Reflected UFunction call (GetFunction + ProcessEvent) behind SEH: a character torn down mid-read must not take the server down.
+static bool MpZeroHpReadHealth(void* Pawn, float& Health) {
+    __try {
+        Health = reinterpret_cast<SDK::AArchonCharacter*>(Pawn)->GetHealth();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void MpZeroHpAccountInner(void* PlayerState, char* Out, size_t OutSize) {
+    SDK::FString UniqueId = reinterpret_cast<SDK::AArchonPlayerState*>(PlayerState)->GetUniqueIdAsString();
+    const std::string Text = UniqueId.ToString();
+    strncpy_s(Out, OutSize, Text.c_str(), _TRUNCATE);
+}
+
+// The account of a controller's PlayerState (AController::PlayerState +0x228) into Out: "-" without one, "?" on a fault.
+static void MpZeroHpAccountOf(void* PC, char* Out, size_t OutSize) {
+    strcpy_s(Out, OutSize, "-");
+    void* PlayerState = PC && IsReadablePointer(PC, 0x230)
+        ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(PC) + 0x228) : nullptr;
+    if (!PlayerState || !IsReadablePointer(PlayerState, 0x40) || !IsRegisteredLiveObject(PlayerState)) return;
+    if (!reinterpret_cast<UObject*>(PlayerState)->IsA(SDK::AArchonPlayerState::StaticClass())) return;
+    __try {
+        MpZeroHpAccountInner(PlayerState, Out, OutSize);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        strcpy_s(Out, OutSize, "?");
+    }
+}
+
+// [2026-10-18 0.2.149 KNOCKDOWN TRACE] The whole path from a hit to a knockdown, on the server and on the victim's game, kept as a
+// short history per character and written out when the character reaches 0 HP: when it is knocked down normally (the first three
+// per process, for comparison) and when it is not (with a verdict), then live for 15 s.
+//
+// How the game knocks a player down (1.14.7). A hit on a player goes through the client-authoritative hit flow: the server sends
+// ClientTryHit to the victim's game with the damage tags it computed when it sent the hit (DamageType.FinishingHit when the hit was
+// lethal against the health it saw then). The victim's game plays the hit reaction from its reaction table - a lethal hit maps to a
+// knockout, which starts the finishing hit and reports ServerStartFinishingHit - and answers ServerAcceptHit; only then does the
+// server apply the damage it stored. The finishing hit ends with ServerEndFinishingHit, whose server side starts the bleedout. The
+// dedicated server never plays a player's hit reaction itself, and the character's own failsafe only covers a knockout already
+// started in the air. So a player stays at 0 HP, never knocked down, when no hit reached the victim's game marked lethal: damage
+// applied only on the server, or several hits in flight that were each judged non-lethal when sent.
+//
+// Recorded per character (server: every player; client: the local character): ClientTryHit (hit id, damager, lethal flag, tags),
+// Accept/Refuse, the received-hit broadcast, the hit reaction's On Received Hit, the received-hit ability's damage event, OnRep_Health
+// (client), every finishing-hit and bleedout call, and health / bleedout state / finishing-hit changes sampled every 100 ms.
+// KNOCKDOWN_TRACE_OFF.flag stops the trace and both rescues below.
+//
+// [KnockdownRescue] The victim's game finishes a knockdown it missed: its own character at 0 HP, not in a finishing hit and not in
+// bleedout for 0.8 s (3 s while falling), with no finishing hit ended in the last 3 s -> the game's own FailsafeDoFinishingHit,
+// which plays the knockdown animation and reports ServerStart/EndFinishingHit, so the server starts the bleedout as after any
+// knockdown. Retried once after 8 s. CLIENT_KNOCKDOWN_FAILSAFE_OFF.flag turns it off. Last resort on the server: a player still at
+// 0 HP and not downed after 5 s, with no finishing hit running (a running one gets until 8 s), gets ServerTryStartBleedout (the
+// bleedout without the animation); SERVER_KNOCKDOWN_BACKSTOP_OFF.flag turns it off.
+// ============================================================================================================================
+enum MpKdKind : int {
+    MpKd_Note = 0, MpKd_HitSent, MpKd_HitAccepted, MpKd_HitRefused, MpKd_HitReceived, MpKd_DamageEvent,
+    MpKd_StartFinishing, MpKd_EndFinishing, MpKd_Bleedout, MpKd_Health, MpKd_State
+};
+
+struct MpKdEvent {
+    uint64_t Ms = 0;
+    int Kind = MpKd_Note;
+    bool Lethal = false;
+    std::string Text;
+};
+
+struct MpKdTrack {
+    void* Pawn = nullptr;
+    std::deque<MpKdEvent> Events;
+    std::string Account;
+    float LastHealth = -1.0f;
+    int LastState = -2;
+    int LastFinishing = -2;
+    uint64_t LastSeenMs = 0;
+    uint64_t ZeroSinceMs = 0;
+    bool Reported = false;
+    uint64_t LiveUntilMs = 0;
+    uint64_t RescueAtMs = 0;
+    int RescueCount = 0;
+    bool BackstopDone = false;
+    uint64_t LastEndFinishingMs = 0;
+    uint64_t LastDownedMs = 0;
+};
+static MpKdTrack s_kdTracks[16];
+static std::atomic<int> s_kdLines{ 0 };
+static int s_kdNormalDumps = 0;
+static int s_kdStuckDumps = 0;
+
+static bool MpKdFlagPresent(const wchar_t* Name, int& Cache) {
+    if (Cache < 0) Cache = MpExeRelativeFlagPresent(Name) ? 1 : 0;
+    return Cache == 1;
+}
+static bool MpKdOff() { static int s = -1; return MpKdFlagPresent(L"KNOCKDOWN_TRACE_OFF.flag", s); }
+static bool MpKdClientFailsafeOff() { static int s = -1; return MpKdFlagPresent(L"CLIENT_KNOCKDOWN_FAILSAFE_OFF.flag", s); }
+static bool MpKdServerBackstopOff() { static int s = -1; return MpKdFlagPresent(L"SERVER_KNOCKDOWN_BACKSTOP_OFF.flag", s); }
+
+// At most 4000 lines a process: a hunt with many knockdowns cannot flood the log.
+static void MpKdLog(const std::string& Line) {
+    if (s_kdLines.fetch_add(1, std::memory_order_relaxed) >= 4000) return;
+    MpLog(Line);
+}
+
+static std::string MpKdFloat(float Value) {
+    char Buf[32];
+    snprintf(Buf, sizeof(Buf), "%.0f", Value);
+    return Buf;
+}
+
+static std::string MpKdGuid(const void* Guid) {
+    char Buf[16];
+    snprintf(Buf, sizeof(Buf), "%08X", *static_cast<const uint32_t*>(Guid));
+    return Buf;
+}
+
+// A player character: an AArchonCharacter with a PlayerState (APawn::PlayerState +0x240).
+static bool MpKdIsPlayerPawn(void* Pawn) {
+    if (!Pawn || !IsReadablePointer(Pawn, 0x880) || !IsRegisteredLiveObject(Pawn)) return false;
+    if (!reinterpret_cast<UObject*>(Pawn)->IsA(SDK::AArchonCharacter::StaticClass())) return false;
+    return *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(Pawn) + 0x240) != nullptr;
+}
+
+// A component's owning player character: UActorComponent's owner at +0xA0 (where the game's own TryStartBleedout reads it).
+static void* MpKdComponentOwner(UObject* Component) {
+    if (!Component || !IsReadablePointer(Component, 0xA8)) return nullptr;
+    void* Owner = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(Component) + 0xA0);
+    return MpKdIsPlayerPawn(Owner) ? Owner : nullptr;
+}
+
+static void* MpKdBleedoutComponent(void* Pawn) {
+    void* Comp = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(Pawn) + 0x878);   // AArchonCharacter::BleedoutComponent
+    if (!Comp || !IsReadablePointer(Comp, 0x178) || !IsRegisteredLiveObject(Comp)) return nullptr;
+    return reinterpret_cast<UObject*>(Comp)->IsA(SDK::UArchonBleedoutComponent::StaticClass()) ? Comp : nullptr;
+}
+
+// The tags as text (at most 10) and whether DamageType.FinishingHit (a lethal hit) is among them.
+static std::string MpKdTags(const FGameplayTagContainer& Container, bool* Lethal) {
+    if (Lethal) *Lethal = false;
+    if (!IsSaneTempestDiagTags(Container)) return "?";
+    const int32_t Num = Container.GameplayTags.Num();
+    const FGameplayTag* Data = Container.GameplayTags.GetDataPtr();
+    std::string Out;
+    int Shown = 0;
+    for (int32_t i = 0; i < Num; ++i) {
+        const std::string Name = Data[i].TagName.ToString();
+        if (Lethal && Name == "DamageType.FinishingHit") *Lethal = true;
+        if (Shown < 10) {
+            if (Shown) Out += ",";
+            Out += Name;
+            ++Shown;
+        }
+    }
+    if (Num > Shown) Out += ",+" + std::to_string(Num - Shown);
+    return Out;
+}
+
+static std::string MpKdHealthText(void* Pawn) {
+    float Health = 0.0f;
+    return MpZeroHpReadHealth(Pawn, Health) ? MpKdFloat(Health) : std::string("?");
+}
+
+static std::string MpKdFeatureText() {
+    auto* Feature = SDK::UClientAuthoritativeDamageFeature::GetDefaultObj();
+    if (!Feature || !IsReadablePointer(Feature, 0x120)) return "?";
+    return std::to_string(*reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(Feature) + 0x118));   // UFeatureFlag::bEnabled
+}
+
+static MpKdTrack* MpKdTrackFor(void* Pawn) {
+    MpKdTrack* Free = nullptr;
+    MpKdTrack* Oldest = nullptr;
+    for (MpKdTrack& Track : s_kdTracks) {
+        if (Track.Pawn == Pawn) return &Track;
+        if (!Track.Pawn && !Free) Free = &Track;
+        if (Track.Pawn && (!Oldest || Track.LastSeenMs < Oldest->LastSeenMs)) Oldest = &Track;
+    }
+    MpKdTrack* Slot = Free ? Free : Oldest;
+    if (!Slot) return nullptr;
+    *Slot = MpKdTrack{};
+    Slot->Pawn = Pawn;
+    return Slot;
+}
+
+static void MpKdAdd(void* Pawn, int Kind, bool Lethal, const std::string& Text) {
+    MpKdTrack* Track = Pawn ? MpKdTrackFor(Pawn) : nullptr;
+    if (!Track) return;
+    const uint64_t Now = GetTickCount64();
+    Track->LastSeenMs = Now;
+    Track->Events.push_back(MpKdEvent{ Now, Kind, Lethal, Text });
+    while (Track->Events.size() > 96) Track->Events.pop_front();
+    if (Kind == MpKd_EndFinishing) Track->LastEndFinishingMs = Now;
+    if (Track->LiveUntilMs > Now) MpKdLog("[KnockdownTrace] live pawn=" + MpPtr(Pawn) + " " + Text);
+}
+
+static void MpKnockdownNoteEvent(bool Server, UObject* Object, const std::string& FunctionName, void* Parms) {
+    if (!Object || MpKdOff()) return;
+    // The server's category bit is set for every function when its name cache is off (PE_CATEGORY_CACHE_OFF.flag).
+    if (Server && !MpIsKnockdownFunction(FunctionName)) return;
+    const size_t Dot = FunctionName.rfind('.');
+    const std::string Short = Dot == std::string::npos ? FunctionName : FunctionName.substr(Dot + 1);
+    void* Pawn = nullptr;
+    int Kind = MpKd_Note;
+    bool Lethal = false;
+    std::string Text;
+
+    if (FunctionName.find("ArchonHittableComponent.") != std::string::npos) {
+        Pawn = MpKdComponentOwner(Object);
+        if (!Pawn) return;
+        if (Short == "ClientTryHit" && Parms
+            && IsReadablePointer(Parms, sizeof(Params::ArchonHittableComponent_ClientTryHit))) {
+            auto* P = static_cast<Params::ArchonHittableComponent_ClientTryHit*>(Parms);
+            bool InstigatorLethal = false;
+            const std::string DamageTags = MpKdTags(P->ResultDamageTags, &Lethal);
+            const std::string InstigatorTags = MpKdTags(P->Params_0.InstigatorTags, &InstigatorLethal);
+            Lethal = Lethal || InstigatorLethal;
+            Kind = Server ? MpKd_HitSent : MpKd_HitReceived;
+            Text = std::string(Server ? "ClientTryHit sent" : "ClientTryHit received") + " hit=" + MpKdGuid(&P->HitID)
+                + " damager=" + SafeObjectNameForDiagnostic(P->Damager) + " lethal=" + (Lethal ? "1" : "0")
+                + " serverWouldHit=" + std::to_string(P->bHitWouldHaveSucceededOnServer ? 1 : 0)
+                + " damageTags=[" + DamageTags + "] instigatorTags=[" + InstigatorTags + "]";
+        }
+        else if (Short == "ServerAcceptHit" && Parms && IsReadablePointer(Parms, 0x10)) {
+            Kind = MpKd_HitAccepted;
+            Text = std::string(Server ? "ServerAcceptHit received" : "ServerAcceptHit sent") + " hit=" + MpKdGuid(Parms);
+        }
+        else if (Short == "ServerRefuseHit" && Parms
+            && IsReadablePointer(Parms, sizeof(Params::ArchonHittableComponent_ServerRefuseHit))) {
+            auto* P = static_cast<Params::ArchonHittableComponent_ServerRefuseHit*>(Parms);
+            Kind = MpKd_HitRefused;
+            Text = std::string(Server ? "ServerRefuseHit received" : "ServerRefuseHit sent") + " hit=" + MpKdGuid(&P->HitID)
+                + " invulnerable=[" + MpKdTags(P->InvulnerabilityTags, nullptr) + "]";
+        }
+        else if ((Short == "BroadcastReceivedHitDelegate" || Short == "BroadcastReceivedHitWhileInvulnerableDelegate") && Parms
+            && IsReadablePointer(Parms, sizeof(Params::ArchonHittableComponent_BroadcastReceivedHitDelegate))) {
+            auto* P = static_cast<Params::ArchonHittableComponent_BroadcastReceivedHitDelegate*>(Parms);
+            const std::string DamageTags = MpKdTags(P->ResultDamageTags, &Lethal);
+            Text = Short + " damager=" + SafeObjectNameForDiagnostic(P->Damager) + " lethal=" + (Lethal ? "1" : "0")
+                + " damageTags=[" + DamageTags + "]";
+        }
+        else if (Short == "ProcessHitOnServer" && Parms
+            && IsReadablePointer(Parms, sizeof(Params::ArchonHittableComponent_ProcessHitOnServer))) {
+            auto* P = static_cast<Params::ArchonHittableComponent_ProcessHitOnServer*>(Parms);
+            Text = "ProcessHitOnServer damager=" + SafeObjectNameForDiagnostic(P->HitEntry.Damager)
+                + " serverWouldHit=" + std::to_string(P->HitEntry.bHitWouldHaveSucceededOnServer ? 1 : 0);
+        }
+        else {
+            Text = Short;
+        }
+    }
+    else if (FunctionName.find("hit_reaction_bpc_C.On Received Hit") != std::string::npos) {
+        Pawn = MpKdComponentOwner(Object);
+        if (!Pawn) return;
+        Kind = MpKd_HitReceived;
+        Text = "OnReceivedHit (hit reaction)";
+        // hit_reaction_bpc_C On Received Hit: AActor* Source (+0x0), FArchonHitEventParams Params (+0x8, InstigatorTags first).
+        if (Parms && IsReadablePointer(Parms, 0x30)) {
+            const auto* Tags = reinterpret_cast<const FGameplayTagContainer*>(static_cast<uint8_t*>(Parms) + 0x8);
+            const std::string TagText = MpKdTags(*Tags, &Lethal);
+            Text += " source=" + SafeObjectNameForDiagnostic(*static_cast<void**>(Parms)) + " lethal=" + (Lethal ? "1" : "0")
+                + " tags=[" + TagText + "]";
+        }
+    }
+    else if (FunctionName.find("hit_reaction_bpc_C.OnDamageReceived") != std::string::npos) {
+        Pawn = MpKdComponentOwner(Object);
+        if (!Pawn) return;
+        Kind = MpKd_HitReceived;
+        Text = "OnDamageReceived (hit reaction)";
+        // hit_reaction_bpc_C OnDamageReceived: InstigatorTags (+0x0), Source (+0x20), InstigatorActor (+0x38), Magnitude (+0x40).
+        if (Parms && IsReadablePointer(Parms, 0x44)) {
+            const auto* Tags = static_cast<const FGameplayTagContainer*>(Parms);
+            const std::string TagText = MpKdTags(*Tags, &Lethal);
+            Text += " instigator=" + SafeObjectNameForDiagnostic(*reinterpret_cast<void**>(static_cast<uint8_t*>(Parms) + 0x38))
+                + " magnitude=" + MpKdFloat(*reinterpret_cast<float*>(static_cast<uint8_t*>(Parms) + 0x40))
+                + " lethal=" + (Lethal ? "1" : "0") + " tags=[" + TagText + "]";
+        }
+    }
+    else if (FunctionName.find("received_hit_ab_C.K2_ActivateAbilityFromEvent") != std::string::npos) {
+        if (!Parms || !IsReadablePointer(Parms, sizeof(FGameplayEventData))) return;
+        const auto* Event = static_cast<const FGameplayEventData*>(Parms);
+        Pawn = MpKdIsPlayerPawn(Event->Target) ? Event->Target : nullptr;
+        if (!Pawn) return;
+        bool TargetLethal = false;
+        const std::string InstigatorTags = MpKdTags(Event->InstigatorTags, &Lethal);
+        const std::string TargetTags = MpKdTags(Event->TargetTags, &TargetLethal);
+        Lethal = Lethal || TargetLethal;
+        Kind = MpKd_DamageEvent;
+        Text = "received_hit_ab (damage event) event=" + Event->EventTag.TagName.ToString()
+            + " instigator=" + SafeObjectNameForDiagnostic(Event->Instigator)
+            + " magnitude=" + MpKdFloat(Event->EventMagnitude) + " lethal=" + (Lethal ? "1" : "0")
+            + " instigatorTags=[" + InstigatorTags + "] targetTags=[" + TargetTags + "]";
+    }
+    else if (FunctionName.find("BP_PlayerCharacter_C.OnRep_Health") != std::string::npos) {
+        Pawn = MpKdIsPlayerPawn(Object) ? static_cast<void*>(Object) : nullptr;
+        if (!Pawn || !Parms || !IsReadablePointer(Parms, 4)) return;
+        Kind = MpKd_Health;
+        Text = "OnRep_Health " + MpKdFloat(*static_cast<float*>(Parms));
+    }
+    else {
+        if (!Object->IsA(SDK::UArchonBleedoutComponent::StaticClass()) || !IsReadablePointer(Object, 0x178)) return;
+        Pawn = MpKdComponentOwner(Object);
+        if (!Pawn) return;
+        const uintptr_t C = reinterpret_cast<uintptr_t>(Object);
+        if (Short == "ServerStartFinishingHit") Kind = MpKd_StartFinishing;
+        else if (Short == "ServerEndFinishingHit" || Short == "ClientEndFinishingHit") Kind = MpKd_EndFinishing;
+        else Kind = MpKd_Bleedout;
+        Text = Short + (Short.rfind("Server", 0) == 0 ? (Server ? " (received)" : " (sent)") : std::string())
+            + " state=" + std::to_string(*reinterpret_cast<uint8_t*>(C + 0x0B0))
+            + " finishingHit=" + std::to_string(*reinterpret_cast<uint8_t*>(C + 0x130));
+    }
+    if (!Server && Pawn != s_kdLocalPawn) return;   // the client follows its own character only
+    MpKdAdd(Pawn, Kind, Lethal, std::string(Server ? "[S] " : "[C] ") + Text + " health=" + MpKdHealthText(Pawn));
+}
+
+static void MpKnockdownClientEvent(UObject* Object, MpFunctionNameCacheEntry* Entry, void* Parms) {
+    if (!Entry) return;
+    if (Entry->Knockdown < 0) Entry->Knockdown = MpIsKnockdownFunction(Entry->Name) ? 1 : 0;
+    if (Entry->Knockdown == 1) MpKnockdownNoteEvent(false, Object, Entry->Name, Parms);
+}
+
+// Health, bleedout state and finishing-hit changes, as sampled every 100 ms.
+static void MpKdSample(MpKdTrack& Track, float Health, int State, int Finishing, const char* Side) {
+    void* Pawn = Track.Pawn;
+    if (Track.LastHealth >= 0.0f && std::fabs(Health - Track.LastHealth) >= 0.5f) {
+        MpKdAdd(Pawn, MpKd_Health, false, std::string(Side) + "health " + MpKdFloat(Track.LastHealth) + " -> " + MpKdFloat(Health));
+    }
+    if (Track.LastState != -2 && State != Track.LastState) {
+        MpKdAdd(Pawn, MpKd_State, false, std::string(Side) + "bleedoutState " + std::to_string(Track.LastState) + " -> "
+            + std::to_string(State));
+    }
+    if (Track.LastFinishing != -2 && Finishing != Track.LastFinishing) {
+        MpKdAdd(Pawn, MpKd_State, false, std::string(Side) + "finishingHit " + std::to_string(Track.LastFinishing) + " -> "
+            + std::to_string(Finishing));
+    }
+    Track.LastHealth = Health;
+    Track.LastState = State;
+    Track.LastFinishing = Finishing;
+}
+
+// What the history around the moment of 0 HP shows (4 s before it to now).
+static std::string MpKdVerdict(const MpKdTrack& Track, bool Server) {
+    const uint64_t From = Track.ZeroSinceMs > 4000 ? Track.ZeroSinceMs - 4000 : 0;
+    int Sent = 0, SentLethal = 0, Accepted = 0, Refused = 0, Received = 0, ReceivedLethal = 0, Damage = 0, DamageLethal = 0;
+    int Starts = 0, Ends = 0;
+    bool AcceptedNearZero = false;
+    for (const MpKdEvent& Event : Track.Events) {
+        if (Event.Ms < From) continue;
+        // Hits after the moment of 0 HP (+300 ms) did not cause it; the finishing-hit calls count over the whole window.
+        const bool AfterZero = Event.Ms > Track.ZeroSinceMs + 300;
+        if (AfterZero && Event.Kind != MpKd_StartFinishing && Event.Kind != MpKd_EndFinishing) continue;
+        switch (Event.Kind) {
+        case MpKd_HitSent: ++Sent; if (Event.Lethal) ++SentLethal; break;
+        case MpKd_HitAccepted:
+            ++Accepted;
+            if (Event.Ms + 1000 >= Track.ZeroSinceMs && Event.Ms <= Track.ZeroSinceMs + 300) AcceptedNearZero = true;
+            break;
+        case MpKd_HitRefused: ++Refused; break;
+        case MpKd_HitReceived: ++Received; if (Event.Lethal) ++ReceivedLethal; break;
+        case MpKd_DamageEvent: ++Damage; if (Event.Lethal) ++DamageLethal; break;
+        case MpKd_StartFinishing: ++Starts; break;
+        case MpKd_EndFinishing: ++Ends; break;
+        default: break;
+        }
+    }
+    // The cause (what the hits up to 0 HP show), then what happened to the finishing hit.
+    std::string Verdict;
+    if (Server) {
+        if (SentLethal > 0) Verdict = "LETHAL_HIT_SENT (the victim's game got a hit marked lethal)";
+        else if (AcceptedNearZero) Verdict = "HITS_ACCEPTED_NONE_MARKED_LETHAL (each judged non-lethal when sent; together they reached 0)";
+        else Verdict = "HEALTH_REACHED_0_WITHOUT_AN_ACCEPTED_HIT (damage applied on the server only)";
+    }
+    else {
+        if (ReceivedLethal > 0 || DamageLethal > 0) Verdict = "LETHAL_HIT_RECEIVED (this game got a hit marked lethal)";
+        else if (Received > 0) Verdict = "HITS_RECEIVED_NONE_MARKED_LETHAL";
+        else Verdict = "NO_HIT_RECEIVED (health reached 0 with no hit on this game)";
+    }
+    Verdict += Starts == 0 ? " finishingHit=never-started" : (Ends == 0 ? " finishingHit=started-never-ended" : " finishingHit=started-and-ended");
+    return Verdict + " (hitsSent=" + std::to_string(Sent) + " lethalSent=" + std::to_string(SentLethal)
+        + " accepted=" + std::to_string(Accepted) + " refused=" + std::to_string(Refused)
+        + " hitReactions=" + std::to_string(Received) + " lethalReactions=" + std::to_string(ReceivedLethal)
+        + " damageEvents=" + std::to_string(Damage) + " lethalDamageEvents=" + std::to_string(DamageLethal)
+        + " finishingStarts=" + std::to_string(Starts) + " finishingEnds=" + std::to_string(Ends) + ")";
+}
+
+// The history from 6 s before 0 HP to now, times relative to the moment of 0 HP.
+static void MpKdDump(const MpKdTrack& Track, const std::string& Header) {
+    MpKdLog(Header);
+    const uint64_t From = Track.ZeroSinceMs > 6000 ? Track.ZeroSinceMs - 6000 : 0;
+    int Lines = 0;
+    for (const MpKdEvent& Event : Track.Events) {
+        if (Event.Ms < From) continue;
+        if (++Lines > 90) {
+            MpKdLog("[KnockdownTrace]   ... (history cut at 90 lines)");
+            break;
+        }
+        const long long Relative = static_cast<long long>(Event.Ms) - static_cast<long long>(Track.ZeroSinceMs);
+        MpKdLog("[KnockdownTrace]   t=" + std::string(Relative >= 0 ? "+" : "") + std::to_string(Relative) + "ms " + Event.Text);
+    }
+}
+
+static bool MpKdServerTryStartBleedout(void* Comp) {
+    __try {
+        reinterpret_cast<SDK::UArchonBleedoutComponent*>(Comp)->ServerTryStartBleedout();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool MpKdClientFailsafeDoFinishingHit(void* Comp) {
+    __try {
+        reinterpret_cast<SDK::UArchonBleedoutComponent*>(Comp)->FailsafeDoFinishingHit();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void MpKnockdownServerTick() {
+    if (!Globals::AmServer || !Networking::NetDriver || MpKdOff()) return;
+    static uint64_t s_lastMs = 0;
+    const uint64_t Now = GetTickCount64();
+    if (s_lastMs != 0 && Now - s_lastMs < 100) return;
+    s_lastMs = Now;
+
+    if (!MpReadableThisFrame(Networking::NetDriver, 0xA0)) return;
+    const RawPointerArray* Connections = reinterpret_cast<const RawPointerArray*>(
+        reinterpret_cast<uintptr_t>(Networking::NetDriver) + 0x90);
+    if (!MpReadableThisFrame(Connections, sizeof(RawPointerArray))) return;
+    if (!IsSanePointerArray(Connections->Data, Connections->Num, Connections->Max, 1024)) return;
+
+    for (int32_t i = 0; i < Connections->Num; ++i) {
+        void* Connection = Connections->Data[i];
+        if (!Connection || !MpReadableThisFrame(Connection, 0x140)) continue;
+        void* PC = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(Connection) + 0x30);
+        if (!PC || !IsReadablePointer(PC, 0x258) || !IsRegisteredLiveObject(PC)) continue;
+        void* Pawn = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(PC) + 0x250);
+        if (!MpKdIsPlayerPawn(Pawn)) continue;
+        void* Comp = MpKdBleedoutComponent(Pawn);
+        float Health = 0.0f;
+        if (!MpZeroHpReadHealth(Pawn, Health)) continue;
+
+        static bool s_armed = false;
+        if (!s_armed) {
+            s_armed = true;
+            MpKdLog("[KnockdownTrace] armed (server) dedicated="
+                + std::to_string(UKismetSystemLibrary::IsDedicatedServer(reinterpret_cast<UObject*>(Pawn)) ? 1 : 0)
+                + " clientAuthoritativeDamageFeature.bEnabled=" + MpKdFeatureText()
+                + " backstop=" + (MpKdServerBackstopOff() ? "off" : "5s"));
+        }
+
+        MpKdTrack* Track = MpKdTrackFor(Pawn);
+        if (!Track) continue;
+        Track->LastSeenMs = Now;
+        if (Track->Account.empty()) {
+            char Account[80];
+            MpZeroHpAccountOf(PC, Account, sizeof(Account));
+            Track->Account = Account;
+        }
+        const uintptr_t C = reinterpret_cast<uintptr_t>(Comp);
+        const int State = Comp ? *reinterpret_cast<uint8_t*>(C + 0x0B0) : -1;
+        const int Finishing = Comp ? *reinterpret_cast<uint8_t*>(C + 0x130) : -1;
+        MpKdSample(*Track, Health, State, Finishing, "[S] ");
+
+        if (Health <= 0.0f && State != 1) {
+            if (Track->ZeroSinceMs == 0) {
+                Track->ZeroSinceMs = Now;
+                Track->Reported = false;
+                Track->BackstopDone = false;
+            }
+            const uint64_t Held = Now - Track->ZeroSinceMs;
+            // A normal knockdown holds 0 HP during its finishing hit (finishingHit 1) for a second or two.
+            if (!Track->Reported && ((Held >= 2500 && Finishing != 1) || Held >= 8000)) {
+                Track->Reported = true;
+                Track->LiveUntilMs = Now + 15000;
+                if (s_kdStuckDumps++ < 12) {
+                    MpKdDump(*Track, "[KnockdownTrace] NOT KNOCKED DOWN (server) account=" + Track->Account
+                        + " pawn=" + SafeObjectNameForDiagnostic(Pawn) + " heldMs=" + std::to_string(Held)
+                        + " state=" + std::to_string(State) + " finishingHit=" + std::to_string(Finishing)
+                        + " verdict=" + MpKdVerdict(*Track, true));
+                }
+            }
+            // 5 s, but never during a running finishing hit (the victim game's knockdown animation) before 8 s.
+            if (Track->Reported && !Track->BackstopDone && Held >= 5000 && (Finishing != 1 || Held >= 8000) && Comp
+                && !MpKdServerBackstopOff()) {
+                Track->BackstopDone = true;
+                const bool Ok = MpKdServerTryStartBleedout(Comp);
+                MpKdLog("[KnockdownRescue] server backstop: account=" + Track->Account + " still at 0 HP and not downed after "
+                    + std::to_string(Held) + " ms -> ServerTryStartBleedout ok=" + std::to_string(Ok ? 1 : 0)
+                    + " (the bleedout without the knockdown animation)");
+            }
+        }
+        else if (Track->ZeroSinceMs != 0) {
+            const uint64_t Held = Now - Track->ZeroSinceMs;
+            if (State == 1) {
+                // A normal knockdown starts its finishing hit before the damage lands (the victim's game plays the knockout,
+                // then accepts the hit); one that starts after 0 HP was late - most likely the victim game's failsafe.
+                bool StartedBeforeZero = false;
+                for (const MpKdEvent& Event : Track->Events) {
+                    if (Event.Kind == MpKd_StartFinishing && Event.Ms + 3000 >= Track->ZeroSinceMs
+                        && Event.Ms <= Track->ZeroSinceMs + 300) {
+                        StartedBeforeZero = true;
+                    }
+                }
+                if (Track->Reported) {
+                    MpKdLog("[KnockdownRescue] server: account=" + Track->Account + " downed " + std::to_string(Held)
+                        + " ms after reaching 0 HP" + (Track->BackstopDone ? " (by the server backstop)" : ""));
+                }
+                else if (!StartedBeforeZero) {
+                    if (s_kdStuckDumps++ < 12) {
+                        MpKdDump(*Track, "[KnockdownTrace] LATE knockdown (server: the finishing hit started after 0 HP, most likely"
+                            " the victim game's failsafe) account=" + Track->Account + " downedAfterMs=" + std::to_string(Held)
+                            + " verdict=" + MpKdVerdict(*Track, true));
+                    }
+                }
+                else if (s_kdNormalDumps < 3) {
+                    ++s_kdNormalDumps;
+                    MpKdDump(*Track, "[KnockdownTrace] NORMAL knockdown (server, for comparison) account=" + Track->Account
+                        + " downedAfterMs=" + std::to_string(Held));
+                }
+            }
+            else if (Track->Reported) {
+                MpKdLog("[KnockdownRescue] server: account=" + Track->Account + " back above 0 HP after "
+                    + std::to_string(Held) + " ms without a knockdown");
+            }
+            Track->ZeroSinceMs = 0;
+            Track->Reported = false;
+        }
+    }
+}
+
+static void MpKnockdownClientTick() {
+    if (Globals::AmServer || MpKdOff()) return;
+    void* Pawn = s_kdLocalPawn;
+    if (!MpKdIsPlayerPawn(Pawn)) return;
+    static bool s_armed = false;
+    if (!s_armed) {
+        s_armed = true;
+        MpKdLog("[KnockdownTrace] armed (client) clientAuthoritativeDamageFeature.bEnabled=" + MpKdFeatureText()
+            + " failsafe=" + (MpKdClientFailsafeOff() ? "off" : "on"));
+    }
+    void* Comp = MpKdBleedoutComponent(Pawn);
+    float Health = 0.0f;
+    if (!MpZeroHpReadHealth(Pawn, Health)) return;
+    MpKdTrack* Track = MpKdTrackFor(Pawn);
+    if (!Track) return;
+    const uint64_t Now = GetTickCount64();
+    Track->LastSeenMs = Now;
+    const uintptr_t C = reinterpret_cast<uintptr_t>(Comp);
+    const int State = Comp ? *reinterpret_cast<uint8_t*>(C + 0x0B0) : -1;
+    const int Finishing = Comp ? *reinterpret_cast<uint8_t*>(C + 0x130) : -1;
+    MpKdSample(*Track, Health, State, Finishing, "[C] ");
+    if (State == 1) Track->LastDownedMs = Now;
+
+    // ACharacter::CharacterMovement (+0x288) -> MovementMode (+0x168), 3 = falling.
+    void* Movement = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(Pawn) + 0x288);
+    const int MovementMode = (Movement && IsReadablePointer(Movement, 0x170))
+        ? *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(Movement) + 0x168) : -1;
+    const bool Falling = MovementMode == 3;
+
+    if (Health <= 0.0f && State != 1) {
+        if (Track->ZeroSinceMs == 0) {
+            Track->ZeroSinceMs = Now;
+            Track->Reported = false;
+            Track->RescueCount = 0;
+        }
+        const uint64_t Held = Now - Track->ZeroSinceMs;
+        const bool RecentEnd = Track->LastEndFinishingMs != 0 && Now - Track->LastEndFinishingMs < 3000;
+        const bool JustLeftBleedout = Track->LastDownedMs != 0 && Now - Track->LastDownedMs < 5000;
+        if (!Track->Reported && Finishing != 1 && !RecentEnd && Held >= 800 && (!Falling || Held >= 3000)) {
+            Track->Reported = true;
+            Track->LiveUntilMs = Now + 15000;
+            if (s_kdStuckDumps++ < 12) {
+                MpKdDump(*Track, "[KnockdownTrace] NOT KNOCKED DOWN (client) heldMs=" + std::to_string(Held)
+                    + " falling=" + std::to_string(Falling ? 1 : 0) + " state=" + std::to_string(State)
+                    + " finishingHit=" + std::to_string(Finishing) + " verdict=" + MpKdVerdict(*Track, false));
+            }
+            if (MpKdClientFailsafeOff() || !Comp) {
+                MpKdLog("[KnockdownRescue] client: failsafe not run (" + std::string(Comp ? "CLIENT_KNOCKDOWN_FAILSAFE_OFF.flag" : "no bleedout component") + ")");
+            }
+            else if (JustLeftBleedout) {
+                MpKdLog("[KnockdownRescue] client: failsafe not run (left a bleedout less than 5 s ago at 0 HP)");
+            }
+            else {
+                const bool Ok = MpKdClientFailsafeDoFinishingHit(Comp);
+                Track->RescueAtMs = Now;
+                Track->RescueCount = 1;
+                MpKdLog("[KnockdownRescue] client: at 0 HP and not knocked down for " + std::to_string(Held)
+                    + " ms -> the game's FailsafeDoFinishingHit (the knockdown animation, then the server's bleedout) ok="
+                    + std::to_string(Ok ? 1 : 0));
+            }
+        }
+        else if (Track->Reported && Track->RescueCount == 1 && Now - Track->RescueAtMs >= 8000 && Finishing != 1 && !Falling
+            && Comp && !MpKdClientFailsafeOff()) {
+            const bool Ok = MpKdClientFailsafeDoFinishingHit(Comp);
+            Track->RescueAtMs = Now;
+            Track->RescueCount = 2;
+            MpKdLog("[KnockdownRescue] client: still not knocked down 8 s after the failsafe -> FailsafeDoFinishingHit again ok="
+                + std::to_string(Ok ? 1 : 0));
+        }
+    }
+    else if (Track->ZeroSinceMs != 0) {
+        const uint64_t Held = Now - Track->ZeroSinceMs;
+        if (State == 1) {
+            if (Track->RescueCount > 0) {
+                MpKdLog("[KnockdownRescue] client: downed " + std::to_string(Now - Track->RescueAtMs) + " ms after the failsafe ("
+                    + std::to_string(Held) + " ms after reaching 0 HP)");
+            }
+            else if (Track->Reported) {
+                MpKdLog("[KnockdownRescue] client: downed " + std::to_string(Held) + " ms after reaching 0 HP (no failsafe run)");
+            }
+            else if (s_kdNormalDumps < 3) {
+                ++s_kdNormalDumps;
+                MpKdDump(*Track, "[KnockdownTrace] NORMAL knockdown (client, for comparison) downedAfterMs=" + std::to_string(Held));
+            }
+        }
+        else if (Track->Reported) {
+            MpKdLog("[KnockdownRescue] client: back above 0 HP after " + std::to_string(Held) + " ms without a knockdown");
+        }
+        Track->ZeroSinceMs = 0;
+        Track->Reported = false;
+        Track->RescueCount = 0;
     }
 }
 
