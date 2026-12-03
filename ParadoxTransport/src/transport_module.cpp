@@ -8,6 +8,7 @@
 
 #include "transport_module.hpp"
 
+#include "loop_wake.hpp"
 #include "pair_crypto.hpp"
 
 #include <Windows.h>
@@ -148,6 +149,12 @@ TransportObserver TransportModule::make_observer(Session& session) {
         self->commands.clear();
         return result;
     };
+    observer.take_relay_credential = [self]() {
+        std::lock_guard lock(self->mutex);
+        std::optional<RelayCredential> result = std::move(self->relay_credential);
+        self->relay_credential.reset();
+        return result;
+    };
     observer.peer_add_rejected = [self](std::string_view account_id, std::string_view reason) {
         // A refused add leaves the account off the roster, except when the session already had it (a duplicate).
         if (reason == "duplicate_account") return;
@@ -212,6 +219,15 @@ int TransportModule::open_session(bool host, Run run, char* error_buffer, std::u
     try {
         // The registry keeps the session alive until its thread is joined (see drop_idle_sessions_locked).
         self->thread = std::thread([self, run]() {
+            // The session thread moves every packet between the game and the links (see loop_wake.hpp).
+            const auto priority = RaisePacketThreadPriority();
+            {
+                std::lock_guard lock(self->mutex);
+                PushBounded(self->diagnostics,
+                    std::string("PACKET_THREAD priority=") + (priority.priority_raised ? "time_critical" : "normal") +
+                        " powerThrottling=" + (priority.throttling_off ? "off" : "default"),
+                    kMaximumDiagnostics);
+            }
             int result = 3;
             try {
                 result = run(make_observer(*self));
@@ -380,6 +396,26 @@ int TransportModule::add_peer(int handle, const char* account_id, std::uint64_t 
     }
     SecureZeroMemory(peer.key.data(), peer.key.size());
     return result;
+}
+
+int TransportModule::update_relay_credential(int handle, const char* username, const char* credential) {
+    if (!username || !credential) return 0;
+    const std::string_view user(username);
+    const std::string_view secret(credential);
+    // TURN usernames and passwords are short printable tokens (the backend issues them); anything else is refused here.
+    const auto printable = [](std::string_view text) {
+        return !text.empty() && text.size() <= 512 &&
+            std::all_of(text.begin(), text.end(), [](char c) { return c > ' ' && c < 0x7F; });
+    };
+    if (!printable(user) || !printable(secret)) return 0;
+    const auto session = find(handle);
+    if (!session || !session->running.load()) return 0;
+    std::lock_guard lock(session->mutex);
+    if (session->relay_credential) {
+        SecureZeroMemory(session->relay_credential->credential.data(), session->relay_credential->credential.size());
+    }
+    session->relay_credential = RelayCredential{ std::string(user), std::string(secret) };
+    return 1;
 }
 
 int TransportModule::remove_peer(int handle, const char* account_id, const char* reason) {

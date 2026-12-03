@@ -21,6 +21,12 @@ namespace {
 
 constexpr std::size_t kFramesPerPump = 64;
 constexpr auto kRequestInterval = std::chrono::milliseconds(750);
+// [2026-11-02] Round-trip time: a ping every 2 s, an answer older than 10 s counts as lost.
+// [2026-11-08] Every 500 ms: enough round trips for the quality line's spread (jitter) and losses. A host of any version answers
+// at once; at most kMaximumPingsInFlight wait, so a ping unanswered after 4 s counts as lost.
+constexpr auto kPingInterval = std::chrono::milliseconds(500);
+constexpr auto kPingLost = std::chrono::seconds(10);
+constexpr std::size_t kMaximumPingsInFlight = 8;
 constexpr auto kRejectLinger = std::chrono::seconds(1);
 // Signals waiting for add_peer: per account and in total (a signal is at most 4096 bytes).
 constexpr std::size_t kHeldSignalsPerAccount = 16;
@@ -227,6 +233,7 @@ void IceHostSession::flush_backend_disconnects() {
 
 bool IceHostSession::open_link(Peer& peer, std::string_view remote_description) {
     auto link = std::make_shared<IceLink>(servers_, limits_.force_relay, true);
+    link->set_wake(wake_);
     std::string error;
     ++stats_.connection_attempts;
     if (!link->start(peer.config.key, error, remote_description)) {
@@ -241,7 +248,18 @@ bool IceHostSession::open_link(Peer& peer, std::string_view remote_description) 
     peer.admission_token = 0;
     peer.admission_id.clear();
     peer.admission_result.clear();
+    peer.quality = QualitySample{};
     return true;
+}
+
+std::vector<HostLinkReport> IceHostSession::take_link_reports() {
+    std::vector<HostLinkReport> reports;
+    for (auto& peer : peers_) {
+        if (!peer.link) continue;
+        reports.push_back(HostLinkReport{ peer.index, peer.link->take_traffic(), peer.quality });
+        peer.quality = QualitySample{};
+    }
+    return reports;
 }
 
 void IceHostSession::close_link(Peer& peer, bool notify_backend, std::string_view reason) {
@@ -389,10 +407,20 @@ void IceHostSession::complete_admission(Peer& peer, const std::array<std::uint8_
 }
 
 void IceHostSession::handle_frames(Peer& peer) {
+    const auto taken = std::chrono::steady_clock::now();
     for (auto& frame : peer.link->take_received(kFramesPerPump)) {
+        if (frame.at != std::chrono::steady_clock::time_point{}) {
+            peer.quality.add_rx_delay(std::chrono::duration<double, std::milli>(taken - frame.at).count());
+        }
         if (frame.type == FrameType::Gameplay) {
             if (peer.admitted) transport_->deliver(peer.config.peer_id, std::move(frame.payload));
             else ++stats_.pre_admission_gameplay_dropped;
+            continue;
+        }
+        // [2026-11-02] An admitted joiner's ping: answered at once with the same sequence (its round-trip time).
+        std::uint32_t ping_sequence = 0;
+        if (DecodePing(frame.payload, ping_sequence)) {
+            if (peer.admitted) (void)peer.link->send(FrameType::Control, EncodePong(ping_sequence));
             continue;
         }
         std::string ticket;
@@ -497,6 +525,21 @@ void IceHostSession::stop() {
     flush_backend_disconnects();
 }
 
+int IceHostSession::update_relay_credential(const std::string& username, const std::string& credential) {
+    for (auto& turn : servers_.turn_servers) {
+        turn.username = username;
+        turn.credential = credential;
+    }
+    int updated = 0;
+    for (Peer& peer : peers_) {
+        if (!peer.link) continue;
+        const int count = peer.link->update_turn_credentials(username, credential);
+        if (count < 0) return -1;
+        updated += count;
+    }
+    return updated;
+}
+
 std::vector<PeerId> IceHostSession::take_disconnected_peers() {
     std::vector<PeerId> result(disconnected_peers_.begin(), disconnected_peers_.end());
     disconnected_peers_.clear();
@@ -566,6 +609,7 @@ bool IceJoinSession::start(std::string& error) {
         return false;
     }
     link_ = std::make_shared<IceLink>(servers_, limits_.force_relay, false);
+    link_->set_wake(wake_);
     ++stats_.connection_attempts;
     if (!link_->start(host_.key, error)) {
         link_.reset();
@@ -573,6 +617,14 @@ bool IceJoinSession::start(std::string& error) {
     }
     deadline_ = std::chrono::steady_clock::now() + limits_.admission_deadline;
     return true;
+}
+
+int IceJoinSession::update_relay_credential(const std::string& username, const std::string& credential) {
+    for (auto& turn : servers_.turn_servers) {
+        turn.username = username;
+        turn.credential = credential;
+    }
+    return link_ ? link_->update_turn_credentials(username, credential) : 0;
 }
 
 void IceJoinSession::stop() {
@@ -641,13 +693,34 @@ void IceJoinSession::pump_once() {
         diagnostic("ICE_ROUTE role=join peer=" + std::to_string(host_.peer_id) + " route=" + route);
         event("PEER_CONNECTED account=" + host_.account_id + " route=" + route);
     }
+    const auto taken = std::chrono::steady_clock::now();
     for (auto& frame : link_->take_received(kFramesPerPump)) {
+        const bool stamped = frame.at != std::chrono::steady_clock::time_point{};
+        if (stamped) quality_.add_rx_delay(std::chrono::duration<double, std::milli>(taken - frame.at).count());
         if (frame.type == FrameType::Gameplay) {
             if (admitted_) transport_->deliver(host_.peer_id, std::move(frame.payload));
             else ++stats_.pre_admission_gameplay_dropped;
             continue;
         }
-        if (admitted_) continue;
+        if (admitted_) {
+            // [2026-11-02] A pong: the round-trip time of the ping with that sequence (smoothed like TCP's, 1/8 per sample).
+            std::uint32_t sequence = 0;
+            if (!DecodePong(frame.payload, sequence)) continue;
+            const auto found = std::find_if(pings_in_flight_.begin(), pings_in_flight_.end(),
+                [sequence](const auto& ping) { return ping.first == sequence; });
+            if (found == pings_in_flight_.end()) continue;
+            // [2026-11-08] Ends when the pong arrived (libjuice's thread), not when this thread got to it: the module's own wait is
+            // the quality line's rxDelay. Earlier pings still waiting were overtaken by this answer: lost.
+            const double sample = std::chrono::duration<double, std::milli>((stamped ? frame.at : now) - found->second).count();
+            quality_.pings_lost += static_cast<std::uint64_t>(std::distance(pings_in_flight_.begin(), found));
+            ++quality_.pongs;
+            quality_.add_rtt(sample);
+            pings_in_flight_.erase(pings_in_flight_.begin(), std::next(found));
+            smoothed_rtt_ms_ = stats_.rtt_samples == 0 ? sample : smoothed_rtt_ms_ + (sample - smoothed_rtt_ms_) / 8.0;
+            ++stats_.rtt_samples;
+            stats_.rtt_ms = static_cast<std::uint64_t>(smoothed_rtt_ms_ + 0.5);
+            continue;
+        }
         bool allowed = false;
         std::string code;
         std::string admission_id;
@@ -668,7 +741,26 @@ void IceJoinSession::pump_once() {
         diagnostic("ADMISSION_ACCEPTED role=join peer=" + std::to_string(host_.peer_id) + " source=ice route=" + route);
         event("PEER_ADMITTED account=" + host_.account_id + " route=" + route);
     }
-    if (admitted_) return;
+    if (admitted_) {
+        // [2026-11-02] A ping every kPingInterval; pings unanswered for kPingLost are dropped.
+        while (!pings_in_flight_.empty() && now - pings_in_flight_.front().second > kPingLost) {
+            pings_in_flight_.pop_front();
+            ++quality_.pings_lost;
+        }
+        if (now >= next_ping_) {
+            const std::uint32_t sequence = ++ping_sequence_;
+            if (link_->send(FrameType::Control, EncodePing(sequence))) {
+                if (pings_in_flight_.size() >= kMaximumPingsInFlight) {
+                    pings_in_flight_.pop_front();
+                    ++quality_.pings_lost;
+                }
+                pings_in_flight_.emplace_back(sequence, now);
+                ++quality_.pings_sent;
+            }
+            next_ping_ = now + kPingInterval;
+        }
+        return;
+    }
     if (now >= deadline_) {
         ++stats_.authentication_timeouts;
         fail(connected_ ? "admission_response_timeout" : "transport_connect_timeout");
@@ -683,6 +775,13 @@ void IceJoinSession::pump_once() {
         (void)link_->send(FrameType::Control, request);
         next_request_ = now + kRequestInterval;
     }
+}
+
+QualitySample IceJoinSession::take_quality() {
+    QualitySample out = quality_;
+    quality_ = QualitySample{};
+    quality_.last_rtt_ms = out.last_rtt_ms;
+    return out;
 }
 
 } // namespace mystic::bridge

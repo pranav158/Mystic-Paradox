@@ -66,6 +66,8 @@
     <ClCompile Include="src\ice_transport.cpp" />
     <ClCompile Include="src\message_transport.cpp" />
     <ClCompile Include="src\pair_crypto.cpp" />
+    <ClCompile Include="src\link_quality.cpp" />
+    <ClCompile Include="src\loop_wake.cpp" />
     <ClCompile Include="src\transport_app.cpp" />
     <ClCompile Include="src\transport_module.cpp" />
     <ClCompile Include="src\udp_bridge.cpp" />

@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -70,6 +71,8 @@ public:
     // malformed account or key, or a full command queue. The session thread applies it (the result of a later refusal
     // is a PEER_ADD_REJECTED event).
     int add_peer(int handle, const char* account_id, std::uint64_t peer_id, const char* pair_key_base64url);
+    // [2026-10-17] Queues a fresh relay credential for a running host or join session. 1 when queued, 0 otherwise.
+    int update_relay_credential(int handle, const char* username, const char* credential);
     // 1 queued, 0 when the account is not on the roster (or the handle is not a running host).
     int remove_peer(int handle, const char* account_id, const char* reason);
     // Stops every session (the module is being unloaded).
@@ -107,6 +110,8 @@ private:
         std::deque<InboundSignal> incoming;
         std::deque<std::string> events;
         std::deque<PeerCommand> commands;
+        // [2026-10-17] The latest relay credential the API queued (UpdateRelayCredentialH), taken by the session thread.
+        std::optional<RelayCredential> relay_credential;
         std::uint64_t dropped_signals = 0;
         // The roster as the API layer sees it: the session's own peers plus queued adds minus queued removes, so
         // AddPeerH can answer at once. The session thread reports its starting roster and the adds it refused.

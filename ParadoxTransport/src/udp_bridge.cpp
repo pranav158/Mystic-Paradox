@@ -195,6 +195,7 @@ HostUdpBridge::PeerSocket* HostUdpBridge::get_or_create_peer(PeerId peer) {
         if (connect(peer_socket, reinterpret_cast<const sockaddr*>(&server), sizeof(server)) == SOCKET_ERROR) {
             throw std::runtime_error("host peer UDP connect failed");
         }
+        if (wake_ && !wake_->watch_socket(static_cast<std::uintptr_t>(peer_socket))) ++stats_.socket_errors;
         PeerSocket value{ peer_socket, BoundPort(peer_socket) };
         return &peers_.emplace(peer, value).first->second;
     }
@@ -316,9 +317,32 @@ bool LocalHostUdpBridge::reopen_server_socket() {
         closesocket(fresh);
         return false;
     }
+    if (wake_ && !wake_->watch_socket(static_cast<std::uintptr_t>(fresh))) ++stats_.socket_errors;
     closesocket(server_socket_);
     server_socket_ = fresh;
     return true;
+}
+
+bool JoinerUdpBridge::set_wake(std::shared_ptr<LoopWake> wake) {
+    wake_ = std::move(wake);
+    return !wake_ || wake_->watch_socket(static_cast<std::uintptr_t>(socket_));
+}
+
+bool HostUdpBridge::set_wake(std::shared_ptr<LoopWake> wake) {
+    wake_ = std::move(wake);
+    bool all = true;
+    if (wake_) {
+        for (auto& [peer, value] : peers_) all = wake_->watch_socket(static_cast<std::uintptr_t>(value.socket)) && all;
+    }
+    return all;
+}
+
+bool LocalHostUdpBridge::set_wake(std::shared_ptr<LoopWake> wake) {
+    wake_ = std::move(wake);
+    if (!wake_) return true;
+    const bool client = wake_->watch_socket(static_cast<std::uintptr_t>(client_socket_));
+    const bool server = wake_->watch_socket(static_cast<std::uintptr_t>(server_socket_));
+    return client && server;
 }
 
 void LocalHostUdpBridge::record_socket_error(SocketOperation operation, int error) {

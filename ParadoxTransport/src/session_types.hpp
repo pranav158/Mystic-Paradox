@@ -68,6 +68,10 @@ struct SessionStats {
     std::uint64_t guard_publish_failures = 0;
     std::uint64_t guard_evidence_loss = 0;
     std::uint64_t signals_rejected = 0;
+    // [2026-11-02] A joiner's round-trip time to its host (smoothed, ms) and the pongs it is based on; 0 samples = not measured
+    // (a host without pongs, or nothing answered yet).
+    std::uint64_t rtt_ms = 0;
+    std::uint64_t rtt_samples = 0;
 };
 
 } // namespace mystic::bridge

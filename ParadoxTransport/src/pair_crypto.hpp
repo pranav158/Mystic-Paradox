@@ -53,6 +53,18 @@ public:
     // False for a forged, malformed, replayed or too old frame.
     [[nodiscard]] bool open(std::span<const std::uint8_t> frame, FrameType& type, std::vector<std::uint8_t>& payload);
 
+    // [2026-11-08] What the receiving side saw of the other side's counters, for the link's loss figure. Every sealed frame takes the next
+    // counter, so the frames lost so far are (highest - first + 1) - accepted; a frame that arrives late (out of order, inside the
+    // window) is accepted then and no longer counts as lost. Authentic frames only.
+    struct ReceiveCounters {
+        std::uint64_t first = 0;       // the first counter accepted (0: none yet)
+        std::uint64_t highest = 0;     // the highest counter accepted
+        std::uint64_t accepted = 0;    // frames accepted, each counter once
+        std::uint64_t late = 0;        // of those, frames that came after a higher counter (reordered)
+        std::uint64_t duplicates = 0;  // authentic frames refused as a repeat (a counter already accepted)
+    };
+    [[nodiscard]] ReceiveCounters receive_counters() const;
+
 private:
     bool accept_counter(std::uint64_t counter);
     void reset();
@@ -64,9 +76,10 @@ private:
     std::array<std::uint8_t, 4> open_prefix_{};
     std::mutex seal_mutex_;
     std::uint64_t send_counter_ = 0;
-    std::mutex open_mutex_;
+    mutable std::mutex open_mutex_;
     std::uint64_t highest_received_ = 0;
     std::array<std::uint64_t, 16> window_{};
+    ReceiveCounters received_{};
 };
 
 } // namespace mystic::bridge

@@ -73,6 +73,8 @@
     <ClCompile Include="third_party\libjuice-1.7.4\src\tcp.c" />
     <ClCompile Include="third_party\libjuice-1.7.4\src\turn.c" />
     <ClCompile Include="third_party\libjuice-1.7.4\src\udp.c" />
+    <!-- [2026-10-17] Ours: replaces a running agent's TURN credentials (the relay credential refresh); uses the library's own headers. -->
+    <ClCompile Include="src\juice_turn_credentials.c" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -145,6 +145,7 @@ bool PairCipher::initialize(std::span<const std::uint8_t> key, bool is_host, std
     send_counter_ = start;
     highest_received_ = 0;
     window_.fill(0);
+    received_ = {};
     return true;
 }
 
@@ -201,15 +202,32 @@ bool PairCipher::accept_counter(std::uint64_t counter) {
         }
         window_[0] |= 1;
         highest_received_ = counter;
+        if (received_.first == 0) received_.first = counter;
+        received_.highest = counter;
+        ++received_.accepted;
         return true;
     }
     const std::uint64_t age = highest_received_ - counter;
     if (age >= kWindowBits) return false;
     std::uint64_t& word = window_[static_cast<std::size_t>(age / 64)];
     const std::uint64_t mask = std::uint64_t{ 1 } << (age % 64);
-    if ((word & mask) != 0) return false;
+    if ((word & mask) != 0) {
+        ++received_.duplicates;
+        return false;
+    }
     word |= mask;
+    // [2026-11-08] A reordered frame: counted as lost until now. A counter below the first one seen (the first frames of the link
+    // overtaken) is accepted as before but left out of the loss figure, which starts at `first`.
+    if (counter >= received_.first) {
+        ++received_.accepted;
+        ++received_.late;
+    }
     return true;
+}
+
+PairCipher::ReceiveCounters PairCipher::receive_counters() const {
+    std::lock_guard lock(open_mutex_);
+    return received_;
 }
 
 bool PairCipher::open(std::span<const std::uint8_t> frame, FrameType& type, std::vector<std::uint8_t>& payload) {

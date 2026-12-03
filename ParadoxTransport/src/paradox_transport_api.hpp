@@ -118,3 +118,7 @@ MYSTIC_TRANSPORT_API int __cdecl MysticTransport_ReadDiagnosticH(int handle, cha
 MYSTIC_TRANSPORT_API int __cdecl MysticTransport_AddPeerH(int handle, const char* account_id, std::uint64_t peer_id,
     const char* pair_key_base64url);
 MYSTIC_TRANSPORT_API int __cdecl MysticTransport_RemovePeerH(int handle, const char* account_id, const char* reason);
+// [2026-10-17] Additive to ABI 3 (a launcher looks it up by name and does without it): a fresh relay (TURN) credential for a running
+// host or join session, applied to every relay allocation of that session within one session-loop iteration. The launcher fetches it
+// from the backend before the running one expires. 1 when queued, 0 otherwise (no such running session, or an unusable value).
+MYSTIC_TRANSPORT_API int __cdecl MysticTransport_UpdateRelayCredentialH(int handle, const char* username, const char* credential);

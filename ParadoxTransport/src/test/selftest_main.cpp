@@ -31,10 +31,13 @@
 #include "admission_client.hpp"
 #include "admission_ticket.hpp"
 #include "backend_lane.hpp"
+#include "control_codec.hpp"
 #include "guard_publisher.hpp"
 #include "ice_link.hpp"
 #include "ice_session.hpp"
 #include "ice_transport.hpp"
+#include "link_quality.hpp"
+#include "loop_wake.hpp"
 #include "pair_crypto.hpp"
 #include "transport_app.hpp"
 #include "transport_module.hpp"
@@ -189,6 +192,13 @@ int RunParse() {
     Check(!ParseTurnUdpUrl("turn:turn.cloudflare.com:3478?transport=tcp", host, port), "refuses TURN over TCP");
     Check(!ParseTurnUdpUrl("turns:turn.cloudflare.com:5349?transport=tcp", host, port), "refuses TURN over TLS");
     Check(!ParseStunUrl("stun:bad host:1", host, port), "refuses a bad host");
+    // [2026-11-02] Ping and pong frames: the sequence round-trips, and neither reads as the other or as an admission request.
+    std::uint32_t sequence = 0;
+    Check(DecodePing(EncodePing(0xA1B2C3D4u), sequence) && sequence == 0xA1B2C3D4u, "ping carries its sequence");
+    Check(DecodePong(EncodePong(7), sequence) && sequence == 7, "pong carries its sequence");
+    Check(!DecodePong(EncodePing(7), sequence) && !DecodePing(EncodePong(7), sequence), "ping and pong are told apart");
+    std::string not_a_ticket;
+    Check(!DecodeAdmissionRequest(EncodePing(7), not_a_ticket), "a ping is not an admission request (older hosts drop it)");
 
     const std::string description =
         "a=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef0123456789\r\na=ice-options:ice2,trickle\r\n"
@@ -317,12 +327,15 @@ int RunIce(int argc, char** argv) {
     IceServerConfig servers;
     juice_server_t* turn_server = nullptr;
     if (relay_local) {
-        juice_server_credentials_t credentials{};
-        credentials.username = "paradox-selftest";
-        credentials.password = "paradox-selftest-password";
+        // [2026-10-17] Two credentials: the links start with the first and take the second through the relay credential refresh.
+        std::array<juice_server_credentials_t, 2> credentials{};
+        credentials[0].username = "paradox-selftest";
+        credentials[0].password = "paradox-selftest-password";
+        credentials[1].username = "paradox-selftest-2";
+        credentials[1].password = "paradox-selftest-password-2";
         juice_server_config_t config{};
-        config.credentials = &credentials;
-        config.credentials_count = 1;
+        config.credentials = credentials.data();
+        config.credentials_count = static_cast<int>(credentials.size());
         config.max_allocations = 16;
         config.bind_address = "127.0.0.1";
         config.port = 0;
@@ -347,6 +360,8 @@ int RunIce(int argc, char** argv) {
 
     const auto key = RandomKey();
     std::string error;
+    // [2026-11-08] The host link's received frames wake this event (loop_wake.hpp).
+    auto host_wake = std::make_shared<LoopWake>();
     auto join = std::make_shared<IceLink>(servers, relay_only, false);
     Check(join->start(key, error), "joiner link starts");
     std::shared_ptr<IceLink> host;
@@ -356,6 +371,7 @@ int RunIce(int argc, char** argv) {
         for (auto& signal : join->take_signals()) {
             if (!host && signal.kind == "DESCRIPTION") {
                 host = std::make_shared<IceLink>(servers, relay_only, true);
+                host->set_wake(host_wake);
                 if (!host->start(key, error, signal.data)) break;
             } else if (host) {
                 (void)host->apply_remote_signal(signal.kind, signal.data, error);
@@ -378,6 +394,32 @@ int RunIce(int argc, char** argv) {
     // side's relay address: there one relayed side is all that can be required.
     if (relay_file.empty() && relay_local) Check(join->relayed() || host->relayed(), "the route goes through the relay");
     if (!relay_file.empty()) Check(join->relayed() && host->relayed(), "both sides use the relay");
+
+    {
+        // [2026-11-08] A frame from the joiner wakes the host's waiting thread, carries its arrival time and moves the counters.
+        (void)host->take_received(1024);
+        (void)host->take_traffic();
+        host_wake->reset();
+        const auto probe = Pattern(300, 41);
+        const auto sent_at = std::chrono::steady_clock::now();
+        Check(join->send(FrameType::Gameplay, probe), "the joiner sends a probe frame");
+        const bool woke = host_wake->wait(3000);
+        const auto woke_at = std::chrono::steady_clock::now();
+        Check(woke, "the probe wakes the host's thread");
+        const auto frames = host->take_received(16);
+        const bool found = !frames.empty() && frames.back().payload == probe;
+        Check(found, "the probe arrives whole");
+        if (found) {
+            Check(frames.back().at >= sent_at && frames.back().at <= woke_at, "the probe carries its arrival time");
+        }
+        std::cout << "  woke " << std::chrono::duration<double, std::milli>(woke_at - sent_at).count() << " ms after the send\n";
+        const LinkTraffic traffic = host->take_traffic();
+        Check(traffic.receive.accepted > 0 && traffic.receive.first != 0 && traffic.bytes_received > 0, "the host counts what it received");
+        Check(traffic.largest_received == probe.size(), "the largest received message is the probe");
+        Check(host->take_traffic().largest_received == 0, "the largest-message value resets once taken");
+        host_wake->reset();
+        Check(!host_wake->wait(30), "with nothing sent, the wait times out");
+    }
 
     // Game traffic through the real bridges: client -> joiner bridge -> ICE -> host bridge -> echo server and back.
     constexpr PeerId kHost = 1;
@@ -462,6 +504,31 @@ int RunIce(int argc, char** argv) {
     }
     std::cout << "  large burst (1800 bytes, 2 pieces): " << large_echoed << "/100 echoed\n";
     Check(large_echoed >= 97, "a burst of fragmented datagrams loses at most 3%");
+
+    // [2026-10-17] The relay credential refresh while connected: both links take the relay's second credential (their TURN entries
+    // are updated in place) and keep carrying game traffic. A relay's own refreshes then authenticate with it; that part needs the
+    // allocation's 9-minute refresh and is checked live.
+    if (relay_local) {
+        const int host_entries = host->update_turn_credentials("paradox-selftest-2", "paradox-selftest-password-2");
+        const int join_entries = join->update_turn_credentials("paradox-selftest-2", "paradox-selftest-password-2");
+        std::cout << "  relay credential refresh: host TURN entries " << host_entries << ", joiner " << join_entries << '\n';
+        Check(host_entries > 0 && join_entries > 0, "both links take a fresh relay credential while connected");
+        int after_refresh = 0;
+        const auto refresh_started = std::chrono::steady_clock::now();
+        for (int index = 0; index < 50; ++index) {
+            SendTo(client, join_bridge.local_port(), Pattern(600, static_cast<std::uint8_t>(index)));
+            pump();
+            while (!receive().empty()) ++after_refresh;
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        while (after_refresh < 50 && std::chrono::steady_clock::now() - refresh_started < std::chrono::seconds(5)) {
+            pump();
+            while (!receive().empty()) ++after_refresh;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::cout << "  after the refresh: " << after_refresh << "/50 echoed\n";
+        Check(after_refresh >= 49, "traffic keeps flowing after the relay credential refresh");
+    }
     const auto stats = join->stats();
     std::cout << "  joiner frames sent=" << stats.frames_sent << " received=" << stats.frames_received
         << " rejected=" << stats.frames_rejected << " sendFailures=" << stats.send_failures << '\n';
@@ -745,6 +812,8 @@ int RunSession() {
         admitted = join.admitted() && host.admitted_count() == 1;
         failure = std::string(join.failure_code());
         consumes = backend.consumes;
+        // [2026-11-02] The admitted joiner pings the host at once and reads the pong: its round-trip time is measured.
+        if (admitted) Check(join.stats().rtt_samples > 0, "the joiner measured its round-trip time to the host");
         if (admitted && exchange_traffic) {
             SOCKET server = LoopbackUdp();
             SOCKET client = LoopbackUdp();
@@ -1193,6 +1262,15 @@ int RunAbi() {
     Check(add_peer_h(999, "acct-1", 5, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") == 0 &&
             remove_peer_h(999, "acct-1", "x") == 0,
         "AddPeerH and RemovePeerH refuse an unknown handle");
+    // [2026-10-17] The relay credential refresh export (additive to ABI 3).
+    using UpdateRelayCredentialH = int(__cdecl*)(int, const char*, const char*);
+    const auto update_relay_h = Proc<UpdateRelayCredentialH>(module, "MysticTransport_UpdateRelayCredentialH");
+    Check(update_relay_h != nullptr, "exports MysticTransport_UpdateRelayCredentialH");
+    if (update_relay_h) {
+        Check(update_relay_h(999, "user", "secret") == 0 && update_relay_h(999, nullptr, "secret") == 0 &&
+                update_relay_h(999, "user with space", "secret") == 0,
+            "UpdateRelayCredentialH refuses an unknown handle and unusable values");
+    }
     Check(wait_ready(10, buffer, sizeof(buffer)) == 0 && session_running() == 0 && last_result() == 0 &&
             read_diagnostic(buffer, sizeof(buffer)) == 0,
         "ABI 2 reads with no session are quiet");
@@ -2299,6 +2377,190 @@ int RunSlowBackend() {
 
 } // namespace
 
+// ---- wake and quality (2026-11-08) ---------------------------------------------------------------------------------
+
+int RunWake() {
+    std::cout << "wake\n";
+    WinsockRuntime winsock;
+    LoopWake wake;
+    Check(!wake.wait(20), "a fresh event times out");
+    wake.notify();
+    Check(wake.wait(0), "notify wakes the waiter");
+    Check(wake.wait(0), "the event stays set until reset (manual reset)");
+    wake.reset();
+    Check(!wake.wait(10), "reset clears it");
+
+    // [2026-11-09] A packet thread runs at the top priority of its class; the second call on the same thread changes nothing.
+    std::thread([]() {
+        const auto first = RaisePacketThreadPriority();
+        const auto second = RaisePacketThreadPriority();
+        Check(first.first_call && first.priority_raised && GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_TIME_CRITICAL,
+            "a packet thread runs at time-critical priority");
+        Check(!second.first_call && second.priority_raised == first.priority_raised, "raising a thread twice is a no-op");
+        std::cout << "  packet thread priority=" << GetThreadPriority(GetCurrentThread())
+                  << " powerThrottling=" << (first.throttling_off ? "off" : "default") << '\n';
+    }).join();
+    Check(GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL, "other threads keep their priority");
+
+    // A datagram on a tied socket wakes the waiter; draining it and resetting leaves nothing behind.
+    SOCKET receiver = LoopbackUdp();
+    SOCKET sender = LoopbackUdp();
+    Check(wake.watch_socket(static_cast<std::uintptr_t>(receiver)), "ties a UDP socket to the event");
+    const auto sent_at = std::chrono::steady_clock::now();
+    SendTo(sender, PortOf(receiver), Pattern(64, 3));
+    Check(wake.wait(2000), "a datagram wakes the waiter");
+    std::cout << "  datagram woke the waiter after "
+              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sent_at).count() << " ms\n";
+    wake.reset();
+    std::array<char, 256> buffer{};
+    int drained = 0;
+    while (recv(receiver, buffer.data(), static_cast<int>(buffer.size()), 0) > 0) ++drained;
+    Check(drained == 1, "the datagram is read once");
+    Check(!wake.wait(20), "after draining, the wait times out again");
+
+    // Three datagrams, one read: Winsock posts FD_READ again while data is left, so the next round is woken.
+    for (int index = 0; index < 3; ++index) SendTo(sender, PortOf(receiver), Pattern(32, static_cast<std::uint8_t>(index)));
+    Check(wake.wait(2000), "a burst wakes the waiter");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    wake.reset();
+    Check(recv(receiver, buffer.data(), static_cast<int>(buffer.size()), 0) > 0, "reads one of the burst");
+    Check(wake.wait(500), "data left behind wakes the next round");
+    closesocket(receiver);
+    closesocket(sender);
+    return 0;
+}
+
+int RunQuality() {
+    std::cout << "quality\n";
+    // The cipher's counters: 10 frames sealed, number 4 lost, 7 late (after 8), 2 delivered twice.
+    const auto key = RandomKey();
+    PairCipher host;
+    PairCipher join;
+    std::string error;
+    Check(host.initialize(key, true, error) && join.initialize(key, false, error), "initializes both sides");
+    std::vector<std::vector<std::uint8_t>> frames;
+    for (int index = 0; index < 10; ++index) frames.push_back(host.seal(FrameType::Gameplay, Pattern(100, static_cast<std::uint8_t>(index))));
+    FrameType type{};
+    std::vector<std::uint8_t> opened;
+    for (int index : { 0, 1, 2, 3, 5, 6, 8, 7, 9 }) Check(join.open(frames[index], type, opened), "opens a frame");
+    Check(!join.open(frames[2], type, opened), "refuses a repeat");
+    const PairCipher::ReceiveCounters counters = join.receive_counters();
+    Check(counters.accepted == 9 && counters.late == 1 && counters.duplicates == 1, "counts accepted, late and repeated frames");
+    Check(counters.highest - counters.first + 1 == 10, "spans the ten counters sent");
+
+    // The meter: loss from the counters, rates from the bytes, the round-trip spread from the sample.
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point start = Clock::now();
+    LinkQualityMeter meter(std::chrono::seconds(30));
+    LinkTraffic traffic;
+    traffic.receive = PairCipher::ReceiveCounters{ 1000, 1000, 1, 0, 0 };
+    meter.observe(traffic, QualitySample{}, start);
+    Check(!meter.take_line("role=test", start + std::chrono::seconds(2)).has_value(), "no line before the window is over");
+    QualitySample sample;
+    for (double rtt : { 80.0, 84.0, 82.0, 90.0 }) sample.add_rtt(rtt);
+    sample.add_rx_delay(0.5);
+    sample.add_rx_delay(1.5);
+    sample.pings_sent = 5;
+    sample.pongs = 4;
+    sample.pings_lost = 1;
+    // 30 s later: 1000 more counters, 990 of them accepted (10 lost), 300 kB down and 150 kB up, a 1200-byte message.
+    traffic.receive = PairCipher::ReceiveCounters{ 1000, 2000, 991, 3, 2 };
+    traffic.bytes_received = 300000;
+    traffic.bytes_sent = 150000;
+    traffic.frames_sent = 1500;
+    traffic.largest_received = 1200;
+    meter.observe(traffic, sample, start + std::chrono::seconds(30));
+    const auto line = meter.take_line("role=test", start + std::chrono::seconds(30));
+    Check(line.has_value(), "a line once the window is over");
+    if (line) {
+        std::cout << "  " << *line << '\n';
+        Check(line->rfind("LINK_QUALITY role=test seconds=30 ", 0) == 0, "starts with the prefix and the window");
+        Check(line->find(" rxFrames=990 rxLost=10 rxLossPct=1.00 rxLate=3 rxDup=2 ") != std::string::npos, "loss from the counters");
+        Check(line->find(" downKBps=10.00 upKBps=5.00 peakDownKBps=10.00 peakUpKBps=5.00 maxDown=1200 ") != std::string::npos, "rates");
+        Check(line->find(" rxDelayAvgMs=1.00 rxDelayMaxMs=1.50 ") != std::string::npos, "the module's own delay");
+        Check(line->find(" pings=5 pongs=4 pingsLost=1 rttMin=80.0 rttAvg=84.0 rttMax=90.0 jitterMs=4.7") != std::string::npos,
+            "the round trips and their spread");
+    }
+    // A late frame that fills a gap counted as lost in an earlier window is not loss twice.
+    traffic.receive = PairCipher::ReceiveCounters{ 1000, 2100, 1092, 4, 2 };
+    meter.observe(traffic, QualitySample{}, start + std::chrono::seconds(60));
+    const auto next = meter.take_line("role=test", start + std::chrono::seconds(60));
+    Check(next.has_value() && next->find(" rxFrames=101 rxLost=0 rxLossPct=0.00 ") != std::string::npos, "a filled gap is not new loss");
+    return 0;
+}
+
+// [2026-11-09] Opt-in, not part of "all": it keeps every CPU busy for several seconds. While every CPU runs normal-priority work
+// (as when a host's PC loads a new server), how long a woken thread waits before it runs: a normal thread versus a packet thread
+// (RaisePacketThreadPriority). Prints the median, the 99th percentile and the worst wait of each.
+int RunContention() {
+    std::cout << "contention\n";
+    constexpr int kRounds = 300;
+    const unsigned cpus = (std::max)(1u, std::thread::hardware_concurrency());
+    std::atomic<bool> stop{ false };
+    std::vector<std::thread> burners;
+    // Like a game loading a map: twice as many busy threads as CPUs, above normal priority (as engines run their render and
+    // loading threads), each working in 30-ms bursts with a short sleep between them. Normal-priority busy threads would not do:
+    // Windows boosts a thread whose wait ends above them, so it would run at once anyway.
+    for (unsigned index = 0; index < cpus * 2; ++index) {
+        burners.emplace_back([&stop]() {
+            (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            volatile std::uint64_t spin = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+                while (std::chrono::steady_clock::now() < until) spin = spin + 1;
+                Sleep(1);
+            }
+        });
+    }
+    const auto now_ns = []() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto measure = [&](bool raised) {
+        HANDLE signal = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE consumed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        std::atomic<long long> signalled_at{ 0 };
+        std::atomic<bool> waiting{ false };
+        std::vector<double> waits;
+        std::thread waiter([&]() {
+            if (raised) (void)RaisePacketThreadPriority();
+            waiting.store(true);
+            for (int round = 0; round < kRounds; ++round) {
+                if (WaitForSingleObject(signal, 10000) != WAIT_OBJECT_0) break;
+                waits.push_back(static_cast<double>(now_ns() - signalled_at.load()) / 1e6);
+                SetEvent(consumed);
+            }
+        });
+        // The signaller stands for the network side (libjuice's thread, itself raised): it must not be the one that waits.
+        std::thread signaller([&]() {
+            (void)RaisePacketThreadPriority();
+            while (!waiting.load()) std::this_thread::yield();
+            for (int round = 0; round < kRounds; ++round) {
+                Sleep(2);
+                signalled_at.store(now_ns());
+                SetEvent(signal);
+                if (WaitForSingleObject(consumed, 10000) != WAIT_OBJECT_0) break;
+            }
+        });
+        signaller.join();
+        waiter.join();
+        CloseHandle(signal);
+        CloseHandle(consumed);
+        std::sort(waits.begin(), waits.end());
+        const auto at = [&](double share) { return waits.empty() ? -1.0 : waits[static_cast<std::size_t>(share * (waits.size() - 1))]; };
+        std::cout << "  " << (raised ? "packet thread" : "normal thread") << ": " << waits.size() << " wakes, median "
+                  << at(0.5) << " ms, 99th " << at(0.99) << " ms, worst " << (waits.empty() ? -1.0 : waits.back()) << " ms\n";
+        return waits.empty() ? 1e9 : at(0.99);
+    };
+    std::cout << "  " << burners.size() << " busy threads on " << cpus << " CPUs\n";
+    const double normal_p99 = measure(false);
+    const double raised_p99 = measure(true);
+    stop.store(true);
+    for (auto& burner : burners) burner.join();
+    Check(raised_p99 < 1.0, "under full load a packet thread runs within 1 ms of its wake (99th percentile)");
+    Check(raised_p99 <= normal_p99 + 0.1, "a packet thread waits no longer than a normal one");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string command = argc >= 2 ? argv[1] : "";
     std::cout << std::unitbuf;
@@ -2317,6 +2579,9 @@ int main(int argc, char** argv) {
     if (command == "crypto") RunCrypto();
     else if (command == "parse") RunParse();
     else if (command == "abi") RunAbi();
+    else if (command == "wake") RunWake();
+    else if (command == "contention") RunContention();
+    else if (command == "quality") RunQuality();
     else if (command == "ice") RunIce(argc, argv);
     else if (command == "session") {
         section("session");
@@ -2337,6 +2602,10 @@ int main(int argc, char** argv) {
         RunLocalBridge();
         section("crypto");
         RunCrypto();
+        section("wake");
+        RunWake();
+        section("quality");
+        RunQuality();
         section("parse");
         RunParse();
         section("abi");
@@ -2358,7 +2627,7 @@ int main(int argc, char** argv) {
             RunHub(true);
         }
     } else {
-        std::cout << "usage: ParadoxTransportTest crypto|parse|abi|session|backend|localbridge|hub [--relay-local]|ice [--relay-local | --relay-file <path>]|all\n";
+        std::cout << "usage: ParadoxTransportTest crypto|wake|quality|parse|abi|session|backend|localbridge|hub [--relay-local]|ice [--relay-local | --relay-file <path>]|all\n";
         return 2;
     }
     std::cout << (gFailures == 0 ? "PASS" : "FAIL") << " (" << gFailures << " failed)\n";

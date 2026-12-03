@@ -12,6 +12,8 @@
 #include "admission_ticket.hpp"
 #include "backend_lane.hpp"
 #include "ice_link.hpp"
+#include "link_quality.hpp"
+#include "loop_wake.hpp"
 #include "ice_transport.hpp"
 #include "session_types.hpp"
 
@@ -34,6 +36,13 @@ namespace mystic::bridge {
 // [2026-10-17] Where a host session's own Hunt Guard events go (transport_app.cpp: the GuardPublisher's queue). False when
 // the event was not taken.
 using GuardEventSink = std::function<bool(std::string_view type, std::string_view account_id, std::string_view payload_json)>;
+
+// [2026-11-08] One link of a host session for the quality line: its number (ice<index>, never an account), traffic and sample.
+struct HostLinkReport {
+    std::size_t index = 0;
+    LinkTraffic traffic;
+    QualitySample sample;
+};
 
 // One side of a host-joiner pair as the backend described it (transport-config): the other side's account, the
 // 64-bit peer id its admission ticket carries, and the pair key.
@@ -74,6 +83,9 @@ public:
     void apply_signal(std::string_view from_account_id, std::string_view kind, std::string_view data);
     void pump_once();
     void stop();
+    // [2026-10-17] The relay credential refresh: the servers new links start with, then every open link. Returns the TURN
+    // entries updated, or -1 when a link refused. Session thread only.
+    int update_relay_credential(const std::string& username, const std::string& credential);
     [[nodiscard]] std::vector<PeerId> take_disconnected_peers();
     [[nodiscard]] const SessionStats& stats() const { return stats_; }
     [[nodiscard]] std::uint32_t admitted_count() const;
@@ -88,6 +100,10 @@ public:
     // late are settled and the last disconnect notices are sent in place.
     void set_backend_lane(BackendLane* lane) { lane_ = lane; }
     void finish_after_stop();
+    // [2026-11-08] The session thread's wake event, handed to every link opened from now on (set it before the first signal).
+    void set_wake(std::shared_ptr<LoopWake> wake) { wake_ = std::move(wake); }
+    // [2026-11-08] Each open link's traffic and the sample gathered since the last call (which it resets).
+    [[nodiscard]] std::vector<HostLinkReport> take_link_reports();
 
 private:
     struct Peer {
@@ -104,6 +120,8 @@ private:
         bool closing = false;
         // Non-zero while this link's ticket consume is with the backend (lane_).
         std::uint64_t admission_token = 0;
+        // [2026-11-08] Since the last take_link_reports.
+        QualitySample quality;
     };
     // std::list: pointers to peers stay valid while others are added and removed.
     using PeerList = std::list<Peer>;
@@ -174,6 +192,7 @@ private:
     std::deque<BackendDisconnect> backend_disconnects_;
     GuardEventSink guard_sink_;
     BackendLane* lane_ = nullptr;
+    std::shared_ptr<LoopWake> wake_;
     std::shared_ptr<ConsumeMailbox> consume_mailbox_ = std::make_shared<ConsumeMailbox>();
     std::unordered_map<std::uint64_t, PendingAdmission> pending_admissions_;
     std::uint64_t last_admission_token_ = 0;
@@ -195,12 +214,19 @@ public:
     void apply_signal(std::string_view from_account_id, std::string_view kind, std::string_view data);
     void pump_once();
     void stop();
+    // [2026-10-17] The relay credential refresh for the link to the host (and a restarted one). Session thread only.
+    int update_relay_credential(const std::string& username, const std::string& credential);
 
     [[nodiscard]] bool admitted() const { return admitted_; }
     [[nodiscard]] bool failed() const { return failed_; }
     [[nodiscard]] std::string_view failure_code() const { return failure_code_; }
     [[nodiscard]] bool relayed() const { return link_ && link_->relayed(); }
     [[nodiscard]] const SessionStats& stats() const { return stats_; }
+    // [2026-11-08] The session thread's wake event (before start). The link's traffic, and the sample gathered since the last call
+    // (which it resets; the round-trip spread carries on across calls).
+    void set_wake(std::shared_ptr<LoopWake> wake) { wake_ = std::move(wake); }
+    [[nodiscard]] LinkTraffic take_traffic() { return link_ ? link_->take_traffic() : LinkTraffic{}; }
+    [[nodiscard]] QualitySample take_quality();
 
 private:
     void fail(std::string code);
@@ -221,8 +247,15 @@ private:
     SessionDiagnosticSink diagnostic_;
     SessionStats stats_;
     std::shared_ptr<IceLink> link_;
+    std::shared_ptr<LoopWake> wake_;
+    QualitySample quality_;
     std::chrono::steady_clock::time_point deadline_{};
     std::chrono::steady_clock::time_point next_request_{};
+    // [2026-11-02] Round-trip time to the host: the pings in flight (sequence, sent at), the next one due, the smoothed value.
+    std::deque<std::pair<std::uint32_t, std::chrono::steady_clock::time_point>> pings_in_flight_;
+    std::uint32_t ping_sequence_ = 0;
+    std::chrono::steady_clock::time_point next_ping_{};
+    double smoothed_rtt_ms_ = 0;
     bool connected_ = false;
     bool admitted_ = false;
     bool failed_ = false;

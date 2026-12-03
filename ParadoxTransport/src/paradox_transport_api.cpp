@@ -174,6 +174,10 @@ int __cdecl MysticTransport_ReadDiagnosticH(int handle, char* diagnostic_buffer,
     return Module().read_diagnostic(handle, diagnostic_buffer, diagnostic_buffer_size);
 }
 
+int __cdecl MysticTransport_UpdateRelayCredentialH(int handle, const char* username, const char* credential) {
+    return Module().update_relay_credential(handle, username, credential);
+}
+
 int __cdecl MysticTransport_AddPeerH(int handle, const char* account_id, std::uint64_t peer_id,
     const char* pair_key_base64url) {
     return Module().add_peer(handle, account_id, peer_id, pair_key_base64url);

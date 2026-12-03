@@ -24,6 +24,13 @@ std::vector<std::uint8_t> EncodeAdmissionResult(bool admitted, std::string_view 
 bool DecodeAdmissionResult(std::span<const std::uint8_t> frame, bool& admitted, std::string& code,
     std::string& admission_id);
 
+// [2026-11-02] Round-trip time: an admitted joiner sends a ping with a sequence number every 2 s and the host answers with a pong
+// carrying the same number. A host or joiner without these frames treats them as malformed control frames and drops them.
+std::vector<std::uint8_t> EncodePing(std::uint32_t sequence);
+bool DecodePing(std::span<const std::uint8_t> frame, std::uint32_t& sequence);
+std::vector<std::uint8_t> EncodePong(std::uint32_t sequence);
+bool DecodePong(std::span<const std::uint8_t> frame, std::uint32_t& sequence);
+
 // A random RFC 4122 version-4 UUID, or empty when the system RNG fails.
 std::string RandomUuid();
 

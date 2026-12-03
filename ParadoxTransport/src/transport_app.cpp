@@ -14,6 +14,8 @@
 #include "guard_event_pipe.hpp"
 #include "guard_publisher.hpp"
 #include "ice_transport.hpp"
+#include "link_quality.hpp"
+#include "loop_wake.hpp"
 #include "pair_crypto.hpp"
 #include "udp_bridge.hpp"
 
@@ -35,6 +37,10 @@ namespace mystic::bridge {
 namespace {
 
 constexpr auto kTelemetryInterval = std::chrono::seconds(2);
+// [2026-11-08] The longest a session thread waits between rounds when no packet comes: it paces only the session's own timers (pings,
+// the lease, telemetry, the launcher's signals and peer commands). A packet from the game or the network wakes it at once
+// (loop_wake.hpp); before, every round slept a fixed 1 ms, which Windows can stretch to its 15.6 ms timer tick.
+constexpr std::uint32_t kIdleWaitMilliseconds = 5;
 constexpr auto kHeartbeatInterval = std::chrono::seconds(2);
 constexpr auto kAdmissionDeadline = std::chrono::seconds(60);
 // [2026-10-17] At the end of a hosted session: how long the last Guard events and backend notices may take to go.
@@ -223,6 +229,8 @@ std::string UdpStatsLine(std::string_view role, std::string_view path, const Bri
         << " signalsRejected=" << session.signals_rejected
         << " guardPublishFailures=" << session.guard_publish_failures
         << " guardEvidenceLoss=" << session.guard_evidence_loss;
+    // [2026-11-02] The joiner's round-trip time to its host, once measured (the launcher shows it on its Realms page).
+    if (session.rtt_samples > 0) output << " rttMs=" << session.rtt_ms;
     return output.str();
 }
 
@@ -242,6 +250,19 @@ void ApplyInbound(const TransportObserver& observer, Session& session) {
     for (const auto& signal : observer.take_inbound_signals()) {
         session.apply_signal(signal.from_account_id, signal.kind, signal.data);
     }
+}
+
+// [2026-10-17] A queued relay credential (MysticTransport_UpdateRelayCredentialH): the session's servers and every link take it.
+// The diagnostic line never carries the credential.
+template <typename SessionType>
+void ApplyRelayCredential(const TransportObserver& observer, SessionType& session) {
+    if (!observer.take_relay_credential) return;
+    auto fresh = observer.take_relay_credential();
+    if (!fresh) return;
+    const int updated = session.update_relay_credential(fresh->username, fresh->credential);
+    SecureZeroMemory(fresh->credential.data(), fresh->credential.size());
+    Notify(observer.diagnostic, updated < 0 ? std::string("RELAY_CREDENTIAL_UPDATE_FAILED")
+        : "RELAY_CREDENTIAL_UPDATED turnEntries=" + std::to_string(updated));
 }
 
 // Queued AddPeerH / RemovePeerH calls, in order, before the signals of the same iteration (so a DESCRIPTION that
@@ -431,6 +452,14 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
         Notify(observer.diagnostic, "HOST SESSION FAIL: invalid session configuration");
         return 3;
     }
+    std::shared_ptr<LoopWake> wake;
+    try {
+        wake = std::make_shared<LoopWake>();
+    } catch (const std::exception&) {
+        Notify(observer.diagnostic, "HOST SESSION FAIL: no wake event");
+        return 3;
+    }
+    session->set_wake(wake);
     if (guard_publisher) {
         session->set_guard_sink([&guard_publisher](std::string_view type, std::string_view account, std::string_view payload) {
             return guard_publisher->enqueue(type, account, payload);
@@ -442,6 +471,7 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
         return 3;
     }
     HostUdpBridge udp(transport, *server_port, BridgeLimits{ 2048, 64, *maximum_peers });
+    if (!udp.set_wake(wake)) Notify(observer.diagnostic, "HOST WAKE WARN: a peer socket is not tied to the wake event");
     if (!admission_client.publish_host_ready({ bindings->session_id, bindings->bridge_instance_id,
             "ready-" + std::to_string(bindings->generation), bindings->virtual_port }, error)) {
         Notify(observer.diagnostic, "HOST BACKEND FAIL: " + error);
@@ -488,6 +518,7 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
     std::optional<LocalHostUdpBridge> local_host_udp;
     if (host_local_client) {
         local_host_udp.emplace(*server_port, std::uint16_t{ 0 }, BridgeLimits{ 2048, 64, 1 }, observer.diagnostic);
+        if (!local_host_udp->set_wake(wake)) Notify(observer.diagnostic, "HOST WAKE WARN: a local socket is not tied to the wake event");
     }
     if (observer.peers_configured) observer.peers_configured(*maximum_peers, material.peers);
     Notify(observer.diagnostic, ServersLine("host", material, force_relay));
@@ -506,6 +537,20 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
     bool guard_queue_failure_reported = false;
     auto next_heartbeat = std::chrono::steady_clock::now();
     auto next_telemetry = std::chrono::steady_clock::now();
+    // [2026-11-08] One quality meter per link (ice<index>): a LINK_QUALITY line every 30 s.
+    std::unordered_map<std::size_t, LinkQualityMeter> quality_meters;
+    // Packets moved by the bridges: a round that moved some goes again at once (a queue may hold more than one round takes).
+    const auto bridge_activity = [&]() {
+        const BridgeStats& remote = udp.stats();
+        std::uint64_t moved = remote.local_datagrams_received + remote.local_datagrams_sent +
+            remote.transport_messages_received + remote.transport_messages_sent;
+        if (local_host_udp) {
+            const BridgeStats& local = local_host_udp->stats();
+            moved += local.local_datagrams_received + local.local_datagrams_sent +
+                local.transport_messages_received + local.transport_messages_sent;
+        }
+        return moved;
+    };
     // [2026-10-15] A refusal ends the lease after two in a row; a backend that is only away (a restart, a release push) is
     // waited out for LeaseTracker::kUnavailableGrace while the players keep playing. True when the lease failed closed.
     const auto record_lease = [&](HeartbeatOutcome outcome, const std::string& heartbeat_error,
@@ -527,7 +572,11 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
         return false;
     };
     while (!StopRequested(observer)) {
+        // [2026-11-08] Reset before draining: whatever arrives from here on sets the event again, so the wait below returns at once.
+        wake->reset();
+        const std::uint64_t moved_before = bridge_activity();
         ApplyPeerCommands(observer, *session);
+        ApplyRelayCredential(observer, *session);
         ApplyInbound(observer, *session);
         session->pump_once();
         guard_pipe.pump_once();
@@ -565,6 +614,17 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
                 Notify(observer.diagnostic, UdpStatsLine("host", "local", local_host_udp->stats(), stats));
             }
             Notify(observer.diagnostic, UdpStatsLine("host", "remote", udp.stats(), stats));
+            std::unordered_map<std::size_t, LinkQualityMeter> kept;
+            for (const HostLinkReport& report : session->take_link_reports()) {
+                auto found = quality_meters.find(report.index);
+                LinkQualityMeter meter = found != quality_meters.end() ? found->second : LinkQualityMeter{};
+                meter.observe(report.traffic, report.sample, now);
+                if (auto line = meter.take_line("role=host link=ice" + std::to_string(report.index), now)) {
+                    Notify(observer.diagnostic, *line);
+                }
+                kept.emplace(report.index, meter);
+            }
+            quality_meters = std::move(kept);
             next_telemetry = now + kTelemetryInterval;
         }
         // [2026-10-17] The lease: one renewal at a time on its own lane, its answer read here.
@@ -631,7 +691,7 @@ int RunIceHost(const std::filesystem::path& public_key_path, const std::filesyst
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (bridge_activity() == moved_before) (void)wake->wait(kIdleWaitMilliseconds);
     }
     // The peers' PLAYER_LOST first, then the terminal event last in the chain (the backend wants it last).
     session->stop();
@@ -702,6 +762,14 @@ int RunIceJoin(const std::filesystem::path& public_key_path, const std::filesyst
         Notify(observer.diagnostic, "JOIN SESSION FAIL: invalid session configuration");
         return 3;
     }
+    std::shared_ptr<LoopWake> wake;
+    try {
+        wake = std::make_shared<LoopWake>();
+    } catch (const std::exception&) {
+        Notify(observer.diagnostic, "JOIN SESSION FAIL: no wake event");
+        return 3;
+    }
+    session->set_wake(wake);
     if (!session->start(error)) {
         Notify(observer.diagnostic, "JOIN SESSION FAIL: " + error);
         Notify(observer.failure, "join:transport_start_failed");
@@ -709,10 +777,13 @@ int RunIceJoin(const std::filesystem::path& public_key_path, const std::filesyst
     }
     Notify(observer.diagnostic, ServersLine("join", material, force_relay));
     JoinerUdpBridge udp(transport, bindings->host_peer_id, *local_port, BridgeLimits{ 2048, 64, 1 });
+    if (!udp.set_wake(wake)) Notify(observer.diagnostic, "JOIN WAKE WARN: the game socket is not tied to the wake event");
     while (!StopRequested(observer) && !session->admitted() && !session->failed()) {
+        wake->reset();
+        ApplyRelayCredential(observer, *session);
         ApplyInbound(observer, *session);
         session->pump_once();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!session->admitted() && !session->failed()) (void)wake->wait(kIdleWaitMilliseconds);
     }
     if (!session->admitted()) {
         if (session->failed()) {
@@ -727,16 +798,29 @@ int RunIceJoin(const std::filesystem::path& public_key_path, const std::filesyst
         " route=" + (session->relayed() ? std::string("relay") : std::string("direct"));
     Notify(observer.ready, ready_line);
     auto next_telemetry = std::chrono::steady_clock::now();
+    // [2026-11-08] The link's quality: a LINK_QUALITY line every 30 s (link_quality.hpp).
+    LinkQualityMeter quality_meter;
+    const std::string quality_prefix = std::string("role=join path=remote route=") + (session->relayed() ? "relay" : "direct");
+    const auto bridge_activity = [&udp]() {
+        const BridgeStats& stats = udp.stats();
+        return stats.local_datagrams_received + stats.local_datagrams_sent + stats.transport_messages_received +
+            stats.transport_messages_sent;
+    };
     while (!StopRequested(observer) && !session->failed()) {
+        wake->reset();
+        const std::uint64_t moved_before = bridge_activity();
+        ApplyRelayCredential(observer, *session);
         ApplyInbound(observer, *session);
         session->pump_once();
         udp.pump_once();
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_telemetry) {
             Notify(observer.diagnostic, UdpStatsLine("join", "remote", udp.stats(), session->stats()));
+            quality_meter.observe(session->take_traffic(), session->take_quality(), now);
+            if (auto line = quality_meter.take_line(quality_prefix, now)) Notify(observer.diagnostic, *line);
             next_telemetry = now + kTelemetryInterval;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (bridge_activity() == moved_before && !session->failed()) (void)wake->wait(kIdleWaitMilliseconds);
     }
     if (session->failed()) Notify(observer.failure, "join:" + std::string(session->failure_code()));
     return session->failed() ? 5 : 0;

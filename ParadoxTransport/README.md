@@ -44,6 +44,8 @@ Self-test commands (`ParadoxTransportTest.exe`):
 | Command | Checks |
 |---|---|
 | `crypto` | Pair cipher round trip, tampering, replay window, direction separation |
+| `wake` | [8 Nov] The session wake event: notify, manual reset, a datagram on a tied socket, data left behind wakes the next round |
+| `quality` | [8 Nov] The cipher's receive counters (accepted, late, repeats) and the `LINK_QUALITY` line: loss, rates, delays, round trips |
 | `parse` | STUN/TURN URLs, relay-only filtering, transport secrets |
 | `abi` | Loads the DLL next to the exe and checks the ABI 2 and ABI 3 exports: version 3, unknown handles, a host whose files are unusable, ABI 2 and ABI 3 sessions side by side |
 | `session` | Host and joiner sessions end to end with locally signed MPT2 tickets and a fake backend: admission, one consume per joiner, a foreign ticket refused (`wrong_account`), game traffic; then through the module: a hub and a hunt on one host, one joiner in both, the 8-session limit, the ABI 3 config rules, ABI 2 on the default handle |
@@ -73,6 +75,23 @@ fragmentation, lost every 1400- and 2000-byte datagram (1200 passed): hence the 
 
 ## How a session works
 
+- **A packet wakes the session thread (8 November 2026).** The host and joiner loops used to sleep a fixed 1 ms between rounds;
+  Windows sleeps until its next timer tick, and a process that never asks for a finer timer (the launcher, which loads this module)
+  is promised only the default 15.6 ms. A game packet waited for up to two such rounds on each side. Now each loop waits on one
+  event (`loop_wake.hpp`): the game's UDP sockets are tied to it (`WSAEventSelect`, FD_READ) and every ICE link sets it after it
+  queued a received frame or a signal. A round resets the event, drains everything, and waits at most 5 ms when it moved no
+  packet (the session's own timers). Self-test: a frame wakes the host's thread in about 0.2 ms.
+- **Link quality (8 November 2026).** Every 30 s each link writes one `LINK_QUALITY` line (`link_quality.hpp`), host lines per
+  link (`role=host link=ice<n>`, never an account), the joiner's with its route:
+  - loss from the other side's frame counters (`rxFrames`, `rxLost`, `rxLossPct`; a late frame that fills a gap is not loss),
+    `rxLate` (reordered), `rxDup` (repeats);
+  - traffic: `downKBps` / `upKBps` (sealed frames, kB = 1000 bytes) and their 2-s peaks, the largest message each way
+    (`maxDown`, `maxUp`), messages sent in pieces (`fragmentedUp`);
+  - `rxDelayAvgMs` / `rxDelayMaxMs`: how long a received frame waited for the session thread (this module's own delay);
+  - the joiner's pings to its host, now every 500 ms (a host of any version answers): `pings`, `pongs`, `pingsLost`,
+    `rttMin` / `rttAvg` / `rttMax` and `jitterMs` (the mean change between one round trip and the next). A round trip ends when
+    the pong arrives, not when the session thread reads it. `rttMs` on `UDP_STATS` (the launcher's Realms page) is unchanged.
+  The launcher writes these lines to the session log as they come (only `UDP_STATS` is thinned to one a minute).
 - **Backend calls never run on the packet thread (17 October 2026).** A host session's thread relays every packet of the
   session, the host's own client included. It used to make its backend calls itself, each a blocking HTTPS request: the
   lease every 2 s, an admission's ticket consume, a peer's disconnect notice, and one request per Hunt Guard event. Each call

@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "loop_wake.hpp"
 #include "message_transport.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -61,11 +62,14 @@ public:
     JoinerUdpBridge& operator=(const JoinerUdpBridge&) = delete;
 
     void pump_once();
+    // [2026-11-08] Ties the game's socket to the session thread's wake event (loop_wake.hpp). False when Winsock refused.
+    bool set_wake(std::shared_ptr<LoopWake> wake);
     [[nodiscard]] std::uint16_t local_port() const { return local_port_; }
     [[nodiscard]] const BridgeStats& stats() const { return stats_; }
 
 private:
     SOCKET socket_ = INVALID_SOCKET;
+    std::shared_ptr<LoopWake> wake_;
     std::shared_ptr<IMessageTransport> transport_;
     PeerId host_peer_ = 0;
     BridgeLimits limits_;
@@ -86,6 +90,8 @@ public:
 
     void pump_once();
     bool remove_peer(PeerId peer);
+    // [2026-11-08] Ties every peer socket, now and later, to the session thread's wake event. False when Winsock refused one.
+    bool set_wake(std::shared_ptr<LoopWake> wake);
     [[nodiscard]] const BridgeStats& stats() const { return stats_; }
     [[nodiscard]] std::size_t peer_count() const { return peers_.size(); }
 
@@ -98,6 +104,7 @@ private:
     PeerSocket* get_or_create_peer(PeerId peer);
 
     std::shared_ptr<IMessageTransport> transport_;
+    std::shared_ptr<LoopWake> wake_;
     std::uint16_t server_port_ = 0;
     BridgeLimits limits_;
     BridgeStats stats_;
@@ -118,6 +125,8 @@ public:
     LocalHostUdpBridge& operator=(const LocalHostUdpBridge&) = delete;
 
     void pump_once();
+    // [2026-11-08] Ties both loopback sockets (and a reopened server socket) to the session thread's wake event.
+    bool set_wake(std::shared_ptr<LoopWake> wake);
     [[nodiscard]] std::uint16_t local_port() const { return local_port_; }
     [[nodiscard]] const BridgeStats& stats() const { return stats_; }
 
@@ -135,6 +144,7 @@ private:
 
     SOCKET client_socket_ = INVALID_SOCKET;
     SOCKET server_socket_ = INVALID_SOCKET;
+    std::shared_ptr<LoopWake> wake_;
     std::uint16_t server_port_ = 0;
     std::chrono::steady_clock::time_point last_client_datagram_{};
     BridgeLimits limits_;

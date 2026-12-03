@@ -10,6 +10,8 @@
 
 #include <juice/juice.h>
 
+#include "juice_turn_credentials.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -200,10 +202,31 @@ void IceLink::stop() {
     state_.store(static_cast<int>(LinkState::Closed));
 }
 
+int IceLink::update_turn_credentials(const std::string& username, const std::string& credential) {
+    for (auto& turn : servers_.turn_servers) {
+        turn.username = username;
+        turn.credential = credential;
+    }
+    if (agent_ == nullptr) return 0;
+    return mystic_juice_set_turn_credentials(agent_, username.c_str(), credential.c_str());
+}
+
 void IceLink::push_signal(std::string kind, std::string data) {
-    std::lock_guard lock(mutex_);
-    if (signals_.size() >= 64) return;
-    signals_.push_back(IceSignal{ std::move(kind), std::move(data) });
+    {
+        std::lock_guard lock(mutex_);
+        if (signals_.size() >= 64) return;
+        signals_.push_back(IceSignal{ std::move(kind), std::move(data) });
+    }
+    wake();
+}
+
+void IceLink::wake() const {
+    if (wake_) wake_->notify();
+}
+
+void IceLink::RaiseMaximum(std::atomic<std::uint64_t>& target, std::uint64_t value) {
+    std::uint64_t current = target.load(std::memory_order_relaxed);
+    while (value > current && !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {}
 }
 
 std::vector<IceSignal> IceLink::take_signals() {
@@ -281,12 +304,14 @@ bool IceLink::send(FrameType type, std::span<const std::uint8_t> payload) {
         ++send_failures_;
         return false;
     }
+    RaiseMaximum(largest_sent_, payload.size());
     if (payload.size() <= kFragmentPayload) return send_sealed(type, payload);
     const std::size_t count = (payload.size() + kFragmentPayload - 1) / kFragmentPayload;
     if (count > kMaximumFragments) {
         ++send_failures_;
         return false;
     }
+    ++fragmented_sent_;
     // Piece: inner type, message id (big-endian), index, count, then the bytes - all inside the sealed frame.
     const std::uint16_t message = next_message_id_.fetch_add(1);
     bool all_sent = true;
@@ -311,6 +336,7 @@ bool IceLink::send_sealed(FrameType type, std::span<const std::uint8_t> payload)
         return false;
     }
     ++frames_sent_;
+    bytes_sent_ += frame.size();
     return true;
 }
 
@@ -362,6 +388,22 @@ LinkStats IceLink::stats() const {
         frames_rejected_.load(), queue_drops_.load() };
 }
 
+LinkTraffic IceLink::take_traffic() {
+    LinkTraffic traffic;
+    traffic.frames_sent = frames_sent_.load();
+    traffic.frames_received = frames_received_.load();
+    traffic.bytes_sent = bytes_sent_.load();
+    traffic.bytes_received = bytes_received_.load();
+    traffic.fragmented_sent = fragmented_sent_.load();
+    traffic.send_failures = send_failures_.load();
+    traffic.frames_rejected = frames_rejected_.load();
+    traffic.queue_drops = queue_drops_.load();
+    traffic.largest_sent = largest_sent_.exchange(0);
+    traffic.largest_received = largest_received_.exchange(0);
+    traffic.receive = cipher_.receive_counters();
+    return traffic;
+}
+
 void IceLink::OnStateChanged(juice_agent* agent, int state, void* user) {
     (void)agent;
     auto* self = static_cast<IceLink*>(user);
@@ -377,6 +419,7 @@ void IceLink::OnStateChanged(juice_agent* agent, int state, void* user) {
     default: break;
     }
     self->state_.store(static_cast<int>(mapped));
+    self->wake();
 }
 
 void IceLink::OnCandidate(juice_agent* agent, const char* sdp, void* user) {
@@ -395,6 +438,8 @@ void IceLink::OnGatheringDone(juice_agent* agent, void* user) {
 
 void IceLink::OnReceive(juice_agent* agent, const char* data, std::size_t size, void* user) {
     (void)agent;
+    // libjuice's shared poll thread reads every link's socket and calls this; it is the first hop of each received packet.
+    (void)RaisePacketThreadPriority();
     auto* self = static_cast<IceLink*>(user);
     FrameType type = FrameType::Gameplay;
     std::vector<std::uint8_t> payload;
@@ -403,18 +448,25 @@ void IceLink::OnReceive(juice_agent* agent, const char* data, std::size_t size, 
         return;
     }
     ++self->frames_received_;
-    std::lock_guard lock(self->mutex_);
-    Received message{ type, std::move(payload) };
-    if (type == FrameType::Fragment) {
-        Received whole;
-        if (!self->add_fragment(message.payload, whole)) return;
-        message = std::move(whole);
+    self->bytes_received_ += size;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(self->mutex_);
+        Received message{ type, std::move(payload), now };
+        if (type == FrameType::Fragment) {
+            Received whole;
+            if (!self->add_fragment(message.payload, whole)) return;
+            message = std::move(whole);
+            message.at = now;
+        }
+        RaiseMaximum(self->largest_received_, message.payload.size());
+        if (self->received_.size() >= kMaximumReceivedFrames) {
+            ++self->queue_drops_;
+            return;
+        }
+        self->received_.push_back(std::move(message));
     }
-    if (self->received_.size() >= kMaximumReceivedFrames) {
-        ++self->queue_drops_;
-        return;
-    }
-    self->received_.push_back(std::move(message));
+    self->wake();
 }
 
 bool IceLink::add_fragment(std::span<const std::uint8_t> fragment, Received& whole) {

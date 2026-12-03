@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "loop_wake.hpp"
 #include "pair_crypto.hpp"
 
 #include <array>
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -71,6 +73,22 @@ struct LinkStats {
     std::uint64_t queue_drops = 0;
 };
 
+// [2026-11-08] A link's traffic for the quality line (link_quality.hpp): running totals, the largest messages since the last call,
+// and what the cipher saw of the other side's counters (its losses).
+struct LinkTraffic {
+    std::uint64_t frames_sent = 0;
+    std::uint64_t frames_received = 0;
+    std::uint64_t bytes_sent = 0;          // sealed frames as sent to the network (TURN and IP/UDP headers not included)
+    std::uint64_t bytes_received = 0;      // authentic sealed frames as they arrived
+    std::uint64_t fragmented_sent = 0;     // messages sent in pieces (over kFragmentPayload)
+    std::uint64_t send_failures = 0;
+    std::uint64_t frames_rejected = 0;
+    std::uint64_t queue_drops = 0;
+    std::uint64_t largest_sent = 0;        // the largest message (a game datagram) sent since the last take_traffic
+    std::uint64_t largest_received = 0;    // and received
+    PairCipher::ReceiveCounters receive{};
+};
+
 // One ICE connection to one peer (libjuice agent) carrying sealed frames. libjuice calls back on its own thread;
 // everything it produces goes through locked queues that the session thread drains.
 //
@@ -86,6 +104,9 @@ public:
     struct Received {
         FrameType type = FrameType::Gameplay;
         std::vector<std::uint8_t> payload;
+        // [2026-11-08] When libjuice handed the frame over (its poll thread): the session measures how long it waited for the
+        // session thread, and a pong's round trip ends here rather than when the session got to it.
+        std::chrono::steady_clock::time_point at{};
     };
 
     IceLink(IceServerConfig servers, bool relay_only, bool is_host);
@@ -96,6 +117,9 @@ public:
     // Creates the agent, queues the local DESCRIPTION and starts gathering. The answering side (the host) passes
     // the other side's description here, so its agent starts as the controlled one and no role conflict follows.
     bool start(std::span<const std::uint8_t> pair_key, std::string& error, std::string_view remote_description = {});
+    // [2026-11-08] The session thread's wake event: notified after each received frame or signal. Set before start (libjuice's thread
+    // reads it from then on); none = the session polls, as the unit tests' sessions do.
+    void set_wake(std::shared_ptr<LoopWake> wake) { wake_ = std::move(wake); }
     void stop();
 
     [[nodiscard]] std::vector<IceSignal> take_signals();
@@ -115,6 +139,13 @@ public:
     // a pair is selected.
     [[nodiscard]] std::string selected_types() const;
     [[nodiscard]] LinkStats stats() const;
+    // [2026-11-08] The traffic totals; resets the largest-message values. Session thread only.
+    [[nodiscard]] LinkTraffic take_traffic();
+    // [2026-10-17] Replaces the relay (TURN) credential of this link's agent, and of the agent a later start creates (the relay
+    // credential refresh: a relay credential has a lifetime, a hub runs for days). Session thread only, like start and stop. It
+    // holds neither mutex_ nor remote_mutex_: the libjuice side takes the library's own lock. Returns the TURN entries updated
+    // (0 before gathering), or -1 when libjuice refused.
+    int update_turn_credentials(const std::string& username, const std::string& credential);
 
 private:
     static void OnStateChanged(juice_agent* agent, int state, void* user);
@@ -131,11 +162,14 @@ private:
     };
 
     void push_signal(std::string kind, std::string data);
+    void wake() const;
+    static void RaiseMaximum(std::atomic<std::uint64_t>& target, std::uint64_t value);
     bool send_sealed(FrameType type, std::span<const std::uint8_t> payload);
     // Called with mutex_ held. Returns true and fills `whole` when the fragment completed its message.
     bool add_fragment(std::span<const std::uint8_t> fragment, Received& whole);
 
     IceServerConfig servers_;
+    std::shared_ptr<LoopWake> wake_;
     bool relay_only_ = false;
     bool is_host_ = false;
     juice_agent* agent_ = nullptr;
@@ -163,6 +197,11 @@ private:
     std::atomic<std::uint64_t> frames_received_{ 0 };
     std::atomic<std::uint64_t> frames_rejected_{ 0 };
     std::atomic<std::uint64_t> queue_drops_{ 0 };
+    std::atomic<std::uint64_t> bytes_sent_{ 0 };
+    std::atomic<std::uint64_t> bytes_received_{ 0 };
+    std::atomic<std::uint64_t> fragmented_sent_{ 0 };
+    std::atomic<std::uint64_t> largest_sent_{ 0 };
+    std::atomic<std::uint64_t> largest_received_{ 0 };
 };
 
 } // namespace mystic::bridge

@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,13 @@ struct PeerCommand {
     std::string reason;   // Remove: a bounded token for the PEER_* events
 };
 
+// [2026-10-17] A fresh relay credential for a running session (MysticTransport_UpdateRelayCredentialH). It is queued by the API
+// thread (the latest one wins) and applied on the session thread, which owns every libjuice call.
+struct RelayCredential {
+    std::string username;
+    std::string credential;
+};
+
 // What a running session reports and receives. Every callback is invoked on the session thread.
 struct TransportObserver {
     std::function<void(std::string_view)> ready;       // the HOST_READY / ROUTE_READY line
@@ -51,6 +59,8 @@ struct TransportObserver {
     std::function<void(std::size_t maximum_peers, const std::vector<IcePeerConfig>& peers)> peers_configured;
     std::function<std::vector<PeerCommand>()> take_peer_commands;
     std::function<void(std::string_view account_id, std::string_view reason)> peer_add_rejected;
+    // [2026-10-17] Host and join sessions (optional): a queued relay credential, taken once.
+    std::function<std::optional<RelayCredential>()> take_relay_credential;
 };
 
 // Test hook: when given, a host session talks to this client instead of connecting to backend_url over HTTPS. It is

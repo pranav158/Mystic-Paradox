@@ -65,6 +65,8 @@
     <ClCompile Include="src\ice_transport.cpp" />
     <ClCompile Include="src\message_transport.cpp" />
     <ClCompile Include="src\pair_crypto.cpp" />
+    <ClCompile Include="src\link_quality.cpp" />
+    <ClCompile Include="src\loop_wake.cpp" />
     <ClCompile Include="src\paradox_transport_api.cpp" />
     <ClCompile Include="src\transport_app.cpp" />
     <ClCompile Include="src\transport_module.cpp" />
@@ -82,6 +84,8 @@
     <ClInclude Include="src\ice_transport.hpp" />
     <ClInclude Include="src\message_transport.hpp" />
     <ClInclude Include="src\pair_crypto.hpp" />
+    <ClInclude Include="src\link_quality.hpp" />
+    <ClInclude Include="src\loop_wake.hpp" />
     <ClInclude Include="src\paradox_transport_api.hpp" />
     <ClInclude Include="src\session_types.hpp" />
     <ClInclude Include="src\transport_app.hpp" />

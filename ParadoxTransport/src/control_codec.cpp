@@ -23,6 +23,9 @@ constexpr std::array<std::uint8_t, 4> kControlMagic{ 'M', 'P', 'C', '1' };
 constexpr std::uint8_t kControlVersion = 1;
 constexpr std::uint8_t kAdmissionRequest = 1;
 constexpr std::uint8_t kAdmissionResult = 2;
+constexpr std::uint8_t kPing = 3;
+constexpr std::uint8_t kPong = 4;
+constexpr std::size_t kPingPayloadBytes = 8;
 constexpr std::size_t kHeaderBytes = 12;
 constexpr std::size_t kMaximumControlFrame = 4608;
 
@@ -120,6 +123,29 @@ bool DecodeAdmissionResult(std::span<const std::uint8_t> frame, bool& admitted, 
     if (admitted && admission_id.size() != 64) return false;
     return true;
 }
+
+namespace {
+
+// A ping or pong payload: the sequence number, then four reserved zero bytes.
+std::vector<std::uint8_t> EncodeSequence(std::uint8_t type, std::uint32_t sequence) {
+    std::vector<std::uint8_t> payload(kPingPayloadBytes, 0);
+    PutU32(payload, 0, sequence);
+    return EncodeControl(type, payload);
+}
+
+bool DecodeSequence(std::span<const std::uint8_t> frame, std::uint8_t type, std::uint32_t& sequence) {
+    std::span<const std::uint8_t> payload;
+    if (!DecodeControl(frame, type, payload) || payload.size() != kPingPayloadBytes || GetU32(payload, 4) != 0) return false;
+    sequence = GetU32(payload, 0);
+    return true;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> EncodePing(std::uint32_t sequence) { return EncodeSequence(kPing, sequence); }
+bool DecodePing(std::span<const std::uint8_t> frame, std::uint32_t& sequence) { return DecodeSequence(frame, kPing, sequence); }
+std::vector<std::uint8_t> EncodePong(std::uint32_t sequence) { return EncodeSequence(kPong, sequence); }
+bool DecodePong(std::span<const std::uint8_t> frame, std::uint32_t& sequence) { return DecodeSequence(frame, kPong, sequence); }
 
 std::string RandomUuid() {
     std::array<unsigned char, 16> bytes{};
