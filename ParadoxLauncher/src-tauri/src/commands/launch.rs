@@ -15,6 +15,10 @@ use crate::launch::process::{self, LaunchIdentity, LaunchSettings};
 use crate::servers::network::NetworkRules;
 use crate::servers::{self, ServerKind, ServerTarget};
 
+/// [2026-10-29] Play while the game runs (its window may be behind the launcher, or a closed game still ending).
+const GAME_ALREADY_RUNNING: &str =
+    "Dauntless is already running. Switch to its window, or wait a moment if you just closed it.";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerStatus {
@@ -201,6 +205,11 @@ pub async fn secure_launch(app: AppHandle, expected_channel: String) -> Result<(
             &session_dir,
             &format!("server: {} (its install folder)", target.kind().label()),
         );
+    }
+    // [2026-10-29] A running game is named first: with an update waiting, the runtime update refused it as "Close Dauntless and its
+    // dedicated server before updating the runtime".
+    if process::is_game_running()? {
+        return Err(GAME_ALREADY_RUNNING.to_string());
     }
     // Native Play owns runtime repair and verification; the WebView is not a security boundary. Only our signed feed
     // is used, and only for the folders it serves: a local server's files are its own, so the launcher neither
@@ -396,9 +405,11 @@ fn secure_launch_after_runtime(
     let game_dir = paths::game_dir(&exe_path)?;
     verify::verify_runtime_dlls_present(&game_dir)?;
     if process::is_game_running()? {
-        return Err("Dauntless is already running.".to_string());
+        return Err(GAME_ALREADY_RUNNING.to_string());
     }
-    let executable_sha256 = verify::hash_file_sha256(&exe_path)?;
+    let executable_sha256 = verify::hash_file_sha256(&exe_path).map_err(|error| {
+        crate::install::os_errors::explain("The game program could not be read", &error)
+    })?;
     #[cfg_attr(not(mystic_p2p), allow(unused_mut))]
     let mut runtime_artifacts = verify::required_runtime_artifact_names()
         .into_iter()
@@ -425,6 +436,13 @@ fn secure_launch_after_runtime(
             "Your account access changed. Press Play again to pick up the new settings."
                 .to_string(),
         );
+    }
+    // [2026-10-20] The game folder against the signed list of a clean install (launch/game_files.rs): other projects' files block
+    // Play until the player's Clean up, and config lines pointing at other servers are removed. Our feed's folders only.
+    if rules.runtime_feed {
+        crate::launch::game_files::gate(&app, &exe_path, policy.game_files.as_deref(), &|line| {
+            logs::append_launcher_log(session_dir, line)
+        })?;
     }
     // The co-op switch for this Play: with co-op on, the co-op files join the reported runtime set and the
     // transport starts before the game (process::spawn_game). Co-op belongs to our network: for a local server the
@@ -461,6 +479,18 @@ fn secure_launch_after_runtime(
     ) {
         logs::append_launcher_log(session_dir, &format!("flag reconcile failed: {error}"));
     }
+    // [2026-10-28] An optional module's game settings for this Play (its folder's prepare_play); never blocks Play.
+    // [2026-10-30] It may hand the game its graphics settings directly (launch/process.rs GRAPHICS_ENV).
+    #[cfg(mystic_upscaler)]
+    let graphics_env = {
+        let prepared = crate::upscaler::prepare_play(&app, &game_dir);
+        for line in &prepared.log {
+            logs::append_launcher_log(session_dir, line);
+        }
+        prepared.graphics_env
+    };
+    #[cfg(not(mystic_upscaler))]
+    let graphics_env: Option<String> = None;
 
     let client = http_client_for(&scope)?;
     let base = scope.base_url();
@@ -550,6 +580,10 @@ fn secure_launch_after_runtime(
         auth_scope: scope.key().to_string(),
         exit_code: None,
         exited_at: None,
+        server_name: Some(target.server.name.clone()),
+        realm_name: realm_name.clone(),
+        launcher_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        runtime_version: Some(runtime_manifest_version.clone()),
     };
     logs::write_metadata(session_dir, &metadata);
 
@@ -557,6 +591,11 @@ fn secure_launch_after_runtime(
     // this launch here or terminates its registered Job Object after spawn has finished.
     let epoch = session_epoch::lock(scope.key());
     session_epoch::check(account_epoch, *epoch)?;
+    // [2026-10-19] On the test server the game talks to it (auth/test_server.rs); a local server has its own address.
+    let game_backend_url = match target.backend_url() {
+        Some(url) => Some(url),
+        None => crate::auth::test_server::game_backend_url(),
+    };
     let spawned = process::spawn_game(
         &app,
         &exe_path,
@@ -567,8 +606,9 @@ fn secure_launch_after_runtime(
         },
         &LaunchSettings {
             runtime_profile,
-            backend_url: target.backend_url(),
+            backend_url: game_backend_url,
             scope_key: scope.key(),
+            graphics: graphics_env.as_deref(),
         },
         session_dir,
         metadata,

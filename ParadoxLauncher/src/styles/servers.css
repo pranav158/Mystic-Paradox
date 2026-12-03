@@ -1,4 +1,4 @@
-/* [2026-10-13 realms S1] Servers page: the list of official, Paradox-realm and local servers, and the add form. */
+/* [2026-10-13 realms S1] Realms page: the list of official, Paradox-realm and local servers, the join form and Discover. */
 
 .muted {
   color: var(--ink-3);
@@ -14,30 +14,6 @@
 .server-name {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.server-row {
-  position: relative;
-}
-
-/* The server in use gets a thin aether rule down its left edge. */
-.server-row[data-selected="true"]::before {
-  content: "";
-  position: absolute;
-  inset: 16px auto 16px 0;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: linear-gradient(180deg, var(--aether-hi), var(--aether-lo));
-}
-
-/* A local server is a different trust boundary: its row carries a red rule instead. */
-.server-row[data-kind="local"]::before {
-  content: "";
-  position: absolute;
-  inset: 16px auto 16px 0;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--bad);
 }
 
 .server-actions {
@@ -60,16 +36,522 @@
   color: var(--bad);
 }
 
-.server-form {
+/* [2026-10-22] The join form: the host's username and Join on one line, the field's label read by screen readers. */
+.join-bar-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 16px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
   margin-top: 18px;
 }
 
-@container main (max-width: 720px) {
-  .server-form {
+.join-bar-row > .btn {
+  height: 46px;
+}
+
+.join-bar .join-bar-row {
+  margin-top: 0;
+}
+
+.join-bar .field-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@container main (max-width: 520px) {
+  .join-bar-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- [2026-10-22] Realms page: the join field beside the heading, your realms beside Discover ------------------- */
+
+.realms-page {
+  max-width: var(--page-max-wide);
+}
+
+.realms-list-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-block: 14px;
+}
+
+.server-row.is-compact {
+  padding-block: 14px;
+}
+
+.row-toggle svg {
+  transition: transform var(--t-med) var(--ease-out);
+}
+
+.row-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+/* Your realms: a column of its own that scrolls once the list is long. */
+.realms-split {
+  display: grid;
+  align-items: start;
+  gap: 16px;
+}
+
+.realms-mine {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.realms-scroll {
+  max-height: 440px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+/* Side by side, the column is as tall as Discover (size containment: its own list never makes the row taller) and its list
+   scrolls inside it. */
+@container main (min-width: 1100px) {
+  .realms-split {
+    grid-template-columns: minmax(320px, 0.72fr) minmax(0, 1.5fr);
+    align-items: stretch;
+  }
+
+  .realms-split .realms-mine {
+    min-height: 420px;
+    contain: size;
+  }
+
+  .realms-split .realms-scroll {
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none;
+  }
+}
+
+.realms-scroll > .server-row:first-child {
+  border-top: 1px solid var(--line);
+}
+
+.realms-mine .server-row.is-compact {
+  padding: 11px 12px 11px 18px;
+  transition: background-color var(--t-fast);
+}
+
+.realms-mine .server-row.is-compact:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+/* [2026-10-22] A row on one line: the mark, the name with its quiet second line, then the action and the arrow. */
+.realm-line {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.realm-line .discover-avatar,
+.realm-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  font-size: 15px;
+}
+
+.realm-mark {
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(120, 175, 255, 0.18);
+  background: var(--aether-a10);
+  color: var(--aether-hi);
+}
+
+.realm-mark svg {
+  width: 18px;
+  height: 18px;
+}
+
+.realm-mark.tone-bad {
+  border-color: var(--bad-line);
+  background: var(--bad-a);
+  color: var(--bad);
+}
+
+.realm-line-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.realm-line-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.realm-line-tag {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.realm-line-meta {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.realm-line-meta > .truncate {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Where the player stands, after a dot: coloured text instead of another chip. */
+.realm-line-state {
+  flex: none;
+  font-weight: 600;
+}
+
+.realm-line-state::before {
+  content: "·";
+  margin: 0 6px;
+  color: var(--ink-4);
+  font-weight: 400;
+}
+
+.realm-line-state.tone-good,
+.realm-line-state.tone-warn,
+.realm-line-state.tone-bad,
+.realm-line-state.tone-live {
+  color: color-mix(in srgb, var(--tone) 70%, white);
+}
+
+.realm-line-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.realm-line-actions .btn {
+  margin-right: 2px;
+}
+
+.realms-mine .kv {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px 0;
+  margin-top: 12px;
+  padding-left: 46px;
+}
+
+.realms-mine .server-row .note:not(.warning),
+.realms-mine .server-row .server-actions {
+  padding-left: 46px;
+}
+
+.realms-mine .server-row .note.warning {
+  margin-left: 46px;
+}
+
+.realms-mine .server-row .server-actions {
+  margin-top: 12px;
+}
+
+.realms-mine .kv dd + dt {
+  margin-top: 8px;
+}
+
+.realms-head-row {
+  display: grid;
+  align-items: end;
+  gap: 16px;
+}
+
+.realms-head-row .page-head {
+  margin-bottom: 0;
+}
+
+.realms-head-join .section {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+}
+
+@container main (min-width: 980px) {
+  .realms-head-row {
+    grid-template-columns: minmax(0, 1fr) minmax(360px, 460px);
+  }
+}
+
+/* ---- [2026-10-22] Discover --------------------------------------------------------------------------------------------- */
+
+.discover-card-shell {
+  padding: 20px 22px;
+}
+
+.discover-card-shell > .realm-trust-note {
+  margin-top: 16px;
+}
+
+.discover {
+  display: grid;
+  gap: 14px;
+}
+
+.discover-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.discover-search {
+  position: relative;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.discover-search svg {
+  position: absolute;
+  top: 50%;
+  left: 13px;
+  width: 17px;
+  height: 17px;
+  color: var(--ink-3);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.discover-search .input {
+  height: 40px;
+  padding-left: 38px;
+}
+
+.discover-filter {
+  flex: none;
+}
+
+.discover-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 2px;
+  font-size: 13.5px;
+}
+
+.discover-empty .feedback {
+  margin-top: 0;
+}
+
+.discover-loader {
+  margin: 10px 0;
+}
+
+.discover-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.discover-pager .icon-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.discover-avatar {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 12px;
+  background: linear-gradient(140deg, hsl(var(--hue) 62% 50% / 0.85), hsl(calc(var(--hue) + 40) 62% 28% / 0.9));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 6px 16px -8px hsl(var(--hue) 70% 40% / 0.8);
+  color: #fff;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.discover-name {
+  display: block;
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 650;
+}
+
+.discover-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.discover-name-line .realm-tag {
+  flex: none;
+}
+
+.discover-sub {
+  display: block;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.discover-chips {
+  display: flex;
+  flex: 0 0 120px;
+}
+
+.discover-status,
+.discover-players {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.discover-status .dot {
+  width: 7px;
+  height: 7px;
+  color: var(--ink-4);
+  box-shadow: none;
+}
+
+.discover-status.tone-good {
+  color: color-mix(in srgb, var(--ok) 65%, white);
+}
+
+.discover-status.tone-good .dot {
+  color: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+}
+
+.discover-status.tone-warn {
+  color: color-mix(in srgb, var(--warn) 65%, white);
+}
+
+.discover-status.tone-warn .dot {
+  color: var(--warn);
+}
+
+.discover-players svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* [2026-10-26] "Hosted: 60 hrs" under the players. */
+.discover-hosted {
+  color: color-mix(in srgb, var(--gold) 75%, white);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.discover .feedback {
+  margin-top: 0;
+  font-size: 12.5px;
+}
+
+.discover-list {
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+
+.discover-row {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  transition: background-color var(--t-fast);
+}
+
+.discover-row + .discover-row {
+  border-top: 1px solid var(--line);
+}
+
+.discover-row:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.discover-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.discover-row-name {
+  flex: 1 1 170px;
+}
+
+.discover-row-meta {
+  display: grid;
+  flex: 0 0 118px;
+  gap: 3px;
+}
+
+.discover-row-action {
+  flex: none;
+  width: 120px;
+  margin-left: auto;
+}
+
+/* [2026-11-03] Your realms (Discover's filter): two button slots of one size (Join, Leave), lined up row to row; the player's own
+   realm keeps its pill in the first slot; Leave's confirmation takes both. */
+.discover-list.is-mine .discover-row-action {
+  display: grid;
+  grid-template-columns: repeat(2, 120px);
+  align-items: center;
+  gap: 8px;
+  width: 248px;
+}
+
+.discover-list.is-mine .discover-row-action > :only-child {
+  grid-column: 1;
+}
+
+.discover-list.is-mine .discover-row-action.is-confirming {
+  grid-template-columns: minmax(0, 1fr) 80px;
+}
+
+.discover-head-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Wide enough: the columns line up from row to row (name, state, who can join, action). */
+@container main (min-width: 900px) {
+  .discover-row .discover-row-main {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr) 112px 120px 120px;
+  }
+
+  .discover-list.is-mine .discover-row .discover-row-main {
+    grid-template-columns: 40px minmax(0, 1fr) 112px 120px 248px;
+  }
+
+  .discover-row-action {
+    justify-self: end;
   }
 }
 
@@ -86,16 +568,6 @@
 
 .chip-button:active {
   transform: scale(0.97);
-}
-
-/* [2026-10-14] A realm's own name, under its realm name in the Servers list, when the player named it differently. */
-.server-alias {
-  display: block;
-  overflow: hidden;
-  color: var(--ink-3);
-  font-size: 12.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* [2026-10-16] Realm invitations (servers/RealmInvites.tsx): one row per invite, the realm and who invited, Accept and Decline. */
@@ -143,7 +615,372 @@
   gap: 8px;
 }
 
-/* [2026-10-16] The answer of the join request sent right after a realm is added, under the add form. */
-.add-ask .feedback {
-  margin-top: 0;
+
+/* [2026-10-23] The inviting host's picture in front of the invite. */
+.invite-row > .avatar {
+  flex: none;
+}
+
+.invite-row > .avatar + .invite-who {
+  min-width: 0;
+  flex: 1;
+}
+
+/* [2026-10-26] Stacked: Your realms as a band of tiles across
+   the page (a grid of the same rows, two rows tall at most, then it scrolls), Discover full width under it. */
+.realms-split.is-stacked {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@container main (min-width: 1100px) {
+  .realms-split.is-stacked {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .realms-split.is-stacked .realms-mine {
+    min-height: 0;
+    contain: none;
+  }
+}
+
+/* [2026-10-26] Not the side-by-side column's flex rule (flex: 1 1 0 there squeezed the band to a sliver). */
+.realms-split.is-stacked .realms-scroll,
+.realms-split.is-stacked .realms-mine .realms-scroll {
+  flex: none;
+  min-height: auto;
+}
+
+/* Each tile keeps its own height (a tall one no longer stretches its row), and a tile is wide enough for the name beside its
+   action. */
+.realms-split.is-stacked .realms-scroll {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  align-items: start;
+  gap: 10px;
+  padding: 0 14px 14px;
+  max-height: 260px;
+}
+
+.realm-tile-note {
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.realms-split.is-stacked .realms-scroll > .server-row {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.realms-split.is-stacked .realms-scroll > .server-row[data-selected="true"] {
+  border-color: rgba(91, 163, 255, 0.45);
+}
+
+.realms-split.is-stacked .realms-scroll > .server-row:first-child {
+  border-top: 1px solid var(--line);
+}
+
+/* [2026-10-26] Your realms as cards on a shelf: a fixed size each (a short list does
+   not stretch), two rows in view, then the shelf scrolls. */
+.realms-list-head .realm-invites-button {
+  margin-left: auto;
+}
+
+.realm-invites-button svg {
+  width: 15px;
+  height: 15px;
+}
+
+.realm-invites-button .nav-badge {
+  margin-left: 2px;
+}
+
+/* [2026-10-26] One line per realm; five in view, then the list
+   scrolls. */
+.realm-rows {
+  max-height: 296px;
+  padding: 0 8px 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.realm-row.server-row {
+  padding: 0 10px;
+  border-top: 0;
+  border-radius: 10px;
+}
+
+.realm-row.server-row::before {
+  content: none;
+}
+
+.realm-row.server-row:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.realm-row-line {
+  display: grid;
+  /* A fixed actions column (two 120 px slots), so every row's state and buttons line up whatever its buttons. */
+  /* [2026-11-02] A ping column between the state and the actions (empty for a realm never played, so the columns still line up). */
+  grid-template-columns: minmax(0, 1fr) 104px 64px 248px;
+  align-items: center;
+  gap: 12px;
+  min-height: 54px;
+}
+
+.realm-row-name {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.realm-row.server-row[data-selected="true"] .realm-row-name {
+  color: var(--aether-hi);
+}
+
+.realm-row-state {
+  font-size: 12.5px;
+}
+
+/* [2026-11-02] A realm's last measured ping: three bars and the value, in the tone of how it plays. */
+.realm-ping {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.realm-ping-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+
+.realm-ping-bars i {
+  width: 3px;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.3;
+}
+
+.realm-ping-bars i:nth-child(1) { height: 4px; }
+.realm-ping-bars i:nth-child(2) { height: 7px; }
+.realm-ping-bars i:nth-child(3) { height: 11px; }
+
+.realm-ping.tone-good {
+  color: color-mix(in srgb, var(--ok) 65%, white);
+}
+
+.realm-ping.tone-good .realm-ping-bars i,
+.realm-ping.tone-warn .realm-ping-bars i:nth-child(-n + 2),
+.realm-ping.tone-bad .realm-ping-bars i:nth-child(1) {
+  opacity: 1;
+}
+
+.realm-ping.tone-warn {
+  color: color-mix(in srgb, var(--warn) 65%, white);
+}
+
+.realm-ping.tone-bad {
+  color: color-mix(in srgb, var(--bad) 70%, white);
+}
+
+.realm-row-actions {
+  display: grid;
+  grid-template-columns: repeat(2, 120px);
+  align-items: center;
+  gap: 8px;
+}
+
+/* A row with one thing (the player's own realm: no Leave) keeps it in the Join slot. */
+.realm-row-actions > :only-child {
+  grid-column: 1;
+}
+
+/* Leaving, asked twice: the confirmation takes the room of both slots. */
+.realm-row-actions.is-confirming {
+  grid-template-columns: minmax(0, 1fr) 80px;
+}
+
+/* ---- [2026-10-28] Realms page actions, tags and badges ------------------------------------------------------------- */
+
+/* Every action on the page (Join, Use this realm, Ask to join, Request sent, Leave) is a filled button of one size with its icon. */
+.realm-action .btn {
+  --h: 36px;
+  width: 100%;
+  gap: 7px;
+  padding: 1px 12px 0;
+  border-radius: 11px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.realm-action .btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+/* Join and Use this realm: the launcher's glossy blue, as on Play. */
+.realm-action .btn-primary {
+  background: linear-gradient(180deg, #6db3ff 0%, #3a86f4 52%, #2a6be0 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), inset 0 0 0 1px rgba(180, 215, 255, 0.28), 0 10px 24px -14px rgba(45, 120, 240, 0.95);
+}
+
+/* Ask to join, Request sent and Leave: filled glass with a glossy top edge, never bare text. */
+.realm-action .btn-secondary,
+.realm-action .btn-ghost {
+  border-color: var(--line-2);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.04));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 8px 20px -14px rgba(0, 0, 0, 0.9);
+  color: var(--ink);
+}
+
+.realm-action .btn-secondary:hover:not(:disabled),
+.realm-action .btn-ghost:hover:not(:disabled) {
+  border-color: var(--aether-line);
+  background: linear-gradient(180deg, rgba(120, 175, 255, 0.2), rgba(120, 175, 255, 0.08));
+}
+
+/* [2026-11-03] Request (an allowlisted realm): glass with an aether edge and text, so it reads as asking,
+   not entering. */
+.realm-action .btn.realm-btn-request {
+  border-color: var(--aether-line);
+  color: var(--aether-hi);
+}
+
+/* Leave turns red on hover: it takes the realm off the list. */
+.realm-action .realm-leave:hover:not(:disabled) {
+  border-color: var(--bad-line);
+  background: linear-gradient(180deg, rgba(255, 113, 134, 0.22), rgba(255, 113, 134, 0.1));
+  color: #ffd3da;
+}
+
+.realm-action .btn-danger {
+  background: linear-gradient(180deg, rgba(255, 113, 134, 0.32), rgba(255, 113, 134, 0.16));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.realm-action .btn:disabled {
+  opacity: 0.55;
+}
+
+/* In use / Your realm: a filled pill in the button's place and size. */
+.realm-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  height: 36px;
+  border: 1px solid color-mix(in srgb, var(--tone, var(--ok)) 42%, transparent);
+  border-radius: 11px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone, var(--ok)) 22%, transparent), color-mix(in srgb, var(--tone, var(--ok)) 9%, transparent));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  color: color-mix(in srgb, var(--tone, var(--ok)) 40%, white);
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.realm-pill svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+/* The tags after a realm's name: small, square-cornered capitals, coloured by meaning (neutral, invited, allowed, featured). */
+.realm-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink-2);
+  font-size: 9.5px;
+  font-weight: 750;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.realm-tag svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.realm-tag.tone-gold {
+  --tone: var(--gold);
+}
+
+.realm-tag[class*="tone-"] {
+  border-color: color-mix(in srgb, var(--tone) 38%, transparent);
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: color-mix(in srgb, var(--tone) 52%, white);
+}
+
+/* Who can join: one width, its icon first, so the column reads straight down. */
+/* [2026-11-03] The same size and shape as the action button beside it. */
+.realm-access {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 120px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.realm-access svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--ink-3);
+}
+
+.realm-access.tone-live {
+  border-color: var(--aether-line);
+  background: var(--aether-a10);
+  color: var(--aether-hi);
+}
+
+.realm-access.tone-live svg {
+  color: currentColor;
+}
+
+.realm-row .feedback {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+
+.realm-invites-dialog .invite-list {
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+}
+
+/* [2026-10-26] The small remove on a joined realm's tile (asked twice). */
+.realm-remove {
+  opacity: 0.55;
+  transition: opacity var(--t-fast);
+}
+
+.server-row:hover .realm-remove,
+.realm-remove:focus-visible {
+  opacity: 1;
 }

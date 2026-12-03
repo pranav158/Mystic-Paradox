@@ -85,7 +85,9 @@
   justify-content: center;
   gap: 8px;
   height: var(--h);
-  padding: 0 16px;
+  /* [2026-10-28] 1 px more above the label: at the launcher's 85% zoom (and 125%) the text was drawn about 1.5 px above the
+     middle (the baseline is snapped at those scales); measured at 85-150%, it is now within half a pixel. */
+  padding: 1px 16px 0;
   border: 1px solid transparent;
   border-radius: 12px;
   font-size: 13.5px;
@@ -158,14 +160,14 @@
 
 .btn-lg {
   --h: 48px;
-  padding: 0 22px;
+  padding: 1px 22px 0;
   border-radius: 14px;
   font-size: 15px;
 }
 
 .btn-sm {
   --h: 32px;
-  padding: 0 12px;
+  padding: 1px 12px 0;
   border-radius: 10px;
   font-size: 12.5px;
 }
@@ -238,8 +240,10 @@
 .chip.warn, .tone-warn { --tone: var(--warn); }
 .chip.bad, .tone-bad { --tone: var(--bad); }
 .chip.live, .tone-live { --tone: var(--aether); }
+/* [2026-10-26] A realm featured by Mystic Paradox (Discover). */
+.chip.gold { --tone: var(--gold); }
 
-.chip.good, .chip.warn, .chip.bad, .chip.live {
+.chip.good, .chip.warn, .chip.bad, .chip.live, .chip.gold {
   border-color: color-mix(in srgb, var(--tone) 32%, transparent);
   background: color-mix(in srgb, var(--tone) 13%, transparent);
   color: color-mix(in srgb, var(--tone) 55%, white);
@@ -345,7 +349,7 @@
 
 .field-adornment .btn {
   --h: 32px;
-  padding: 0 10px;
+  padding: 1px 10px 0;
   font-size: 12px;
 }
 
@@ -365,14 +369,19 @@
 
 /* ---- Banners -------------------------------------------------------------- */
 
+/* [2026-11-05] The tone's tint over a near-solid dark base, as the
+   announcement banner (notices.css), so a banner on the art stays readable. */
 .banner {
+  --tint: rgba(255, 255, 255, 0.04);
   display: flex;
   align-items: flex-start;
   gap: 10px;
   padding: 11px 13px;
   border: 1px solid var(--line-2);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
+  background: linear-gradient(var(--tint), var(--tint)), rgba(10, 19, 32, 0.94);
+  box-shadow: 0 10px 28px -14px rgba(0, 0, 0, 0.85);
+  backdrop-filter: blur(12px);
   color: var(--ink-2);
   font-size: 13px;
   line-height: 1.5;
@@ -387,14 +396,14 @@
 }
 
 .banner.danger {
+  --tint: rgba(255, 113, 134, 0.16);
   border-color: var(--bad-line);
-  background: var(--bad-a);
   color: #ffd3da;
 }
 
 .banner.success {
+  --tint: rgba(69, 217, 155, 0.16);
   border-color: var(--ok-line);
-  background: var(--ok-a);
   color: #c9f6e1;
 }
 
@@ -528,6 +537,46 @@
   animation: slide-across 1.25s var(--ease-in-out) infinite;
 }
 
+/* [2026-11-01] A runtime download in progress (components/DownloadProgress.tsx): how far, in the aether blue. */
+.download-progress {
+  display: grid;
+  gap: 4px;
+  max-width: 460px;
+  margin-top: 10px;
+}
+
+.download-bar {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.download-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--aether-hi);
+  transition: width 240ms var(--ease-in-out);
+}
+
+.download-text {
+  color: var(--aether-hi);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.download-hint {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .download-bar > span { transition: none; }
+}
+
+[data-motion="reduced"] .download-bar > span { transition: none; }
+
 /* ---- Toast ---------------------------------------------------------------- */
 
 .glass.toast {
@@ -583,4 +632,14 @@
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* [2026-10-23] The Mystic Paradox logo (components/BrandLogo.tsx): round artwork that fills its container. */
+.brand-logo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  user-select: none;
 }

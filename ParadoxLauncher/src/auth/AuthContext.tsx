@@ -7,6 +7,18 @@ import type { ConsentInput } from "../api/tauri";
 import { useServer } from "../servers/ServerContext";
 import { AUTH_CODE_COPY, authErrorCode, discordLinkErrorText, stripAuthCode } from "./authRules";
 
+/**
+ * [2026-10-23] Whether the server's sign-in is still saved (`native_has_saved_session`). A check that fails says yes: a screen
+ * never signs a player out because it could not ask.
+ */
+async function hasSavedSession(serverId: string | undefined): Promise<boolean> {
+  try {
+    return (await invoke<boolean>("native_has_saved_session", { serverId })) !== false;
+  } catch {
+    return true;
+  }
+}
+
 /** [2026-10-15] How a Discord link started in Settings ended: a note under the Discord row. */
 export interface DiscordLinkNotice {
   tone: "ok" | "error";
@@ -42,6 +54,8 @@ interface AuthContextValue {
   register: (email: string, password: string, consent?: ConsentInput, displayName?: string) => Promise<void>;
   logout: () => Promise<void>;
   startDiscordLogin: () => Promise<void>;
+  /** [2026-10-23] Leaves the "Waiting for Discord" screen (a browser window closed without finishing). */
+  cancelDiscord: () => void;
   setUsername: (username: string) => Promise<void>;
   retrySavedSession: () => Promise<void>;
   forgetSavedSession: () => Promise<void>;
@@ -140,7 +154,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           continue;
         }
         setAuthError(message);
-        setStatus(/expired|approval|approved|disabled|banned/i.test(message) ? "signedOut" : "restoreFailed");
+        // [2026-10-23] Signed out only when the sign-in is no longer saved (the native side removes it only when the server ended
+        // the session); the words of the message no longer decide.
+        const saved = await hasSavedSession(serverId);
+        if (operation !== operationRef.current) return;
+        setStatus(saved ? "restoreFailed" : "signedOut");
         return;
       }
     }
@@ -162,7 +180,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (operation !== operationRef.current) return null;
       const message = describeAuthError(error);
-      if (/expired|approval|approved|disabled|banned|unauthorized|sign in again/i.test(message)) {
+      // [2026-10-23] Signed out only when the sign-in is gone.
+      const saved = await hasSavedSession(serverId);
+      if (operation !== operationRef.current) return null;
+      if (!saved) {
         setAccount(null);
         setAuthError(message);
         setStatus("signedOut");
@@ -180,10 +201,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [applyAccount, signedInAccountId, serverId]);
 
+  // The signed-in account is read every 2 minutes (and on focus once it is 45 s old).
   useEffect(() => {
     if (!signedInAccountId) return;
+    const staleAfter = 45_000;
     const refreshIfStale = () => {
-      if (document.visibilityState === "hidden" || Date.now() - accountLastCheckedRef.current < 45_000) return;
+      if (document.visibilityState === "hidden" || Date.now() - accountLastCheckedRef.current < staleAfter) return;
       void refreshAccount();
     };
     const interval = window.setInterval(refreshIfStale, 120_000);
@@ -429,6 +452,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const cancelDiscord = useCallback(() => {
+    ++operationRef.current;
+    discordPendingRef.current = false;
+    setStatus("signedOut");
+  }, []);
+
   const forgetSavedSession = useCallback(async () => {
     discordPendingRef.current = false;
     const operation = ++operationRef.current;
@@ -469,8 +498,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       startDiscordUnlink,
       confirmDiscordUnlink,
       dismissDiscordLinkNotice,
+      cancelDiscord,
     }),
-    [status, serverId, account, authError, accountSync, refreshAccount, login, register, logout, startDiscordLogin, setUsername, restoreSavedSession, forgetSavedSession, emailCode, verifyEmailCode, resendEmailCode, startPasswordReset, sendPasswordResetCode, completePasswordReset, backToSignIn, discordLinkNotice, linkDiscord, startDiscordUnlink, confirmDiscordUnlink, dismissDiscordLinkNotice],
+    [status, serverId, account, authError, accountSync, refreshAccount, login, register, logout, startDiscordLogin, setUsername, restoreSavedSession, forgetSavedSession, emailCode, verifyEmailCode, resendEmailCode, startPasswordReset, sendPasswordResetCode, completePasswordReset, backToSignIn, discordLinkNotice, linkDiscord, startDiscordUnlink, confirmDiscordUnlink, dismissDiscordLinkNotice, cancelDiscord],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -496,7 +526,7 @@ export function describeAuthError(error: unknown): string {
       AUTH_ACCOUNT_DISABLED: "This account has been disabled.",
       AUTH_ACCOUNT_BANNED: "This account has been banned.",
       AUTH_APPROVAL_PENDING: "Your closed-test access request is waiting for approval.",
-      AUTH_APPROVAL_REJECTED: "Your closed-test access request was not approved.",
+      AUTH_APPROVAL_REJECTED: "This account is blocked.",
       // [2026-10-15] The sign-in deep link for a Discord user with no Mystic Paradox account (sign-in never creates one).
       AUTH_DISCORD_NOT_LINKED: "Your Discord isn't linked to a Mystic Paradox account. Register with your email, then link Discord on the Account page.",
       AUTH_USERNAME_REQUIRED: "Choose your launcher username before playing.",
@@ -506,6 +536,10 @@ export function describeAuthError(error: unknown): string {
       AUTH_DISCORD_NOT_CONFIGURED: "Discord sign-in isn't available right now.",
       AUTH_DISCORD_CANCELLED: "Discord sign-in was cancelled.",
       AUTH_DISCORD_ALREADY_LINKED: "That Discord account is already linked to another Mystic Paradox account.",
+      // [2026-10-23] Registering through Discord.
+      AUTH_DISCORD_EMAIL_UNVERIFIED: "Your Discord account has no verified email. Verify it on Discord, or register with your email and password.",
+      AUTH_DISCORD_EMAIL_REGISTERED: "That email already has a Mystic Paradox account. Sign in with it, then link Discord on the Account page.",
+      AUTH_REGISTRATION_CLOSED: "New accounts can't be made on this server.",
       GAME_BUILD_UNSUPPORTED: "This Dauntless build isn't supported. Verify or repair your installation.",
     };
     return known[error.code] ?? error.message;

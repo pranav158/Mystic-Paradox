@@ -2,7 +2,7 @@ use keyring::Entry;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
-use super::scope::AuthScope;
+use super::scope::{AuthScope, StoreNames};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::LocalFree;
@@ -16,20 +16,26 @@ use windows_sys::Win32::Security::Cryptography::{
 // own, named after its id. A scope only ever reads, writes and clears its own.
 const SERVICE: &str = "dev.mysticfox.launcher";
 
-fn entry(scope: &AuthScope) -> Result<Entry, String> {
-    Entry::new(SERVICE, &scope.store_names().credential_user).map_err(|e| e.to_string())
+fn entry(names: &StoreNames) -> Result<Entry, String> {
+    Entry::new(SERVICE, &names.credential_user).map_err(|e| e.to_string())
 }
 
-fn fallback_path(app: &AppHandle, scope: &AuthScope) -> Result<PathBuf, String> {
+fn fallback_path(app: &AppHandle, names: &StoreNames) -> Result<PathBuf, String> {
     let directory = app.path().app_config_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    Ok(directory.join(scope.store_names().fallback_file))
+    Ok(directory.join(&names.fallback_file))
 }
 
 pub fn save(app: &AppHandle, scope: &AuthScope, token: &str) -> Result<(), String> {
+    save_named(app, &scope.store_names(), token)
+}
+
+/// [2026-10-21] Saves under explicit names: the main-server run writes the test server's session just before it switches over
+/// (auth/test_server.rs), while its own scope still names the main server's store.
+pub fn save_named(app: &AppHandle, names: &StoreNames, token: &str) -> Result<(), String> {
     let keyring_result =
-        entry(scope).and_then(|item| item.set_password(token).map_err(|e| e.to_string()));
-    let fallback_result = save_fallback(app, scope, token);
+        entry(names).and_then(|item| item.set_password(token).map_err(|e| e.to_string()));
+    let fallback_result = save_fallback(app, names, token);
 
     match (keyring_result, fallback_result) {
         (Ok(()), _) | (_, Ok(())) => Ok(()),
@@ -40,17 +46,18 @@ pub fn save(app: &AppHandle, scope: &AuthScope, token: &str) -> Result<(), Strin
 }
 
 pub fn load(app: &AppHandle, scope: &AuthScope) -> Result<Option<String>, String> {
+    let names = scope.store_names();
     let keyring_error =
-        match entry(scope).and_then(|item| item.get_password().map_err(|e| e.to_string())) {
+        match entry(&names).and_then(|item| item.get_password().map_err(|e| e.to_string())) {
             Ok(token) => return Ok(Some(token)),
             Err(error) => Some(error),
         };
 
-    match load_fallback(app, scope) {
+    match load_fallback(app, &names) {
         Ok(Some(token)) => {
             // Heal Credential Manager when only the encrypted standalone-file
             // copy survived. Failure is harmless because DPAPI remains valid.
-            let _ = entry(scope)
+            let _ = entry(&names)
                 .and_then(|item| item.set_password(&token).map_err(|e| e.to_string()));
             Ok(Some(token))
         }
@@ -67,7 +74,8 @@ pub fn load(app: &AppHandle, scope: &AuthScope) -> Result<Option<String>, String
 }
 
 pub fn clear(app: &AppHandle, scope: &AuthScope) -> Result<(), String> {
-    let keyring_result = match entry(scope) {
+    let names = scope.store_names();
+    let keyring_result = match entry(&names) {
         Ok(item) => match item.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.to_string()),
@@ -75,7 +83,7 @@ pub fn clear(app: &AppHandle, scope: &AuthScope) -> Result<(), String> {
         Err(error) => Err(error),
     };
 
-    let fallback_result = match fallback_path(app, scope) {
+    let fallback_result = match fallback_path(app, &names) {
         Ok(path) => match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -163,14 +171,14 @@ fn unprotect_for_current_user(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn save_fallback(app: &AppHandle, scope: &AuthScope, token: &str) -> Result<(), String> {
+fn save_fallback(app: &AppHandle, names: &StoreNames, token: &str) -> Result<(), String> {
     let protected = protect_for_current_user(token.as_bytes())?;
-    std::fs::write(fallback_path(app, scope)?, protected).map_err(|e| e.to_string())
+    std::fs::write(fallback_path(app, names)?, protected).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn load_fallback(app: &AppHandle, scope: &AuthScope) -> Result<Option<String>, String> {
-    let path = fallback_path(app, scope)?;
+fn load_fallback(app: &AppHandle, names: &StoreNames) -> Result<Option<String>, String> {
+    let path = fallback_path(app, names)?;
     let protected = match std::fs::read(path) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -183,12 +191,12 @@ fn load_fallback(app: &AppHandle, scope: &AuthScope) -> Result<Option<String>, S
 }
 
 #[cfg(not(windows))]
-fn save_fallback(_app: &AppHandle, _scope: &AuthScope, _token: &str) -> Result<(), String> {
+fn save_fallback(_app: &AppHandle, _names: &StoreNames, _token: &str) -> Result<(), String> {
     Err("Encrypted fallback is only available on Windows.".to_string())
 }
 
 #[cfg(not(windows))]
-fn load_fallback(_app: &AppHandle, _scope: &AuthScope) -> Result<Option<String>, String> {
+fn load_fallback(_app: &AppHandle, _names: &StoreNames) -> Result<Option<String>, String> {
     Ok(None)
 }
 

@@ -48,6 +48,8 @@ export interface RealmDirectoryAnswer {
 export interface LocalRealmHost {
   realmName: string | null;
   state: "stopped" | "starting" | "online" | "restarting" | "stopping";
+  /** [2026-10-28] Players in the realm now (a restart disconnects them for a moment); absent when not known. */
+  players?: number;
 }
 
 /**
@@ -127,13 +129,19 @@ export function realmJoinStep(status: RealmStatus | null, realmName: string, jus
   }
 }
 
-/** The line under Play while the realm cannot be entered (Play waits), or null. */
-export function realmPlayBlock(status: RealmStatus | null): string | null {
+/**
+ * The line under Play while the realm cannot be entered (Play waits), or null.
+ * [2026-10-26] `canStartOwn`: this launcher can
+ * start the player's own realm (the hosting module), so a stopped own realm does not hold Play: Play starts it first.
+ */
+export function realmPlayBlock(status: RealmStatus | null, options: { canStartOwn?: boolean } = {}): string | null {
   if (!status || status.state === "serving") return null;
   if (status.own) {
-    return status.state === "starting"
-      ? "Your realm is starting. Play opens when it is online."
-      : "Your realm is not running. Start it on the Host realm page, then press Play.";
+    if (status.state === "starting") return "Your realm is starting. Play opens when it is online.";
+    return options.canStartOwn === true ? null : "Your realm is not running. Start it on the Host realm page, then press Play.";
   }
-  return "The realm's host hasn't started it yet. Play opens when the realm is online.";
+  return REALM_OTHER_OFFLINE_LINE;
 }
+
+/** [2026-10-26] */
+export const REALM_OTHER_OFFLINE_LINE = "The realm's host hasn't started it yet. Start your own realm, or choose another realm.";

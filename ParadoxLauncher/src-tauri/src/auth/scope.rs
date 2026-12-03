@@ -31,6 +31,14 @@ pub struct StoreNames {
 const OFFICIAL_CREDENTIAL_USER: &str = "refresh-token";
 const OFFICIAL_FALLBACK_FILE: &str = "session.dpapi";
 
+/// [2026-10-19] The test server's saved sign-in (auth/test_server.rs), apart from the main server's.
+pub fn test_server_store_names() -> StoreNames {
+    StoreNames {
+        credential_user: format!("{OFFICIAL_CREDENTIAL_USER}:test-server"),
+        fallback_file: "session-test-server.dpapi".to_string(),
+    }
+}
+
 pub const SERVER_CHANGED: &str = "The selected server changed. Please try again.";
 
 impl AuthScope {
@@ -84,6 +92,10 @@ impl AuthScope {
 
     pub fn store_names(&self) -> StoreNames {
         match self {
+            // [2026-10-19] The test server's sign-in is saved apart from the main server's (auth/test_server.rs).
+            AuthScope::Official if crate::auth::test_server::is_active() => {
+                test_server_store_names()
+            }
             AuthScope::Official => StoreNames {
                 credential_user: OFFICIAL_CREDENTIAL_USER.to_string(),
                 fallback_file: OFFICIAL_FALLBACK_FILE.to_string(),

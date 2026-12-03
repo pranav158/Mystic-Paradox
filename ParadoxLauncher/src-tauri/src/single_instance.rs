@@ -32,6 +32,8 @@ const PLUGIN_WINDOW_NAME: &str = "dev.mysticfox.launcher-siw";
 const PLUGIN_COPYDATA_TAG: usize = 1542;
 /// How long to look for the running launcher's window: it may still be starting, or (an update) just closing.
 const FIND_WINDOW_WAIT: Duration = Duration::from_secs(6);
+/// [2026-10-19] How long a restarted launcher waits for the one that restarted it to exit.
+const RELAUNCH_WAIT: Duration = Duration::from_secs(15);
 /// How long the running launcher has to take the message; a hung one fails it.
 const SEND_TIMEOUT_MS: u32 = 5_000;
 
@@ -50,6 +52,18 @@ unsafe impl Sync for InstanceGuard {}
 /// "already running" message, and ends the process.
 pub fn ensure_single_instance() -> InstanceGuard {
     let started = Instant::now();
+    // [2026-10-19] A restart the launcher asked for itself (auth/test_server.rs): wait for the old process to exit and take its
+    // place, never hand this start to it (it is closing).
+    if std::env::args().any(|arg| arg == crate::auth::test_server::RELAUNCH_ARG) {
+        while started.elapsed() < RELAUNCH_WAIT {
+            if let Some(guard) = take_instance() {
+                return guard;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        already_running_message();
+        std::process::exit(0);
+    }
     loop {
         if let Some(guard) = take_instance() {
             return guard;

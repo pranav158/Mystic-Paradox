@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth;
+pub mod game_files;
 pub mod install;
 pub mod launch;
 pub mod logs;

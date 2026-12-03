@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 use tauri::AppHandle;
 
 use crate::commands::auth::{current_access_token, fetch_policy_cached, invalidate_access_token};
+use crate::install::download;
+use crate::install::os_errors::explain;
 use crate::install::verify;
 use crate::launch::process;
 use crate::servers::{self, ServerTarget};
@@ -62,6 +64,11 @@ pub(crate) const TARGET_CHANGELIST: u32 = 647472;
 fn runtime_endpoint() -> &'static str {
     static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ENDPOINT.get_or_init(|| match option_env!("MYSTICPARADOX_RUNTIME_ENDPOINT") {
+        // [2026-10-19] The test server serves the same signed feed; its runtime route checks its own sessions.
+        Some(_) if crate::auth::test_server::is_active() => format!(
+            "{}/launcher/v1/runtime",
+            super::auth::api_base_url().trim_end_matches('/')
+        ),
         Some(endpoint) => endpoint.to_string(),
         None => format!(
             "{}/launcher/v1/runtime",
@@ -103,6 +110,10 @@ fn is_approved_runtime_url_for(endpoint: &str, candidate: &str) -> bool {
 fn is_approved_runtime_url(candidate: &str) -> bool {
     is_approved_runtime_url_for(runtime_endpoint(), candidate)
 }
+/// [2026-11-01] Runtime and extra-file downloads: time to connect, and the longest wait for the next bytes.
+const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const DOWNLOAD_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const MAX_RUNTIME_BYTES: usize = 200 * 1024 * 1024;
 pub(crate) const RUNTIME_DLL_NAME: &str = "MysticParadox.dll";
 
@@ -137,6 +148,9 @@ pub fn start_runtime_prefetch(app: AppHandle) {
         if let Err(error) = install_runtime_update(app, channel).await {
             eprintln!("[runtime prefetch] deferred until Play: {error}");
         }
+        // [2026-10-19] The co-op switch reads the installed co-op files: read it again with what is installed now.
+        #[cfg(mystic_p2p)]
+        crate::p2p::recheck_switch_soon();
     });
 }
 
@@ -215,7 +229,7 @@ fn installed_runtime_state(
 
     for extra in &manifest.extra_files {
         if !is_safe_extra_name(&extra.name) {
-            return Err(format!("Rejected unsafe extra file name: {}", extra.name));
+            return Err("The update lists an unsafe file name.".to_string());
         }
         let path = directory.join(&extra.name);
         let current = path
@@ -245,6 +259,15 @@ fn manifest_url(channel: &str) -> Result<String, String> {
         "{}/{channel}/windows-x86_64",
         runtime_endpoint().trim_end_matches('/')
     ))
+}
+
+/// [2026-10-29] A refused runtime manifest read: every refusal read as an outage before, also the channel the account no longer has.
+fn manifest_refusal(status: u16) -> &'static str {
+    match status {
+        403 | 409 => "Your account's update channel changed. Restart the launcher, then try again.",
+        429 => "Too many update checks in a short time. Wait a minute, then try again.",
+        _ => "The update server is temporarily unavailable. Try again later.",
+    }
 }
 
 enum ManifestFetch {
@@ -279,7 +302,7 @@ async fn fetch_manifest(channel: &str, token: Option<&str>) -> Result<ManifestFe
     if !response.status().is_success() {
         let status = response.status();
         eprintln!("[runtime update] server returned {status} for {url}");
-        return Err("The update server is temporarily unavailable. Try again later.".to_string());
+        return Err(manifest_refusal(status.as_u16()).to_string());
     }
     response
         .json()
@@ -429,6 +452,26 @@ pub async fn install_runtime_update(
     install_runtime_update_for(app, channel, target).await
 }
 
+/// [2026-10-28] The refusal code of a runtime update that waits only for this PC's realm: its servers use the runtime and no game
+/// client runs. Home then offers Restart realm (stop the realm, update, start it again, play) instead of an error.
+pub const REALM_RUNTIME_RESTART: &str = "REALM_RUNTIME_RESTART";
+
+/// Why the runtime cannot be replaced now: this PC's realm (the code above), or a game or server process from the folder.
+fn runtime_in_use_refusal() -> String {
+    #[cfg(mystic_p2p)]
+    let hosting = crate::p2p::hosting_active();
+    #[cfg(not(mystic_p2p))]
+    let hosting = false;
+    if hosting && matches!(process::is_game_running(), Ok(false)) {
+        format!(
+            "{REALM_RUNTIME_RESTART}: Your realm is running on this PC and uses the current runtime. Restart your realm to update \
+             the runtime, then play."
+        )
+    } else {
+        "Close Dauntless and its dedicated server before updating the runtime.".to_string()
+    }
+}
+
 /// The signed runtime install for one resolved server (Play passes the target it resolved at its start, so the
 /// folder updated is the folder launched even if the selection changes meanwhile).
 pub(crate) async fn install_runtime_update_for(
@@ -467,15 +510,24 @@ pub(crate) async fn install_runtime_update_for(
     // A real replacement is still unsafe while either client or dedicated-server processes have
     // DLLs mapped from this installation, so retain the process fence for every mutating path.
     if process::is_dauntless_process_running()? {
-        return Err(
-            "Close Dauntless and its dedicated server before updating the runtime.".to_string(),
-        );
+        download::log(&format!(
+            "runtime {} ({channel}) waits: the game or a server runs from the game folder",
+            manifest.version
+        ));
+        return Err(runtime_in_use_refusal());
     }
+    download::log(&format!(
+        "runtime {} ({channel}): updating the game folder's files",
+        manifest.version
+    ));
 
     // Install extra files first — they must be fetched even when the main DLL is current.
     // Each install_extra_file already skips when the target file matches the published hash.
     for extra in &manifest.extra_files {
-        install_extra_file(&directory, extra, token.as_deref()).await?;
+        if let Err(error) = install_extra_file(&app, &directory, extra, token.as_deref()).await {
+            download::log(&format!("{}: not installed: {error}", extra.name));
+            return Err(error);
+        }
     }
 
     // If the main DLL is already current and all extras are installed, we are done.
@@ -493,51 +545,56 @@ pub(crate) async fn install_runtime_update_for(
     if !is_approved_runtime_url(&manifest.url) {
         return Err("Runtime update URL is not an approved HTTPS endpoint.".to_string());
     }
-    let mut download_request = Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| {
-            eprintln!("[runtime update] download client build failed: {e}");
-            "Couldn't prepare the download. Try again.".to_string()
-        })?
-        .get(manifest.url.clone());
-    if let Some(token) = token.as_deref() {
-        download_request = download_request.bearer_auth(token);
+    // [2026-11-01] Kept on disk while it runs and continued after a stop (install/download.rs).
+    let bytes = download::fetch(
+        Some(&app),
+        &download_client()?,
+        &download::Download {
+            name: RUNTIME_DLL_NAME,
+            url: &manifest.url,
+            token: token.as_deref(),
+            size: manifest.size as u64,
+            sha256: &manifest.sha256,
+        },
+    )
+    .await?;
+    if let Err(error) = verify_manifest(&manifest, &bytes) {
+        download::log(&format!("{RUNTIME_DLL_NAME}: not installed: {error}"));
+        return Err(error);
     }
-    let response = download_request.send().await.map_err(|e| {
-        eprintln!("[runtime update] download failed for {}: {e}", manifest.url);
-        "Runtime download failed. Check your connection.".to_string()
-    })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        eprintln!("[runtime update] download returned {status}");
-        return Err("Runtime download failed. Check your connection.".to_string());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| {
-            eprintln!("[runtime update] read response bytes failed: {e}");
-            "Runtime download failed. Check your connection.".to_string()
-        })?
-        .to_vec();
-    verify_manifest(&manifest, &bytes)?;
 
     let staged = directory.join(format!("{RUNTIME_DLL_NAME}.new"));
     let backup = directory.join(format!("{RUNTIME_DLL_NAME}.bak"));
-    std::fs::write(&staged, &bytes).map_err(|e| format!("Couldn't stage runtime update: {e}"))?;
+    std::fs::write(&staged, &bytes).map_err(|e| {
+        explain(
+            "The runtime update could not be saved in the game folder",
+            &e.to_string(),
+        )
+    })?;
     if current_path.exists() {
         let _ = std::fs::remove_file(&backup);
-        std::fs::rename(&current_path, &backup)
-            .map_err(|e| format!("Couldn't prepare runtime replacement: {e}"))?;
+        std::fs::rename(&current_path, &backup).map_err(|e| {
+            explain(
+                "The runtime file in the game folder could not be replaced",
+                &e.to_string(),
+            )
+        })?;
     }
     if let Err(error) = std::fs::rename(&staged, &current_path) {
         if backup.exists() {
             let _ = std::fs::rename(&backup, &current_path);
         }
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("Couldn't install runtime update: {error}"));
+        return Err(explain(
+            "The runtime file in the game folder could not be replaced",
+            &error.to_string(),
+        ));
     }
+    download::finish(&manifest.sha256);
+    download::log(&format!(
+        "{RUNTIME_DLL_NAME}: runtime {} installed",
+        manifest.version
+    ));
     Ok(RuntimeUpdateStatus {
         available: false,
         version: Some(manifest.version),
@@ -563,12 +620,13 @@ fn is_safe_extra_name(name: &str) -> bool {
 }
 
 async fn install_extra_file(
+    app: &AppHandle,
     directory: &std::path::Path,
     extra: &ExtraFile,
     token: Option<&str>,
 ) -> Result<(), String> {
     if !is_safe_extra_name(&extra.name) {
-        return Err(format!("Rejected unsafe extra file name: {}", extra.name));
+        return Err("The update lists an unsafe file name.".to_string());
     }
     if !is_approved_runtime_url(&extra.url) {
         return Err("Extra file URL is not an approved HTTPS endpoint.".to_string());
@@ -582,39 +640,25 @@ async fn install_extra_file(
             }
         }
     }
-    let mut extra_request = Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| {
-            eprintln!("[runtime update] extra download client build failed: {e}");
-            "Couldn't prepare the download. Try again.".to_string()
-        })?
-        .get(&extra.url);
-    if let Some(token) = token {
-        extra_request = extra_request.bearer_auth(token);
+    if extra.size > MAX_RUNTIME_BYTES {
+        return Err("A game update file has the wrong size.".to_string());
     }
-    let response = extra_request.send().await.map_err(|e| {
-        eprintln!("[runtime update] download of {} failed: {e}", extra.name);
-        "Runtime download failed. Check your connection.".to_string()
-    })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        eprintln!(
-            "[runtime update] download of {} returned {status}",
-            extra.name
-        );
-        return Err("Runtime download failed. Check your connection.".to_string());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| {
-            eprintln!("[runtime update] read of {} failed: {e}", extra.name);
-            "Runtime download failed. Check your connection.".to_string()
-        })?
-        .to_vec();
+    // [2026-11-01] Kept on disk while it runs and continued after a stop, with progress (install/download.rs): the 66 MB quest
+    // pak took ~35 min on a ~50 KB/s link and was lost each time the player closed the launcher.
+    let bytes = download::fetch(
+        Some(app),
+        &download_client()?,
+        &download::Download {
+            name: &extra.name,
+            url: &extra.url,
+            token,
+            size: extra.size as u64,
+            sha256: &extra.sha256,
+        },
+    )
+    .await?;
     if bytes.len() != extra.size || bytes.len() > MAX_RUNTIME_BYTES {
-        return Err(format!("Extra file {} size mismatch.", extra.name));
+        return Err("A game update file has the wrong size.".to_string());
     }
     let digest = Sha256::digest(&bytes);
     let actual_hash = digest
@@ -622,10 +666,7 @@ async fn install_extra_file(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     if !actual_hash.eq_ignore_ascii_case(&extra.sha256) {
-        return Err(format!(
-            "Extra file {} hash verification failed.",
-            extra.name
-        ));
+        return Err("A game update file's hash verification failed.".to_string());
     }
     let public_bytes = BASE64
         .decode(runtime_update_public_key_b64())
@@ -637,28 +678,55 @@ async fn install_extra_file(
         .map_err(|_| "Runtime update public key is invalid.".to_string())?;
     let signature_bytes = BASE64
         .decode(&extra.signature)
-        .map_err(|_| format!("Extra file {} signature is invalid.", extra.name))?;
+        .map_err(|_| "A game update file's signature is invalid.".to_string())?;
     let signature = Signature::from_slice(&signature_bytes)
-        .map_err(|_| format!("Extra file {} signature is invalid.", extra.name))?;
+        .map_err(|_| "A game update file's signature is invalid.".to_string())?;
     key.verify(&bytes, &signature)
-        .map_err(|_| format!("Extra file {} signature verification failed.", extra.name))?;
+        .map_err(|_| "A game update file failed its signature verification.".to_string())?;
 
     let staged = directory.join(format!("{}.new", extra.name));
     let backup = directory.join(format!("{}.bak", extra.name));
-    std::fs::write(&staged, &bytes).map_err(|e| format!("Couldn't stage {}: {e}", extra.name))?;
+    std::fs::write(&staged, &bytes).map_err(|e| {
+        explain(
+            "A game update file could not be saved in the game folder",
+            &e.to_string(),
+        )
+    })?;
     if target.exists() {
         let _ = std::fs::remove_file(&backup);
-        std::fs::rename(&target, &backup)
-            .map_err(|e| format!("Couldn't back up {}: {e}", extra.name))?;
+        std::fs::rename(&target, &backup).map_err(|e| {
+            explain(
+                "A game update file in the game folder could not be replaced",
+                &e.to_string(),
+            )
+        })?;
     }
     if let Err(error) = std::fs::rename(&staged, &target) {
         if backup.exists() {
             let _ = std::fs::rename(&backup, &target);
         }
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("Couldn't install {}: {error}", extra.name));
+        return Err(explain(
+            "A game update file in the game folder could not be replaced",
+            &error.to_string(),
+        ));
     }
+    download::finish(&extra.sha256);
+    download::log(&format!("{}: installed", extra.name));
     Ok(())
+}
+
+/// [2026-11-01] Runtime and extra-file downloads: no cap on the whole download (the 66 MB quest pak did not finish in 120 s on slower
+/// links), a connect timeout and a stall timeout instead, so any speed works while data keeps arriving.
+fn download_client() -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_STALL_TIMEOUT)
+        .build()
+        .map_err(|e| {
+            eprintln!("[runtime update] download client build failed: {e}");
+            "Couldn't prepare the download. Try again.".to_string()
+        })
 }
 
 /// [2026-10-15] Why the launcher's own update must wait right now, or None (owner's rule: never restart mid-hunt; hold the

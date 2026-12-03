@@ -8,6 +8,7 @@ import type { LauncherNotices } from "../api/types";
 import { expandNoticeText, viewerLocale, viewerTimeZone } from "../notices/noticeTime";
 import { useBuildBadge } from "../lib/buildKind";
 import { AlertIcon, InfoIcon } from "./icons";
+import { useTestServer } from "../lib/testServer";
 
 /**
  * The clock the `{time}` token is read with. The app passes nothing: it is this PC's clock and zone. The tests pin all
@@ -112,7 +113,9 @@ export function NoticeDock({ page = false }: { page?: boolean }) {
 export function NoticeTags({ className }: { className?: string }) {
   const { tags } = useShownNotices();
   const badge = useBuildBadge();
-  if (tags.length === 0 && !badge) return null;
+  // [2026-10-19] This run talks to the test server (lib/testServer.ts): said on every screen that shows the tags.
+  const { active: testServer, fellBack } = useTestServer();
+  if (tags.length === 0 && !badge && !testServer && !fellBack) return null;
   return (
     <ul className={`notice-tags${className ? ` ${className}` : ""}`} aria-label="Launcher notices">
       {tags.map((tag) => (
@@ -120,6 +123,17 @@ export function NoticeTags({ className }: { className?: string }) {
           <span className={`chip notice-tag ${TAG_TONE[tag.tone] ? TAG_TONE[tag.tone] : "accent"}`}>{tag.text}</span>
         </li>
       ))}
+      {testServer && (
+        <li key="test-server">
+          <span className="chip notice-tag warn" title="This launcher is on the test server. Progress here is not kept.">TEST SERVER</span>
+        </li>
+      )}
+      {/* [2026-10-26] The test server did not answer at startup, so this run is on the live server. */}
+      {fellBack && (
+        <li key="test-server-offline">
+          <span className="chip notice-tag" title="The test server did not answer when the launcher started, so you are on the live server. The next start tries the test server again; Settings can turn it off.">TEST SERVER OFFLINE</span>
+        </li>
+      )}
       {badge && (
         <li key="build-kind">
           <span className={`chip notice-tag build-badge${badge.tone ? ` ${badge.tone}` : ""}`} title={badge.title}>

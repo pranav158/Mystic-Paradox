@@ -7,7 +7,9 @@ use tauri::AppHandle;
 use crate::auth::consent;
 use crate::commands::auth::{api_base_url, forget_server};
 use crate::install::paths;
-use crate::servers::realm_directory::{self, JoinAnswer, RealmInviteView, RealmLookupView};
+use crate::servers::realm_directory::{
+    self, JoinAnswer, ListedRealmView, RealmInviteView, RealmLookupView,
+};
 use crate::servers::{
     self, is_official_backend_address, normalize_backend_url, play_block_reason, FolderSource,
     NewServer, ServerEntry, ServerKind, ServerTarget, OFFICIAL_ID,
@@ -39,6 +41,8 @@ pub struct ServerView {
     pub acknowledged: bool,
     /// "Don't show again" is saved for this server.
     pub warning_remembered: bool,
+    /// [2026-11-02] A Paradox realm's last measured round-trip time from this PC (servers/realm_ping.rs), when it has one.
+    pub last_ping: Option<servers::realm_ping::RealmPing>,
 }
 
 fn view_of(
@@ -46,6 +50,7 @@ fn view_of(
     selected_id: &str,
     acknowledged: bool,
     remembered: bool,
+    last_ping: Option<servers::realm_ping::RealmPing>,
 ) -> ServerView {
     let located = target.exe_path.as_ref().is_some_and(|exe| exe.is_file());
     let kind = target.server.kind;
@@ -68,12 +73,14 @@ fn view_of(
         folder,
         acknowledged: acknowledged || !kind.network_rules().warning_required,
         warning_remembered: remembered && kind.network_rules().warning_required,
+        last_ping,
         entry: target.server,
     }
 }
 
 fn views(app: &AppHandle) -> Vec<ServerView> {
     let (selected, targets) = servers::all_targets(app);
+    let pings = servers::realm_ping::all(app);
     targets
         .into_iter()
         .map(|target| {
@@ -85,7 +92,13 @@ fn views(app: &AppHandle) -> Vec<ServerView> {
             } else {
                 (true, false)
             };
-            view_of(target, &selected, accepted, remembered)
+            let last_ping = target
+                .server
+                .realm_name
+                .as_ref()
+                .filter(|_| target.server.kind == ServerKind::ParadoxRealm)
+                .and_then(|realm| pings.get(realm).cloned());
+            view_of(target, &selected, accepted, remembered, last_ping)
         })
         .collect()
 }
@@ -203,10 +216,48 @@ pub async fn acknowledge_local_server(
     .await
 }
 
+/// [2026-10-19] The fence for choosing another server. A running game refuses it, as before. A realm (or player-hosted
+/// session) this PC hosts refuses it only when the chosen server would run from another game folder or from files our feed
+/// does not manage: the hosted servers run from the folder they started in. A host who started the realm and then chose their
+/// own realm (which plays from the official install) was refused and had to stop the realm, switch and start it again.
+fn fence_select(app: &AppHandle, server_id: &str) -> Result<ChangeFence, String> {
+    let guard = super::launch::try_hold_launch_lock()
+        .ok_or_else(|| "A launch is being prepared. Please wait a moment.".to_string())?;
+    if crate::launch::process::game_process_id().is_some() {
+        return Err("Close Dauntless before changing servers or install folders.".to_string());
+    }
+    if crate::launch::protected_process_running() {
+        let (selected, targets) = servers::all_targets(app);
+        let folder_of = |id: &str| {
+            targets
+                .iter()
+                .find(|target| target.server.id == id && target.uses_official_feed())
+                .and_then(|target| target.exe_path.clone())
+        };
+        let same_folder = match (folder_of(&selected), folder_of(server_id)) {
+            (Some(current), Some(next)) => same_install(&current, &next),
+            _ => false,
+        };
+        if !same_folder {
+            return Err(
+                "Stop hosting your realm before switching to a server that runs from another game folder."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(Some(guard))
+}
+
+/// Two game executables are the same install (Windows paths ignore case).
+fn same_install(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 #[tauri::command]
 pub async fn select_server(app: AppHandle, server_id: String) -> Result<Vec<ServerView>, String> {
     blocking(move || {
-        let _fence = fence_selection()?;
+        let _fence = fence_select(&app, &server_id)?;
         servers::store::update(&app, |list, _| list.select(&server_id))?;
         Ok(views(&app))
     })
@@ -272,6 +323,16 @@ pub async fn realm_lookup(app: AppHandle, server_id: String) -> Result<RealmLook
 #[tauri::command]
 pub async fn realm_invites(app: AppHandle) -> Result<Vec<RealmInviteView>, String> {
     blocking(move || realm_directory::player_invites(&app)).await
+}
+
+/// [2026-10-22] One page of the realms their hosts show in Discover (online first). Read with the official sign-in.
+#[tauri::command]
+pub async fn realm_listed(
+    app: AppHandle,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<ListedRealmView>, String> {
+    blocking(move || realm_directory::listed(&app, offset, limit)).await
 }
 
 /// [2026-10-16] Accepts or declines a realm invite. After an accept the page adds the realm to the list (`add_server`).

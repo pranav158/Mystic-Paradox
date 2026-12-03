@@ -1,13 +1,19 @@
+pub mod connection_check;
 pub mod flags;
+pub mod game_build;
+pub mod game_files;
 pub mod game_settings;
 pub mod guard;
 pub mod guard_checks;
 pub mod guard_loop;
+pub mod hosts_file;
 pub mod log_upload;
 pub mod logs;
 pub mod module_signer;
 pub mod process;
 pub mod supervisor;
+pub mod wine;
+pub mod wine_graphics;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -15,6 +21,38 @@ use tauri::{AppHandle, Manager};
 
 /// The launcher window's label (`tauri.conf.json`).
 pub const MAIN_WINDOW: &str = "main";
+
+/// [2026-10-22] The installed launcher's file name (`tauri.conf.json` mainBinaryName) from 0.1.90, and the name before it. A
+/// distinctive name for antivirus false-positive submissions; `launcher.exe` was generic.
+pub const LAUNCHER_EXE: &str = "Paradox.exe";
+pub const OLD_LAUNCHER_EXE: &str = "launcher.exe";
+
+/// The installer of 0.1.90 and later puts Paradox.exe beside the old launcher.exe and points the shortcuts at it; the old file would
+/// still start the old launcher from a pinned taskbar icon. The running launcher removes it (a file in use stays until the next start).
+pub fn remove_old_launcher_exe() {
+    let Ok(current) = std::env::current_exe() else {
+        return;
+    };
+    let running_old = current.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .eq_ignore_ascii_case(OLD_LAUNCHER_EXE)
+    });
+    let Some(folder) = current.parent() else {
+        return;
+    };
+    let old = folder.join(OLD_LAUNCHER_EXE);
+    if running_old || !old.is_file() {
+        return;
+    }
+    match std::fs::remove_file(&old) {
+        Ok(()) => logs::append_shutdown_log(&format!(
+            "removed the old {OLD_LAUNCHER_EXE} beside {LAUNCHER_EXE}"
+        )),
+        Err(error) => logs::append_shutdown_log(&format!(
+            "the old {OLD_LAUNCHER_EXE} could not be removed yet: {error}"
+        )),
+    }
+}
 /// How many times one launcher process rebuilds a window it lost while a game runs. A window that keeps dying
 /// (an injected overlay can take WebView2 down again) is not rebuilt forever.
 const MAX_WINDOW_REBUILDS: u32 = 5;

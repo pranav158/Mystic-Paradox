@@ -118,13 +118,20 @@
   transition: width var(--t-slow) var(--ease-out), height var(--t-slow) var(--ease-out), transform var(--t-slow) var(--ease-spring);
 }
 
+/* [2026-10-23] The logo is round artwork: it grows a little on hover instead of turning. */
 .brand:hover .brand-mark {
-  transform: rotate(18deg) scale(1.04);
+  transform: scale(1.06);
 }
 
-.brand-mark svg {
+.brand-mark svg,
+.brand-mark .brand-logo {
   width: 100%;
   height: 100%;
+}
+
+/* [2026-10-29] A gold ring around the round logo, a thin dark gap inside it (drawn with shadows: the layout does not change). */
+.brand-mark .brand-logo {
+  box-shadow: 0 0 0 2px #0a121f, 0 0 0 3.5px var(--gold), 0 0 16px rgba(224, 194, 135, 0.3);
 }
 
 .brand-name,
@@ -150,6 +157,13 @@
   font-weight: 600;
   letter-spacing: 0.38em;
   text-transform: uppercase;
+}
+
+/* [2026-10-28] The version in the line's colour and spacing; a lower-case "v" (no capitals for a version number). */
+.brand-version {
+  font-size: 11.5px;
+  letter-spacing: 0.26em;
+  text-transform: none;
 }
 
 .nav {
@@ -183,8 +197,9 @@
   left: -1px;
   width: 3px;
   border-radius: 0 3px 3px 0;
-  background: var(--aether);
-  box-shadow: 0 0 12px var(--aether);
+  /* [2026-10-28] Gold: the marker of the current page; the highlight around it stays blue. */
+  background: var(--gold);
+  box-shadow: 0 0 12px rgba(224, 194, 135, 0.7);
 }
 
 .nav-indicator[data-hidden="true"] {
@@ -247,6 +262,13 @@
   font-weight: 750;
 }
 
+/* [2026-11-08] Unreported crashes on the Sessions item. */
+.nav-badge.bad {
+  background: var(--bad);
+  box-shadow: 0 0 12px rgba(255, 113, 134, 0.45);
+  color: #2a0610;
+}
+
 .shell[data-compact="true"] .nav-badge {
   position: absolute;
   top: 5px;
@@ -261,8 +283,39 @@
 .nav-label,
 .me-copy,
 .services-copy,
-.collapse-label {
+.collapse-label,
+.discord-join-label {
   transition: opacity 220ms var(--ease-out) 200ms;
+}
+
+/* [2026-10-26] Join our Discord, above the account: Discord's colour, the size of the collapse toggle. */
+.discord-join {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid rgba(88, 101, 242, 0.45);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(88, 101, 242, 0.32), rgba(88, 101, 242, 0.14));
+  color: #e3e6ff;
+  font-size: 12.5px;
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color var(--t-fast), border-color var(--t-fast), box-shadow var(--t-med);
+}
+
+.discord-join svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.discord-join:hover {
+  border-color: rgba(88, 101, 242, 0.8);
+  background: linear-gradient(135deg, rgba(88, 101, 242, 0.5), rgba(88, 101, 242, 0.24));
+  box-shadow: 0 8px 22px -12px rgba(88, 101, 242, 0.9);
 }
 
 /* Compact tooltips escape the rail; the sidebar sits above main (z-index 3). */
@@ -325,6 +378,18 @@
 .me[aria-current="page"] {
   border-color: var(--aether-line);
   background: var(--aether-a10);
+}
+
+/* [2026-10-23] The same tile as an image (a Discord picture), and a small one for list rows. */
+.avatar.avatar-image {
+  object-fit: cover;
+}
+
+.avatar.avatar-sm {
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+  font-size: 12px;
 }
 
 .avatar {
@@ -530,6 +595,7 @@
 .shell[data-compact="true"] .services-copy,
 .shell[data-compact="true"] .services .chev,
 .shell[data-compact="true"] .collapse-label,
+.shell[data-compact="true"] .discord-join-label,
 .shell[data-compact="true"] .brand-name,
 .shell[data-compact="true"] .brand-sub {
   /* Collapsing: hide at once, before the rail narrows. */
@@ -541,7 +607,8 @@
 .shell[data-compact="true"] .me-copy,
 .shell[data-compact="true"] .services-copy,
 .shell[data-compact="true"] .services .chev,
-.shell[data-compact="true"] .collapse-label {
+.shell[data-compact="true"] .collapse-label,
+.shell[data-compact="true"] .discord-join-label {
   position: absolute;
   width: 0;
   overflow: hidden;
@@ -550,7 +617,8 @@
 
 .shell[data-compact="true"] .me,
 .shell[data-compact="true"] .services,
-.shell[data-compact="true"] .collapse-toggle {
+.shell[data-compact="true"] .collapse-toggle,
+.shell[data-compact="true"] .discord-join {
   justify-content: center;
   padding-right: 0;
   padding-left: 0;
@@ -572,4 +640,48 @@
 
 .shell:not([data-compact="true"]) [data-tip]::after {
   display: none;
+}
+
+/* [2026-10-28] Short windows (the smallest launcher window at Small is about 706 px tall): a tighter brand and nav, so every item
+   and the services card fit with a seventh nav item (Graphics). The indicator's step is the item height plus the gap. A window
+   shorter still lets the expanded sidebar scroll (its tooltips exist only in the compact rail, which this does not touch). */
+@media (max-height: 800px) {
+  .brand {
+    padding: 6px 0 16px;
+  }
+
+  .brand-mark {
+    width: 50px;
+    height: 50px;
+  }
+
+  .brand-name {
+    margin-top: 10px;
+  }
+
+  .nav {
+    gap: 4px;
+  }
+
+  .nav-item {
+    height: 42px;
+  }
+
+  .nav-indicator {
+    height: 42px;
+    transform: translate3d(0, calc(var(--nav-index, 0) * 46px), 0);
+  }
+
+  .sidebar-foot {
+    gap: 6px;
+  }
+
+  .collapse-toggle {
+    height: 32px;
+  }
+
+  .shell:not([data-compact="true"]) .sidebar {
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
 }

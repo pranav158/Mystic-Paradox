@@ -66,4 +66,8 @@
   --gutter: clamp(22px, 3.4vw, 56px);
   /* [2026-10-16] The content width of every page but Home (.subpage-inner), shared with the notice above it. */
   --page-max: 1060px;
+  /* [2026-10-22] The Realms page, whose Discover list uses the room of a wide window. */
+  --page-max-wide: 1320px;
+  /* [2026-10-22] Home's content column (hero, console, recent sessions) in a wide window. */
+  --home-max: 1680px;
 }

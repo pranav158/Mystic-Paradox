@@ -27,10 +27,10 @@ export function HostRealmTab() {
           <p className="eyebrow">Paradox realm</p>
           <h1 className="page-title">Host realm</h1>
           <p className="page-desc">
-            Run your realm on this PC: Ramsgate, Training and the hunts, for the players you invite. It is available when
-            the official server or a Paradox realm is selected on the Realms page.
+            Run your realm on this PC: Ramsgate, Training and the hunts, for the players you invite.
           </p>
         </header>
+
 
         {OPTIONAL_PANELS.map((Panel, index) => <Panel key={index} style={at(1 + index)} />)}
       </div>

@@ -14,7 +14,7 @@ import { DashboardShell } from "./screens/DashboardShell";
 import { Button } from "./components/Button";
 import { TitleBar } from "./components/TitleBar";
 import { AuthCard, AuthLayout } from "./components/AuthLayout";
-import { AetherMark } from "./components/AetherMark";
+import { BrandLogo } from "./components/BrandLogo";
 import { SparkIcon } from "./components/icons";
 import { checkLauncherUpdate, installLauncherUpdate, launcherUpdateHoldReason, type LauncherUpdate } from "./api/updates";
 import { startPublicBuildCheckAtStartup } from "./components/PublicBuildCheck";
@@ -92,7 +92,7 @@ function UpdateToast({ update }: { update: LauncherUpdate }) {
 function StatusScreen({ title, children, busy = false }: { title: string; children?: ReactNode; busy?: boolean }) {
   return (
     <AuthLayout>
-      <AuthCard title={title} className="status-card" icon={<div className="status-mark"><AetherMark title={null} /></div>}>
+      <AuthCard title={title} className="status-card" icon={<div className="status-mark"><BrandLogo /></div>}>
         {children}
         {busy && <div className="loader-bar" role="progressbar" aria-label={title} />}
       </AuthCard>
@@ -128,7 +128,7 @@ function ServerConsentScreen() {
 }
 
 function AppShell() {
-  const { status, account, authError, retrySavedSession, forgetSavedSession, backToSignIn } = useAuth();
+  const { status, account, authError, retrySavedSession, forgetSavedSession, backToSignIn, cancelDiscord } = useAuth();
   // [2026-10-14] Terms of Use and Privacy Policy: a Mystic Paradox account must accept the current ones before the dashboard.
   const rules = useAccountRules();
   const [showRegister, setShowRegister] = useState(false);
@@ -162,7 +162,8 @@ function AppShell() {
     };
   }, []);
 
-  // [2026-10-15] The GitHub build check runs once at startup, in the background; About shows its cached result.
+  // [2026-10-15] The build check runs once at startup, in the background; About shows its cached result. [2026-10-28] It checks the
+  // files against the server's signed release.
   useEffect(() => {
     startPublicBuildCheckAtStartup();
   }, []);
@@ -182,6 +183,10 @@ function AppShell() {
     screen = (
       <StatusScreen title="Waiting for Discord" busy>
         <p className="auth-sub">Finish signing in in the browser window that just opened.</p>
+        {/* [2026-10-23] A browser window closed without finishing would otherwise leave this screen up. */}
+        <div className="status-actions single">
+          <Button block variant="secondary" onClick={() => cancelDiscord()}>Cancel</Button>
+        </div>
       </StatusScreen>
     );
   } else if (status === "restoreFailed") {

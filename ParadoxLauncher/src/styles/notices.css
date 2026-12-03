@@ -9,7 +9,10 @@
   gap: 8px;
 }
 
+/* [2026-11-05] Each tone's tint is laid over a
+   near-solid dark base, so the text never sits on the art. */
 .notice-banner {
+  --tint: rgba(255, 255, 255, 0.04);
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -17,7 +20,9 @@
   padding: 10px 13px;
   border: 1px solid var(--line-2);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
+  background: linear-gradient(var(--tint), var(--tint)), rgba(10, 19, 32, 0.94);
+  box-shadow: 0 10px 28px -14px rgba(0, 0, 0, 0.85);
+  backdrop-filter: blur(12px);
   color: var(--ink-2);
   font-size: 13px;
   line-height: 1.5;
@@ -38,8 +43,8 @@
 }
 
 .notice-banner.notice-info {
+  --tint: rgba(91, 163, 255, 0.16);
   border-color: var(--aether-line);
-  background: var(--aether-a10);
   color: #d6e8ff;
 }
 
@@ -48,8 +53,8 @@
 }
 
 .notice-banner.notice-warning {
+  --tint: rgba(242, 197, 108, 0.16);
   border-color: var(--warn-line);
-  background: var(--warn-a);
   color: #f8e6b8;
 }
 
@@ -58,8 +63,8 @@
 }
 
 .notice-banner.notice-critical {
+  --tint: rgba(255, 113, 134, 0.16);
   border-color: var(--bad-line);
-  background: var(--bad-a);
   color: #ffd3da;
 }
 
@@ -80,6 +85,13 @@
 /* [2026-10-16] Above a page other than Home, the banner is as wide as the page's content, not the whole window. */
 .notice-dock.is-page .notice-stack {
   max-width: var(--page-max);
+  margin-inline: auto;
+}
+
+/* [2026-10-22] Above Home: as wide as Home's content column. */
+.notice-dock:not(.is-page) .notice-stack {
+  max-width: var(--home-max);
+  margin-inline: auto;
 }
 
 /* In the sign-in card: the banner sits above the header, and the form below it. */

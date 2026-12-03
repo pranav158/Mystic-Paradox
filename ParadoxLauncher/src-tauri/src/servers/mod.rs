@@ -5,6 +5,8 @@ pub mod model;
 pub mod network;
 // [2026-10-14 realms] The joiner's presence loop for a realm game (`realm_presence::start` / `client_exited`).
 pub mod realm_presence;
+// [2026-11-02] The last round-trip time measured to each realm (the co-op transport's pings), for the Realms page.
+pub mod realm_ping;
 // [2026-10-14 realms] The realm directory lookup: a realm's host key, and whether its name changed hands.
 pub mod realm_directory;
 pub mod store;

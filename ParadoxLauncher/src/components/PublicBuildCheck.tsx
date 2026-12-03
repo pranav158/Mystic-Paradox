@@ -6,35 +6,31 @@
  * Additional terms under AGPLv3 Section 7 apply. See ADDITIONAL_TERMS.md.
  */
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { checkPublicBuilds, type PublicBuildCheck as FileCheck, type PublicBuildReport, type PublicBuildStatus } from "../api/tauri";
-import { verifyInstalledRuntime, type RuntimeVerification } from "../api/updates";
-import { usePolicy } from "../policy/PolicyContext";
+import { checkInstalledFiles, type InstalledFileCheck as FileCheck, type InstalledFilesReport, type InstalledFileStatus } from "../api/tauri";
 import { Button } from "./Button";
+import { Modal } from "./Modal";
 import { BuildIcon } from "./icons";
 
-// [2026-10-15] About -> "Check against GitHub": the installed launcher, runtime loader and co-op transport compared with the
-// public repository's release builds by SHA-256 (commands/provenance.rs). The launcher runs it once at startup, in the
-// background (startPublicBuildCheckAtStartup, called by the app shell); the result is kept for this session, and the button
-// runs it again. Nothing is changed on this PC.
+// [2026-10-15] About -> "Check this build". The launcher runs it once at startup, in the background (startPublicBuildCheckAtStartup,
+// called by the app shell); the result is kept for this session, and Check again runs it again. Nothing is changed on this PC.
+// [2026-10-28] About shows a one-line card (the result in a sentence and a chip); the files and Check again are in a popup. The files
+// are verified against the server's signed release for the account's channel and its runtime feed (commands/provenance.rs): each
+// must be the exact file the server lists, and the latest.
 
-const STATUS: Record<PublicBuildStatus, { text: string; tone: string }> = {
-  match: { text: "Matches", tone: "good" },
-  differs: { text: "Differs", tone: "bad" },
-  // [2026-10-16] "Not on GitHub": there is nothing to compare with (a test build, an older release), not a mismatch.
-  notPublished: { text: "Not on GitHub", tone: "warn" },
+const STATUS: Record<InstalledFileStatus, { text: string; tone: string }> = {
+  verified: { text: "Verified", tone: "good" },
+  updateReady: { text: "Update ready", tone: "warn" },
+  differs: { text: "Not verified", tone: "bad" },
+  notListed: { text: "Not in release", tone: "" },
   missing: { text: "Not installed", tone: "" },
-  operatorBuild: { text: "Operator build", tone: "" },
   unavailable: { text: "Not checked", tone: "warn" },
 };
-
-/** The game runtime. It has no public build, so its row shows the signed-release check instead of a hash comparison. */
-const RUNTIME_FILE = "MysticParadox.dll";
 
 // ---- the session's check: one store shared by the startup run and every About page -----------------------------------
 
 interface CheckStore {
   status: "idle" | "checking" | "done" | "failed";
-  report: PublicBuildReport | null;
+  report: InstalledFilesReport | null;
 }
 
 let store: CheckStore = { status: "idle", report: null };
@@ -58,11 +54,11 @@ function current(): CheckStore {
 
 let inFlight: Promise<void> | null = null;
 
-/** Runs the GitHub check now (a second call while one runs joins it). The last report stays until a new one arrives. */
+/** Runs the check now (a second call while one runs joins it). The last report stays until a new one arrives. */
 export function runPublicBuildCheck(): Promise<void> {
   if (inFlight) return inFlight;
   publish({ status: "checking", report: store.report });
-  inFlight = checkPublicBuilds()
+  inFlight = checkInstalledFiles()
     .then((report) => publish({ status: "done", report }))
     .catch(() => publish({ status: "failed", report: store.report }))
     .finally(() => {
@@ -76,37 +72,16 @@ export function startPublicBuildCheckAtStartup(): void {
   if (store.status === "idle") void runPublicBuildCheck();
 }
 
-// ---- the runtime row ------------------------------------------------------------------------------------------------
-
-type RuntimeCheck =
-  | { state: "checking" }
-  | { state: "unknown" }
-  | { state: "done"; result: RuntimeVerification }
-  | { state: "failed"; reason: string };
-
-function RuntimeChip({ runtime }: { runtime: RuntimeCheck }) {
-  if (runtime.state === "checking") return <span className="chip">Checking…</span>;
-  if (runtime.state === "unknown") return <span className="chip">Not checked</span>;
-  if (runtime.state === "done" && runtime.result.verified) return <span className="chip good">Verified</span>;
-  return <span className="chip bad">Not verified</span>;
-}
-
-function runtimeReason(runtime: RuntimeCheck): string | null {
-  if (runtime.state === "unknown") return "Sign in to check the runtime against the signed release.";
-  if (runtime.state === "failed") return runtime.reason;
-  if (runtime.state === "done" && !runtime.result.verified) return runtime.result.reason ?? "The installed runtime is not the signed release.";
-  return null;
-}
+// ---- one file -------------------------------------------------------------------------------------------------------
 
 function short(hash?: string | null): string {
   return hash ? `${hash.slice(0, 12)}…${hash.slice(-6)}` : "—";
 }
 
-function Row({ file, runtime }: { file: FileCheck; runtime: RuntimeCheck }) {
+function Row({ file }: { file: FileCheck }) {
   const status = STATUS[file.status] ?? STATUS.unavailable;
-  const isRuntime = file.name === RUNTIME_FILE;
-  const reason = isRuntime ? runtimeReason(runtime) : null;
-  const showPublished = file.publishedSha256 && file.status !== "match";
+  // The server's hash is shown when it is not the installed one.
+  const showExpected = file.expectedSha256 && file.status !== "verified";
   return (
     <li className="build-check-row" data-status={file.status}>
       <div className="build-check-head">
@@ -114,17 +89,16 @@ function Row({ file, runtime }: { file: FileCheck; runtime: RuntimeCheck }) {
           <span className="build-check-name">{file.label}</span>
           <span className="sub">{file.name}{file.release ? ` · ${file.release}` : ""}</span>
         </div>
-        {isRuntime ? <RuntimeChip runtime={runtime} /> : <span className={`chip ${status.tone}`.trim()}>{status.text}</span>}
+        <span className={`chip ${status.tone}`.trim()}>{status.text}</span>
       </div>
       <p className="section-desc">{file.note}</p>
-      {reason && <p className="build-check-reason" role="status">{reason}</p>}
       <dl className="build-check-hashes">
         <dt>Installed</dt>
         <dd title={file.installedSha256 ?? undefined}><code>{short(file.installedSha256)}</code></dd>
-        {showPublished && (
+        {showExpected && (
           <>
-            <dt>Published</dt>
-            <dd title={file.publishedSha256 ?? undefined}><code>{short(file.publishedSha256)}</code></dd>
+            <dt>Server</dt>
+            <dd title={file.expectedSha256 ?? undefined}><code>{short(file.expectedSha256)}</code></dd>
           </>
         )}
       </dl>
@@ -132,43 +106,55 @@ function Row({ file, runtime }: { file: FileCheck; runtime: RuntimeCheck }) {
   );
 }
 
+/** The result in a sentence and a chip, for the card. Files the channel's release does not include are not counted. */
+function summarize(status: CheckStore["status"], report: InstalledFilesReport | null): { text: string; chip: string; tone: string } {
+  if (!report) {
+    if (status === "checking") return { text: "Checking this launcher and its files with the server…", chip: "Checking…", tone: "" };
+    if (status === "failed") return { text: "The check could not run.", chip: "Not checked", tone: "warn" };
+    return { text: "Not checked yet.", chip: "Not checked", tone: "" };
+  }
+  const files = report.files.filter((file) => file.status !== "notListed");
+  const count = (wanted: InstalledFileStatus) => files.filter((file) => file.status === wanted).length;
+  const total = files.length;
+  const verified = count("verified");
+  const differs = count("differs");
+  const updates = count("updateReady");
+  const plural = (n: number) => `${n} file${n === 1 ? "" : "s"}`;
+  if (differs > 0) {
+    return { text: `${differs} of ${total} files ${differs === 1 ? "is" : "are"} not what the server lists.`, chip: "Not verified", tone: "bad" };
+  }
+  if (updates > 0) {
+    return { text: `An update is ready for ${plural(updates)}: Play installs ${updates === 1 ? "it" : "them"}.`, chip: "Update ready", tone: "warn" };
+  }
+  if (total > 0 && verified === total) {
+    return { text: `Verified by the server: all ${total} files are correct and up to date.`, chip: "Verified", tone: "good" };
+  }
+  if (count("unavailable") === total) {
+    return { text: "The server's release could not be read: sign in, or check your connection.", chip: "Not checked", tone: "warn" };
+  }
+  return { text: `${verified} of ${total} files verified by the server.`, chip: "Partly checked", tone: "warn" };
+}
+
 export function PublicBuildCheck() {
   const { status, report } = useSyncExternalStore(subscribe, current);
-  // [2026-10-15] The runtime is checked against the signed manifest of this account's channel.
-  const { policy } = usePolicy();
-  const channel = policy?.channel ?? null;
-  const [round, setRound] = useState(0);
-  const [runtime, setRuntime] = useState<RuntimeCheck>({ state: "checking" });
-
-  useEffect(() => {
-    if (!channel) {
-      setRuntime({ state: "unknown" });
-      return;
-    }
-    let cancelled = false;
-    setRuntime({ state: "checking" });
-    verifyInstalledRuntime(channel)
-      .then((result) => {
-        if (!cancelled) setRuntime({ state: "done", result });
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setRuntime({
-            state: "failed",
-            reason: typeof error === "string" && error.trim() ? error : "The runtime could not be checked. Try again.",
-          });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [channel, round]);
-
-  const launcherPath = report?.files.find((file) => file.name === "launcher.exe")?.path;
+  const [open, setOpen] = useState(false);
   const busy = status === "checking";
+  const summary = summarize(status, report);
+
+  // [2026-10-28] The startup run can come before sign-in, when the server's release cannot be read yet: About checks again then.
+  useEffect(() => {
+    const last = current();
+    if (last.status !== "checking" && last.report?.files.some((file) => file.status === "unavailable")) void runPublicBuildCheck();
+  }, []);
+
+  function openResults() {
+    setOpen(true);
+    // Nothing to show yet (the startup check did not run or failed): the popup checks as it opens.
+    if (!report && !busy) void runPublicBuildCheck();
+  }
 
   // [2026-10-16] The header is the section row every other card uses (icon, title and description, the button on the
-  // right); the results are a second section under it.
+  // right). [2026-10-28] Its description is the result; the details open in a popup.
   return (
     <>
       <div className="section">
@@ -177,41 +163,42 @@ export function PublicBuildCheck() {
             <div className="section-icon"><BuildIcon /></div>
             <div className="min-w-0">
               <h2 className="section-title">Check this build</h2>
-              <p className="section-desc">
-                Compares this launcher, the runtime loader and the co-op transport with the builds GitHub made from the
-                public source. The launcher checks at startup, in the background. Nothing is changed.
-              </p>
+              <p className="section-desc" role="status">{summary.text}</p>
             </div>
           </div>
           <div className="section-actions">
-            <Button
-              variant="secondary"
-              loading={busy}
-              loadingLabel="Checking…"
-              onClick={() => {
-                setRound((count) => count + 1);
-                void runPublicBuildCheck();
-              }}
-            >
-              {report ? "Check again" : "Check against GitHub"}
-            </Button>
+            <span className={`chip ${summary.tone}`.trim()} data-testid="build-check-summary">{summary.chip}</span>
+            <Button variant="secondary" onClick={openResults}>{report ? "View results" : "Check now"}</Button>
           </div>
         </div>
-        {status === "failed" && <p className="feedback bad" role="alert">The check could not run. Try again.</p>}
       </div>
-      {report && !busy && (
-        <div className="section">
-          <ul className="build-check-list" aria-label="Build check results">
-            {report.files.map((file) => (
-              <Row key={file.name} file={file} runtime={runtime} />
-            ))}
-          </ul>
-          <p className="note">
-            A launcher can only vouch for itself. To check without it, run{" "}
-            <code>gh attestation verify &quot;{launcherPath ?? "launcher.exe"}&quot; --repo {report.repository}</code>{" "}
-            (GitHub CLI), which confirms the file was built by the public repository&apos;s release workflow.
+      {open && (
+        <Modal
+          title="Check this build"
+          size="wide"
+          onClose={() => setOpen(false)}
+          footer={(
+            <>
+              <Button variant="ghost" loading={busy} loadingLabel="Checking…" onClick={() => void runPublicBuildCheck()}>
+                Check again
+              </Button>
+              <Button variant="secondary" onClick={() => setOpen(false)}>Close</Button>
+            </>
+          )}
+        >
+          <p>
+            This launcher and the runtime files in your game folder are checked against the server&apos;s signed release
+            {report?.channel ? ` for the ${report.channel} channel` : ""}: each file must be the exact one the server lists, and the
+            latest. It runs when the launcher starts and when you press Check again. Nothing is changed.
           </p>
-        </div>
+          {status === "failed" && <p className="feedback bad" role="alert">The check could not run. Try again.</p>}
+          {busy && !report && <p className="feedback" role="status">Checking…</p>}
+          {report && (
+            <ul className="build-check-list" aria-label="Build check results" data-busy={busy}>
+              {report.files.map((file) => <Row key={file.name} file={file} />)}
+            </ul>
+          )}
+        </Modal>
       )}
     </>
   );

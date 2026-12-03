@@ -241,12 +241,19 @@ fn verify_envelope(
         .map_err(|_| "Guard manifest signature verification failed.".to_string())?;
     let payload: GuardPayload = serde_json::from_slice(&payload_bytes)
         .map_err(|_| "Invalid Guard manifest payload.".to_string())?;
+    // [2026-11-01] A launcher below the file list's minimum has its own reason (it was "does not match this launcher runtime"), so the
+    // Host realm page says to update the launcher (p2p/realm.rs).
+    if !version_at_least(env!("CARGO_PKG_VERSION"), &payload.minimum_launcher_version) {
+        return Err(launcher_out_of_date(
+            env!("CARGO_PKG_VERSION"),
+            &payload.minimum_launcher_version,
+        ));
+    }
     if payload.schema != 1
         || payload.sequence == 0
         || payload.channel != expected_channel
         || payload.platform != "windows-x86_64"
         || payload.target_changelist != TARGET_CHANGELIST
-        || !version_at_least(env!("CARGO_PKG_VERSION"), &payload.minimum_launcher_version)
         || payload.manifest_id.len() != 36
         || payload.artifacts.is_empty()
         || payload.artifacts.len() > 128
@@ -265,6 +272,42 @@ fn verify_envelope(
 /// The integrity-check policy the manifest carries (launch/guard_checks.rs): its bounds and hash format.
 fn integrity_policy_is_valid(payload: &GuardPayload) -> bool {
     crate::launch::guard_checks::policy_is_valid(&payload.executable_memory_policy)
+}
+
+/// [2026-10-20] The signed payload of an envelope in the Guard format (`{schema, keyId, payloadBase64, signature}`), checked against
+/// the Guard keys, for other signed lists (launch/game_files.rs). Only the signature is checked here; the caller checks the payload.
+pub(crate) fn verified_envelope_payload(
+    envelope_json: &[u8],
+    max_payload_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let envelope: GuardEnvelope = serde_json::from_slice(envelope_json)
+        .map_err(|_| "The signed list could not be read.".to_string())?;
+    let key_b64 = match guard_public_key_b64(&envelope.key_id) {
+        Some(key) if envelope.schema == 1 => key,
+        _ => return Err("The signed list names an unknown key.".to_string()),
+    };
+    let payload = BASE64
+        .decode(&envelope.payload_base64)
+        .map_err(|_| "The signed list is not encoded correctly.".to_string())?;
+    if payload.is_empty() || payload.len() > max_payload_bytes {
+        return Err("The signed list is outside its size limit.".to_string());
+    }
+    let public: [u8; 32] = BASE64
+        .decode(key_b64)
+        .map_err(|_| "Invalid public key.".to_string())?
+        .try_into()
+        .map_err(|_| "Invalid public key size.".to_string())?;
+    let signature = Signature::from_slice(
+        &BASE64
+            .decode(&envelope.signature)
+            .map_err(|_| "The signed list's signature is not encoded correctly.".to_string())?,
+    )
+    .map_err(|_| "The signed list's signature has the wrong size.".to_string())?;
+    VerifyingKey::from_bytes(&public)
+        .map_err(|_| "Invalid public key.".to_string())?
+        .verify(&payload, &signature)
+        .map_err(|_| "The signed list's signature does not verify.".to_string())?;
+    Ok(payload)
 }
 
 fn validate_manifest_window(
@@ -291,7 +334,19 @@ fn validate_manifest_window(
     Ok(())
 }
 
-fn version_at_least(current: &str, minimum: &str) -> bool {
+/// [2026-11-01] The start of every "this launcher is too old" sentence (Guard's minimum here, the server's launcher rule in
+/// p2p/realm.rs); the Host realm page shows such a reason as it is.
+pub(crate) const LAUNCHER_OUT_OF_DATE: &str = "This launcher (";
+
+/// [2026-11-01] "This launcher (0.1.99) is out of date: Mystic Paradox now needs launcher 0.1.101 or newer. ..."
+pub(crate) fn launcher_out_of_date(own: &str, required: &str) -> String {
+    format!(
+        "{LAUNCHER_OUT_OF_DATE}{own}) is out of date: Mystic Paradox now needs launcher {required} or newer. Restart the \
+         launcher and choose Update now."
+    )
+}
+
+pub(crate) fn version_at_least(current: &str, minimum: &str) -> bool {
     fn parse(value: &str) -> Option<([u64; 3], Option<Vec<&str>>)> {
         let without_build = value.split_once('+').map(|parts| parts.0).unwrap_or(value);
         let (core, prerelease) = match without_build.split_once('-') {
@@ -406,6 +461,64 @@ fn verify_artifacts(app: &AppHandle, payload: &GuardPayload) -> Result<(), Strin
             continue;
         }
         verify_installed(app, artifact, verify::hash_file_sha256)?;
+        if artifact.size >= GENTLE_RECHECK_MIN_BYTES {
+            note_full_check(artifact_path(app, artifact)?);
+        }
+    }
+    Ok(())
+}
+
+/// [2026-10-26] Every heartbeat used to read every pinned file in full: about 149 MB
+/// every 20 s while playing (the 121 MB game exe, the 23 MB launcher). A pinned file this large is read in full when the Guard
+/// session starts (`verify_artifacts`) and then gently once every `FULL_RECHECK_INTERVAL` (background priority, short pauses,
+/// `verify::hash_file_sha256_gently`); the heartbeats in between check its identity (`verify::hash_file_sha256_cached`: volume,
+/// file id, size and times; a file in use as a running image cannot be written in place, and a replaced one gets a new id, which
+/// reads it in full again). Smaller files are still read in full on every heartbeat.
+const GENTLE_RECHECK_MIN_BYTES: u64 = 8 * 1024 * 1024;
+const FULL_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn full_checks() -> &'static Mutex<HashMap<PathBuf, std::time::Instant>> {
+    static CHECKS: OnceLock<Mutex<HashMap<PathBuf, std::time::Instant>>> = OnceLock::new();
+    CHECKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_full_check(path: PathBuf) {
+    if let Ok(mut checks) = full_checks().lock() {
+        checks.insert(path, std::time::Instant::now());
+    }
+}
+
+fn full_check_due(path: &Path) -> bool {
+    full_checks()
+        .lock()
+        .map(|checks| {
+            checks
+                .get(path)
+                .is_none_or(|at| at.elapsed() >= FULL_RECHECK_INTERVAL)
+        })
+        .unwrap_or(true)
+}
+
+fn verify_artifacts_on_heartbeat(app: &AppHandle, payload: &GuardPayload) -> Result<(), String> {
+    for artifact in &payload.artifacts {
+        if !artifact.required {
+            continue;
+        }
+        if artifact.size < GENTLE_RECHECK_MIN_BYTES {
+            verify_installed(app, artifact, verify::hash_file_sha256)?;
+            continue;
+        }
+        let path = artifact_path(app, artifact)?;
+        let due = full_check_due(&path);
+        let hash: fn(&Path) -> Result<String, String> = if due {
+            verify::hash_file_sha256_gently
+        } else {
+            verify::hash_file_sha256_cached
+        };
+        verify_installed(app, artifact, hash)?;
+        if due {
+            note_full_check(path);
+        }
     }
     Ok(())
 }
@@ -437,21 +550,68 @@ fn verify_installed(
     Ok(())
 }
 
+/// [2026-10-22] Every artifact the current signed Guard manifest of `channel` pins, as (role, sha256 in lower case), and its sequence
+/// (checked as for a Guard session: signature, window, rollback floor). About's build check marks the launcher (since 0.1.79) and the operator's own builds of the loader, the transport and the runtime as verified (commands/provenance.rs).
+pub(crate) fn pinned_artifacts(
+    app: &AppHandle,
+    channel: &str,
+    access_token: &str,
+) -> Result<(Vec<(String, String)>, u64), String> {
+    let payload = fetch_manifest(app, channel, access_token)?;
+    Ok((
+        payload
+            .artifacts
+            .iter()
+            .map(|artifact| (artifact.role.clone(), artifact.sha256.to_ascii_lowercase()))
+            .collect(),
+        payload.sequence,
+    ))
+}
+
 /// How long the co-op switch reuses a verified manifest before fetching it again.
 #[cfg(mystic_p2p)]
 const ROLE_LOOKUP_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The current signed manifest of a channel without a Guard session, reused for a few minutes.
+/// [2026-10-29] A copy at least this old is read again when the installed files do not match it (see installed_artifacts_by_role);
+/// a younger one is trusted, so files that really differ do not cost a fetch on every check.
+#[cfg(mystic_p2p)]
+const MISMATCH_REFETCH_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(mystic_p2p)]
+type ManifestCache = Mutex<HashMap<String, (std::time::Instant, GuardPayload)>>;
+
+#[cfg(mystic_p2p)]
+fn manifest_cache() -> &'static ManifestCache {
+    static CACHE: OnceLock<ManifestCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Fetches the channel's signed manifest now and keeps it for the next few minutes.
+#[cfg(mystic_p2p)]
+fn fetch_and_cache_manifest(
+    app: &AppHandle,
+    channel: &str,
+    access_token: &str,
+) -> Result<GuardPayload, String> {
+    let payload = fetch_manifest(app, channel, access_token)?;
+    if let Ok(mut entries) = manifest_cache().lock() {
+        entries.insert(
+            channel.to_string(),
+            (std::time::Instant::now(), payload.clone()),
+        );
+    }
+    Ok(payload)
+}
+
+/// The current signed manifest of a channel without a Guard session, reused for a few minutes; with the age of the copy (zero when
+/// it was fetched just now).
 #[cfg(mystic_p2p)]
 fn cached_manifest(
     app: &AppHandle,
     channel: &str,
     access_token: &str,
-) -> Result<GuardPayload, String> {
-    type Cache = Mutex<HashMap<String, (std::time::Instant, GuardPayload)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache
+) -> Result<(GuardPayload, std::time::Duration), String> {
+    let cached = manifest_cache()
         .lock()
         .ok()
         .and_then(|entries| entries.get(channel).cloned());
@@ -464,30 +624,28 @@ fn cached_manifest(
             )
             .is_ok()
         {
-            return Ok(payload);
+            return Ok((payload, fetched_at.elapsed()));
         }
     }
-    let payload = fetch_manifest(app, channel, access_token)?;
-    if let Ok(mut entries) = cache.lock() {
-        entries.insert(
-            channel.to_string(),
-            (std::time::Instant::now(), payload.clone()),
-        );
-    }
-    Ok(payload)
+    Ok((
+        fetch_and_cache_manifest(app, channel, access_token)?,
+        std::time::Duration::ZERO,
+    ))
 }
 
-/// The names of the artifacts the current signed Guard manifest of `channel` lists under `roles`, in that order,
-/// each installed next to the game with its signed size and SHA-256. The co-op switch (p2p/mod.rs) reads its
-/// files this way, so their names are feed data rather than code.
+/// Pure: whether files that do not match a manifest copy of this age should be checked against a fresh one first.
 #[cfg(mystic_p2p)]
-pub(crate) fn installed_artifacts_by_role(
+fn refetch_on_mismatch(copy_age: std::time::Duration) -> bool {
+    copy_age >= MISMATCH_REFETCH_AGE
+}
+
+/// The installed files of `roles` against one manifest copy, by name in that order.
+#[cfg(mystic_p2p)]
+fn installed_names(
     app: &AppHandle,
-    channel: &str,
-    access_token: &str,
+    payload: &GuardPayload,
     roles: &[&str],
 ) -> Result<Vec<String>, String> {
-    let payload = cached_manifest(app, channel, access_token)?;
     let mut names = Vec::with_capacity(roles.len());
     for role in roles {
         let mut matching = payload
@@ -506,6 +664,29 @@ pub(crate) fn installed_artifacts_by_role(
     Ok(names)
 }
 
+/// The names of the artifacts the current signed Guard manifest of `channel` lists under `roles`, in that order,
+/// each installed next to the game with its signed size and SHA-256. The co-op switch (p2p/mod.rs) reads its
+/// files this way, so their names are feed data rather than code.
+/// [2026-10-29] Files that do not match a copy fetched earlier are checked once more against a fresh one: a release published (and
+/// installed by the runtime update) since that copy was fetched made the files right and the copy stale, and a realm would not start
+/// until the launcher restarted.
+#[cfg(mystic_p2p)]
+pub(crate) fn installed_artifacts_by_role(
+    app: &AppHandle,
+    channel: &str,
+    access_token: &str,
+    roles: &[&str],
+) -> Result<Vec<String>, String> {
+    let (payload, copy_age) = cached_manifest(app, channel, access_token)?;
+    match installed_names(app, &payload, roles) {
+        Err(_) if refetch_on_mismatch(copy_age) => {
+            let fresh = fetch_and_cache_manifest(app, channel, access_token)?;
+            installed_names(app, &fresh, roles)
+        }
+        result => result,
+    }
+}
+
 /// Whether the current signed Guard manifest of `channel` lists any file under `role` (installed or not). The ICE
 /// transport's manifest has no TRANSPORT_RUNTIME (p2p/mod.rs).
 #[cfg(mystic_p2p)]
@@ -515,7 +696,7 @@ pub(crate) fn manifest_lists_role(
     access_token: &str,
     role: &str,
 ) -> Result<bool, String> {
-    let payload = cached_manifest(app, channel, access_token)?;
+    let (payload, _) = cached_manifest(app, channel, access_token)?;
     Ok(payload
         .artifacts
         .iter()
@@ -562,9 +743,20 @@ fn integrity_signals(
     payload: &GuardPayload,
     game_dir: &Path,
     modules: &[LoadedModule],
+    measure_memory: bool,
 ) -> IntegritySignals {
-    // SAFETY: collect_signals passes its open process handle and that process's module snapshot.
-    unsafe { crate::launch::guard_checks::collect(process, process_id, payload, game_dir, modules) }
+    // SAFETY: collect_signals passes its open process handle (with memory read access when measure_memory) and that
+    // process's module snapshot.
+    unsafe {
+        crate::launch::guard_checks::collect(
+            process,
+            process_id,
+            payload,
+            game_dir,
+            modules,
+            measure_memory,
+        )
+    }
 }
 
 fn collect_signals(
@@ -572,8 +764,15 @@ fn collect_signals(
     payload: &GuardPayload,
     game_dir: &Path,
 ) -> Result<GuardSignals, String> {
+    // [2026-10-26] Read access to the game's memory only on the heartbeats that measure it (guard_checks::MEMORY_MEASURE_INTERVAL).
+    let measure_memory = crate::launch::guard_checks::memory_measurement_due(process_id);
+    let access = if measure_memory {
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    } else {
+        PROCESS_QUERY_INFORMATION
+    };
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, process_id);
+        let process = OpenProcess(access, 0, process_id);
         if process.is_null() {
             return Err("Guard could not open the Dauntless process.".to_string());
         }
@@ -607,7 +806,14 @@ fn collect_signals(
             ok = Module32NextW(snapshot, &mut module);
         }
         CloseHandle(snapshot);
-        let integrity = integrity_signals(process, process_id, payload, game_dir, &modules);
+        let integrity = integrity_signals(
+            process,
+            process_id,
+            payload,
+            game_dir,
+            &modules,
+            measure_memory,
+        );
         CloseHandle(process);
         let mut entries: Vec<String> = modules
             .iter()
@@ -788,7 +994,8 @@ pub fn heartbeat(
     }
     // Artifact binding is checked again on every renewal. A clean first heartbeat must not
     // authorize a runtime that is replaced or modified while the hunt is active.
-    if let Err(error) = verify_artifacts(app, &payload) {
+    // [2026-10-26] The large files by identity between their gentle full re-checks (verify_artifacts_on_heartbeat).
+    if let Err(error) = verify_artifacts_on_heartbeat(app, &payload) {
         remove_role(role);
         return Err(error);
     }
@@ -808,15 +1015,7 @@ pub fn heartbeat(
     };
     // Bookkeeping only: read the identity and sign the next sequence under one short lock, then let
     // the map go before the POST. The gate above means no other heartbeat can interleave.
-    let (
-        sequence,
-        observed_at,
-        signature,
-        previous_sequence,
-        guard_session_id,
-        manifest_id,
-        manifest_sequence,
-    ) = {
+    let (sequence, observed_at, signature, previous_sequence, guard_session_id) = {
         let mut guard = active()
             .lock()
             .map_err(|_| "Launcher Guard state is unavailable.".to_string())?;
@@ -881,42 +1080,35 @@ pub fn heartbeat(
             signature,
             state.sequence,
             state.guard_session_id.clone(),
-            state.payload.manifest_id.clone(),
-            state.payload.sequence,
         )
     };
-    let signal_summary = format!(
-        "pid={} modules={} unexpected={} private_exec_bytes={} writable_exec_bytes={} protected_page_mismatches={} debugger_present={}",
-        signals.game_process_id, signals.module_count, signals.unexpected_module_count,
-        signals.private_executable_bytes, signals.writable_executable_bytes,
-        signals.protected_page_mismatch_count, signals.debugger_present
-    );
+    // [2026-11-03] The session log is the player's own file and part of a log upload: it says whether a heartbeat went through,
+    // never what Guard measured or concluded (the signals, the verdict, the risk score, the manifest, the server's reason).
     // The POST now runs with the Guard map released. No running Guard session is altered while it
     // is in flight; the snapshot is re-validated below before its verdict is committed.
     let response = http_client()?.post(format!("{}/launcher/v1/guard/heartbeat", api_base_url()))
         .bearer_auth(access_token).json(&serde_json::json!({ "role": role, "guardSessionId": guard_session_id,
             "sequence": sequence, "observedAt": observed_at, "signals": signals, "signature": signature }))
-        .send().map_err(|error| {
-            let reason = format!("Guard heartbeat transport failed: {error}");
+        .send().map_err(|_| {
             crate::launch::process::append_active_session_log(&format!(
-                "guard heartbeat failed role={role} sequence={sequence} manifest_id={manifest_id} manifest_sequence={manifest_sequence} reason={reason}; {signal_summary}"
+                "guard heartbeat not sent role={role} sequence={sequence} (network)"
             ));
             "Couldn't publish Launcher Guard heartbeat.".to_string()
         })?;
     if !response.status().is_success() {
-        let status = response.status();
-        let reason = safe_api_error(response, "Launcher Guard heartbeat was rejected.");
+        let status = response.status().as_u16();
+        drop(response);
         crate::launch::process::append_active_session_log(&format!(
-            "guard heartbeat rejected role={role} session_id={guard_session_id} sequence={sequence} manifest_id={manifest_id} manifest_sequence={manifest_sequence} http_status={} reason={reason}; {signal_summary}",
-            status.as_u16()
+            "guard heartbeat refused role={role} sequence={sequence} http_status={status}"
         ));
         remove_role(role);
-        return Err(reason);
+        return Err(format!(
+            "Launcher Guard heartbeat was refused (HTTP {status})."
+        ));
     }
-    let verdict = response.json::<HeartbeatResponse>().map_err(|error| {
-        let reason = format!("Guard verdict response was malformed: {error}");
+    let verdict = response.json::<HeartbeatResponse>().map_err(|_| {
         crate::launch::process::append_active_session_log(&format!(
-            "guard verdict parse failed role={role} session_id={guard_session_id} sequence={sequence} manifest_id={manifest_id} manifest_sequence={manifest_sequence} reason={reason}; {signal_summary}"
+            "guard heartbeat answer unreadable role={role} sequence={sequence}"
         ));
         "The Launcher Guard verdict was malformed.".to_string()
     })?;
@@ -942,10 +1134,6 @@ pub fn heartbeat(
         state.risk_score = verdict.risk_score;
         state.healthy = verdict.status == "HEALTHY";
     }
-    crate::launch::process::append_active_session_log(&format!(
-        "guard heartbeat verdict role={role} session_id={guard_session_id} sequence={sequence} manifest_id={manifest_id} manifest_sequence={manifest_sequence} status={} risk_score={}; {signal_summary}",
-        verdict.status, verdict.risk_score
-    ));
     Ok((
         guard_session_id,
         sequence,
@@ -969,6 +1157,20 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [2026-10-29] Files that do not match a manifest copy fetched a while ago are checked against a fresh copy (a release was
+    // published since); a copy fetched a moment ago is trusted.
+    #[cfg(mystic_p2p)]
+    #[test]
+    fn files_that_do_not_match_an_older_manifest_copy_are_checked_against_a_fresh_one() {
+        assert!(
+            !refetch_on_mismatch(std::time::Duration::ZERO),
+            "a copy fetched just now"
+        );
+        assert!(!refetch_on_mismatch(std::time::Duration::from_secs(9)));
+        assert!(refetch_on_mismatch(std::time::Duration::from_secs(10)));
+        assert!(refetch_on_mismatch(std::time::Duration::from_secs(299)));
+    }
 
     // [2026-10-17] One floor per channel: dev at 91 no longer refuses stable 90, and an old shared file starts each channel at 0.
     #[test]

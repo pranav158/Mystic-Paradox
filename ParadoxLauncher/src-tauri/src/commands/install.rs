@@ -32,6 +32,9 @@ pub struct InstallStatus {
     pub play_blocked_reason: Option<String>,
     /// False when the realm's own files are used and the launcher neither checks nor updates them.
     pub runtime_managed: bool,
+    /// [2026-10-28] Which Dauntless the located folder holds (launch/game_build.rs, from the folder alone): Home names it, so a
+    /// later release (2.1.1) shows as such before Play.
+    pub game_build: Option<crate::launch::game_build::GameBuild>,
 }
 
 fn status_for(
@@ -56,6 +59,7 @@ fn status_for(
         play_blocked_reason: play_block_reason(target.server.kind, warning_accepted)
             .map(str::to_string),
         runtime_managed: target.uses_official_feed(),
+        game_build: None,
     }
 }
 
@@ -64,6 +68,31 @@ fn not_located(target: &ServerTarget, warning_accepted: bool) -> InstallStatus {
 }
 
 fn build_status(
+    target: &ServerTarget,
+    warning_accepted: bool,
+    exe_path: &std::path::Path,
+) -> InstallStatus {
+    let mut status = located_status(target, warning_accepted, exe_path);
+    status.game_build = crate::launch::game_files::install_root(exe_path)
+        .ok()
+        .map(|root| crate::launch::game_build::check(&root, None, false));
+    // [2026-10-28] A folder of another release (2.1.1 and the like) cannot play here whatever else it holds: an installation error,
+    // so Home asks for another folder instead of offering Play or a runtime repair. A local server's folder is not judged (its files
+    // are that server's own).
+    if target.uses_official_feed() {
+        if let Some(build) = status
+            .game_build
+            .as_ref()
+            .filter(|build| build.verdict == crate::launch::game_build::BuildVerdict::OtherVersion)
+        {
+            status.error = Some(build.summary.clone());
+            status.runtime_repair_required = false;
+        }
+    }
+    status
+}
+
+fn located_status(
     target: &ServerTarget,
     warning_accepted: bool,
     exe_path: &std::path::Path,
@@ -94,9 +123,17 @@ fn build_status(
     }
 
     // Display only: Play re-hashes every protected file in full before requesting a ticket.
+    // [2026-10-29] An unreadable game program says why (the system's own sentence reached the page).
     match verify::hash_file_sha256_cached(exe_path) {
         Ok(hash) => located(Some(hash), false, None),
-        Err(e) => located(None, false, Some(e)),
+        Err(e) => located(
+            None,
+            false,
+            Some(crate::install::os_errors::explain(
+                "The game program could not be read",
+                &e,
+            )),
+        ),
     }
 }
 

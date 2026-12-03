@@ -3,7 +3,10 @@ import { useAuth, describeAuthError } from "../auth/AuthContext";
 import { RevealToggle, TextField } from "../components/TextField";
 import { Button } from "../components/Button";
 import { Banner } from "../components/Banner";
+import { useTestServer } from "../lib/testServer";
+import { setTestServer } from "../api/tauri";
 import { AuthCard, AuthLayout } from "../components/AuthLayout";
+import { AuthTabs } from "../components/AuthTabs";
 import { DiscordIcon } from "../components/icons";
 import { LegalLinks, useLegalViewer } from "../components/LegalDocument";
 import { useServer } from "../servers/ServerContext";
@@ -33,6 +36,9 @@ export function LoginScreen({ onCreateAccount }: LoginScreenProps) {
   // remounted — authError from context covers that; local `error` covers
   // synchronous form-submit failures this screen caused directly.
   const displayedError = error ?? authError;
+  // [2026-10-19] On the test server (lib/testServer.ts): its own title, and a way back to the main server.
+  const testServer = useTestServer().active;
+  const [leavingTest, setLeavingTest] = useState(false);
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -80,8 +86,12 @@ export function LoginScreen({ onCreateAccount }: LoginScreenProps) {
   return (
     <AuthLayout>
       <AuthCard
-        title={serverName ? `Sign in to ${serverName}` : "Welcome back, Slayer"}
-        subtitle={serverName
+        // [2026-10-23] Sign in / Create account at the top of the card (the test server makes no new accounts: no switch there).
+        tabs={testServer ? undefined : <AuthTabs tab="signin" onChange={(next) => { if (next === "register") onCreateAccount(); }} />}
+        title={testServer ? "Sign in to the test server" : serverName ? `Sign in to ${serverName}` : "Welcome back, Slayer"}
+        subtitle={testServer
+          ? "Use your Mystic Paradox email and password (or Discord). The owner copies your account to the test server first; progress here is not kept."
+          : serverName
           ? "Use your account on this server. It is not your Mystic Paradox account, and Mystic Paradox never sees it."
           : "Sign in to return to the Shattered Isles."}
       >
@@ -130,10 +140,14 @@ export function LoginScreen({ onCreateAccount }: LoginScreenProps) {
             </>
           )}
 
-          <p className="auth-foot">
-            {serverName ? "New to this server?" : "New to Mystic Paradox?"}
-            <button type="button" className="link" onClick={onCreateAccount}>Create an account</button>
-          </p>
+          {testServer ? (
+            // [2026-10-19] No new accounts on the test server; the way back to the main server (the launcher restarts).
+            <p className="auth-foot">
+              <button type="button" className="link" disabled={leavingTest} onClick={() => { setLeavingTest(true); void setTestServer(false).catch((failure) => { setError(String(failure)); setLeavingTest(false); }); }}>
+                {leavingTest ? "Restarting…" : "Back to the main server"}
+              </button>
+            </p>
+          ) : null}
           {serverName && (
             <p className="auth-foot">
               <button type="button" className="link" onClick={() => void switchToOfficialAccount()}>Use your Mystic Paradox account instead</button>

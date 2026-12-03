@@ -5,7 +5,8 @@ import type { RealmHostCapacity, RealmHostLimits, RealmHostPlace } from "./realm
 
 export const LIMIT_RANGES = {
   maxPlayers: { min: 1, max: 64 },
-  maxServers: { min: 1, max: 8 },
+  // [2026-10-26] At least 3: with 1 or 2 a host could not start a hunt beside the hub (2 in use, 1 spare).
+  maxServers: { min: 3, max: 8 },
   afkSeconds: { min: 0, max: 7200 },
 } as const;
 
@@ -123,4 +124,26 @@ export function memoryTone(freeMiB: number): MeterTone {
 export function fraction(value: number, max: number): number {
   if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return 0;
   return Math.max(0, Math.min(1, value / max));
+}
+
+/** [2026-10-23] How many allowed players one page of the Host realm list shows. */
+export const PEOPLE_PAGE_SIZE = 10;
+
+/**
+ * [2026-10-23] One page of the allowed players: those whose name (or account id) contains the search, case ignored, then the page.
+ * A page past the end shows the last one (the list shrank after a removal).
+ */
+export function pagePeople<T extends { displayName: string | null; accountId: string }>(
+  people: T[],
+  query: string,
+  page: number,
+  size: number = PEOPLE_PAGE_SIZE,
+): { items: T[]; page: number; pages: number; matches: number } {
+  const needle = query.trim().toLowerCase();
+  const matching = needle === ""
+    ? people
+    : people.filter((person) => (person.displayName ?? "").toLowerCase().includes(needle) || person.accountId.toLowerCase().includes(needle));
+  const pages = Math.max(1, Math.ceil(matching.length / size));
+  const current = Math.min(Math.max(0, Math.floor(page)), pages - 1);
+  return { items: matching.slice(current * size, current * size + size), page: current, pages, matches: matching.length };
 }

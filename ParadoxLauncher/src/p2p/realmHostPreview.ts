@@ -45,14 +45,16 @@ let bans: RealmHostBan[] = [
 // [2026-10-15] Who may join, and the players waiting for approval (newest first, as the native side lists them).
 // [2026-10-16] ?hostpolicy=solo|allowlisted|public: the mode "Who can join" starts in (allowlisted by default).
 let joinPolicy: RealmJoinPolicy = params.get("hostpolicy") === "solo" ? "SOLO" : params.get("hostpolicy") === "public" ? "PUBLIC" : "INVITE_ONLY";
+// [2026-10-22] ?hostlisted: the realm starts shown in Discover (it is created unlisted).
+let listed = params.has("hostlisted");
 let requests: RealmJoinRequest[] = [
-  { accountId: "acc-lyra", displayName: "LyraSpark", at: iso(-12) },
+  { accountId: "acc-lyra", displayName: "LyraSpark", avatarUrl: "https://cdn.discordapp.com/embed/avatars/1.png", at: iso(-12) },
   { accountId: "acc-brann", displayName: "BrannOak", at: iso(-95) },
 ];
 
 // [2026-10-16] The allowed players and the unanswered invites (newest first).
 let members: RealmPerson[] = [
-  { accountId: "acc-nova", displayName: "NovaBlade", at: iso(-2 * 24 * 60) },
+  { accountId: "acc-nova", displayName: "NovaBlade", avatarUrl: "https://cdn.discordapp.com/embed/avatars/3.png", at: iso(-2 * 24 * 60) },
   { accountId: "acc-ash", displayName: "AshWarden", at: iso(-6 * 24 * 60) },
 ];
 let invites: RealmPerson[] = [
@@ -60,7 +62,7 @@ let invites: RealmPerson[] = [
 ];
 const KNOWN_USERNAMES = ["LyraSpark", "BrannOak", "MiraVale", "Mysticzzz", "QuietFox"];
 // [2026-10-16] The account's realm: none with ?norealm until it is created (named after the username).
-let realmName: string | null = params.has("norealm") ? null : "ember-hold";
+let realmName: string | null = params.has("norealm") ? null : "tempest";
 
 function status(): RealmHostStatus {
   const up = state === "online" || state === "restarting";
@@ -81,7 +83,9 @@ function status(): RealmHostStatus {
     state,
     notice,
     noticeKind,
-    realm: realmName === null ? null : { name: realmName, serving: state === "online", joinPolicy, joinRequestCount: requests.length },
+    realm: realmName === null ? null : {
+      name: realmName, serving: state === "online", joinPolicy, listed, joinRequestCount: requests.length,
+    },
     noRealm: realmName === null,
     hub,
     training,
@@ -105,7 +109,7 @@ function after(ms: number, next: () => void) {
 function validate(options: RealmHostLimits | undefined): string | null {
   if (!options) return "The realm limits are missing.";
   if (!Number.isInteger(options.maxPlayers) || options.maxPlayers < 1 || options.maxPlayers > 64) return "The player limit must be from 1 to 64.";
-  if (!Number.isInteger(options.maxServers) || options.maxServers < 1 || options.maxServers > 8) return "The server limit must be from 1 to 8.";
+  if (!Number.isInteger(options.maxServers) || options.maxServers < 3 || options.maxServers > 8) return "The server limit must be from 3 to 8.";
   if (options.afkSeconds != null && (!Number.isInteger(options.afkSeconds) || options.afkSeconds < 0 || options.afkSeconds > 7200)) return "The AFK limit must be from 0 to 7200 seconds.";
   return null;
 }
@@ -122,7 +126,7 @@ function say(message: string | null, ms = 250, kind: RealmHostNoticeKind = "info
 
 /** Answers a realm host command, or returns `undefined` for any other command. */
 export default function realmHostPreview(cmd: string, args: unknown): Promise<unknown> | undefined {
-  const payload = (args ?? {}) as { options?: RealmHostLimits; accountId?: string; reason?: string | null; username?: string; joinPolicy?: string };
+  const payload = (args ?? {}) as { options?: RealmHostLimits; accountId?: string; reason?: string | null; username?: string; joinPolicy?: string; listed?: boolean; difficulty?: string };
   switch (cmd) {
     case "realm_host_join_requests":
       return delay({ requests: [...requests], error: null }, 120);
@@ -160,6 +164,11 @@ export default function realmHostPreview(cmd: string, args: unknown): Promise<un
     }
     case "realm_host_people":
       return delay({ members: [...members], invites: [...invites], error: null }, 150);
+    case "realm_host_set_listed":
+      listed = payload.listed === true;
+      return say(listed
+        ? "Your realm is shown in Discover now. Who can join still decides who gets in."
+        : "Your realm is no longer shown in Discover. Players can still join it by your username.", 300);
     case "realm_host_set_join_policy": {
       if (payload.joinPolicy !== "SOLO" && payload.joinPolicy !== "INVITE_ONLY" && payload.joinPolicy !== "PUBLIC") {
         return say("Choose who can join: solo, allowlisted or public.", 250, "error");
@@ -173,6 +182,9 @@ export default function realmHostPreview(cmd: string, args: unknown): Promise<un
     }
     case "realm_host_status":
       return delay(status(), 120);
+    case "realm_host_open_memory_settings":
+    case "realm_host_open_clock_settings":
+      return delay(undefined, 100);
     case "realm_host_create": {
       if (realmName !== null) return say("You already host a realm. Release it before claiming another name.", 250, "error");
       if (payload.joinPolicy !== "SOLO" && payload.joinPolicy !== "INVITE_ONLY" && payload.joinPolicy !== "PUBLIC") {
@@ -207,6 +219,20 @@ export default function realmHostPreview(cmd: string, args: unknown): Promise<un
       state = "stopping";
       after(1_500, () => { state = "stopped"; players = []; startedAt = null; notice = null; noticeKind = "info"; });
       return delay(status(), 300);
+    case "realm_host_restart":
+      if (state === "stopped") return say("The realm is not running, so there is nothing to restart.", 100, "error");
+      // [2026-10-29] Like realm.rs, the command answers once the restart is over (its dialog can be closed meanwhile).
+      state = "stopping";
+      players = [];
+      after(1_500, () => { state = "starting"; startedAt = null; });
+      return new Promise((resolve) => setTimeout(() => {
+        state = "online";
+        startedAt = new Date().toISOString();
+        players = seedPlayers();
+        notice = "The realm restarted.";
+        noticeKind = "info";
+        resolve(status());
+      }, 4_000));
     case "realm_host_kick": {
       members = members.filter((member) => member.accountId !== payload.accountId);
       if (!validAccountId(payload.accountId)) return say("That is not a player id.", 250, "error");
@@ -217,10 +243,13 @@ export default function realmHostPreview(cmd: string, args: unknown): Promise<un
       if (!validAccountId(payload.accountId)) return say("That is not a player id.", 250, "error");
       const reason = payload.reason?.trim() ?? "";
       if (reason.length > 200) return say("The ban reason must be plain text of at most 200 characters.", 250, "error");
-      const target = players.find((player) => player.accountId === payload.accountId);
+      // [2026-10-23] As the backend does: a ban also ends the membership (a ban from the Allowed players list works offline too).
+      const target = players.find((player) => player.accountId === payload.accountId)
+        ?? members.find((member) => member.accountId === payload.accountId);
       players = players.filter((player) => player.accountId !== payload.accountId);
+      members = members.filter((member) => member.accountId !== payload.accountId);
       if (!bans.some((ban) => ban.accountId === payload.accountId)) {
-        bans = [...bans, { accountId: payload.accountId!, displayName: target?.displayName ?? null, reason: reason || null, at: new Date().toISOString() }];
+        bans = [...bans, { accountId: payload.accountId!, displayName: target?.displayName ?? null, avatarUrl: target && "avatarUrl" in target ? target.avatarUrl : undefined, reason: reason || null, at: new Date().toISOString() }];
       }
       return say("The player was banned from the realm.", 300);
     }

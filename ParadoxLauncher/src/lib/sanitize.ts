@@ -14,6 +14,10 @@ const LEAK_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /Couldn't (create|download|check|stage|install|read|prepare|back up) [^:]+:/gi, replacement: "Couldn't update" },
   { pattern: /Runtime (download|update server) returned \d+/gi, replacement: "The update server is unavailable" },
   { pattern: /^\s*(?:error|warning|info)\s*[:\-]\s*/gi, replacement: "" },
+  // [2026-10-28] The realm-restart code (Home acts on it); anywhere else only its sentence is shown.
+  { pattern: /^REALM_RUNTIME_RESTART:\s*/, replacement: "" },
+  // [2026-10-29] An account code ahead of its sentence ("AUTH_ACCESS_LIMITED: ..."): the screens read it from the raw error.
+  { pattern: /^AUTH_[A-Z_]+:\s*/, replacement: "" },
 ];
 
 export function sanitizeError(raw: string | null | undefined): string {

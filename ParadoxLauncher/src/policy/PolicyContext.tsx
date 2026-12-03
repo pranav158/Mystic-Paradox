@@ -20,8 +20,11 @@ export function PolicyProvider({ children }: { children: ReactNode }) {
   const { status, account, serverId } = useAuth();
   const [policy, setPolicy] = useState<LauncherPolicy | null>(null);
   const mountedRef = useRef(true);
-  // The policy belongs to one account on one server: another server's account never sees it.
-  const accountKey = status === "signedIn" && account?.userId ? `${serverId ?? ""}:${account.userId}` : null;
+  // The policy belongs to one account on one server: another server's account never sees it. [2026-10-19] A pending account
+  // has none (the route refuses it); its approval changes the key, so the policy is read the moment the dashboard unlocks.
+  const accountKey = status === "signedIn" && account?.userId && account.approvalStatus !== "pending"
+    ? `${serverId ?? ""}:${account.userId}:${account.approvalStatus}`
+    : null;
   const serverIdRef = useRef(serverId);
   serverIdRef.current = serverId;
   const identityRef = useRef({ key: accountKey, generation: 0 });

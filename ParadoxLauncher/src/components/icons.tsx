@@ -68,6 +68,17 @@ export function ServersIcon(props: IconProps) {
   );
 }
 
+/** Graphics: a monitor. */
+export function GraphicsIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="4" width="18" height="12.5" rx="1.8" />
+      <path d="M9 20h6" />
+      <path d="M12 16.5V20" />
+    </Icon>
+  );
+}
+
 export function AboutIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -347,5 +358,75 @@ export function CloseIcon(props: IconProps) {
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true" {...props}>
       <path d="m4 4 8 8m0-8-8 8" />
     </svg>
+  );
+}
+
+// [2026-10-22] Discover: the search field and a realm's player count.
+export function SearchIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m16 16 4.5 4.5" />
+    </Icon>
+  );
+}
+
+export function PlayersIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="9" cy="8.5" r="3.2" />
+      <path d="M3.5 19.5c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5" />
+      <path d="M15.5 5.6a3 3 0 0 1 0 5.8" />
+      <path d="M17.2 14.8c1.8.6 3 2.2 3.3 4.7" />
+    </Icon>
+  );
+}
+
+// [2026-10-26] The Host realm page's people tiles: join requests waiting, inviting a player, and banned players.
+export function InboxIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M4 13.5 6.2 6.4A2 2 0 0 1 8.1 5h7.8a2 2 0 0 1 1.9 1.4l2.2 7.1" />
+      <path d="M4 13.5V17a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5h-4.5l-1.2 2h-4.6l-1.2-2Z" />
+    </Icon>
+  );
+}
+
+export function UserPlusIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="10" cy="8.2" r="3.6" />
+      <path d="M3.4 19.5c1.1-3.4 3.7-5.1 6.6-5.1 1.3 0 2.5.3 3.5 1" />
+      <path d="M18 13.5v6M15 16.5h6" />
+    </Icon>
+  );
+}
+
+export function BanIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="12" cy="12" r="8" />
+      <path d="m6.4 6.4 11.2 11.2" />
+    </Icon>
+  );
+}
+
+// [2026-10-28] Who can join a realm on the Realms page: open to everyone (globe) or allowlisted (lock).
+export function GlobeIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.5 12h17" />
+      <path d="M12 3.5c2.3 2.4 3.4 5.2 3.4 8.5s-1.1 6.1-3.4 8.5c-2.3-2.4-3.4-5.2-3.4-8.5s1.1-6.1 3.4-8.5Z" />
+    </Icon>
+  );
+}
+
+export function LockIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="5" y="10.5" width="14" height="9.5" rx="2.2" />
+      <path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" />
+    </Icon>
   );
 }

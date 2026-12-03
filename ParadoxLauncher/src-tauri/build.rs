@@ -14,5 +14,15 @@ fn main() {
     if p2p {
         println!("cargo:rustc-cfg=mystic_p2p");
     }
+    // [2026-10-28] Another optional module, compiled in the same way when its folder is present (src/upscaler).
+    println!("cargo:rustc-check-cfg=cfg(mystic_upscaler)");
+    let upscaler = Path::new("src/upscaler/mod.rs").exists();
+    println!(
+        "cargo:rerun-if-changed={}",
+        if upscaler { "src/upscaler" } else { "src" }
+    );
+    if upscaler {
+        println!("cargo:rustc-cfg=mystic_upscaler");
+    }
     tauri_build::build()
 }

@@ -50,7 +50,7 @@ mod ice;
 pub(crate) use host::start_host_bundle;
 use hub::SyncCommand;
 pub(crate) use hub::{
-    set_hub_afk_seconds, HubKind, PeerLive, SessionKind, SessionLive, SharedLive,
+    host_game_present, set_hub_afk_seconds, HubKind, PeerLive, SessionKind, SessionLive, SharedLive,
 };
 use transport::SessionHandle;
 
@@ -72,6 +72,8 @@ const DIRECTOR_SERVER_SWITCHES: [&str; 7] = [
     "-RepDriverEnable",
     "-LogCmds=\"LogPhoenixCharacter VeryVerbose, LogOnline Verbose, LogLoad Off\"",
 ];
+/// [2026-10-22] A hosted server's own save folder (`Archon\SavedHost` instead of `Archon\Saved`), apart from the player's game.
+pub(crate) const HOST_SAVED_DIR_SWITCH: &str = "-saveddirsuffix=Host";
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_READY_MESSAGE: usize = 512;
 const MAX_BRIDGE_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -201,10 +203,29 @@ enum SupervisorCommand {
 pub(super) const GAME_LEFT_IDLE: Duration = Duration::from_secs(6);
 pub(super) const HUNT_JOIN_LEAVE_MAX: Duration = Duration::from_secs(120);
 
+/// [2026-11-01] A join that has not connected to its host is started again (same ticket and files), at most `JOIN_ATTEMPTS` times
+/// in all. A member's join failed once after 60 s with no link while a second, identical one connected in 15 s; the member's game
+/// stops asking for its hunt about 90 s after its search starts, so a failed link must be retried well inside that.
+pub(super) const JOIN_ATTEMPTS: u32 = 3;
+pub(super) const JOIN_ATTEMPT_LIMIT: Duration = Duration::from_secs(30);
+
+/// [2026-11-01] Whether a join attempt that is not ready yet starts over: never once its link connected (the host is answering),
+/// never after the last attempt; a failed attempt does at once, a pending one after `JOIN_ATTEMPT_LIMIT`.
+pub(super) fn join_attempt_restarts(
+    attempt: u32,
+    connected: bool,
+    failed: bool,
+    elapsed: Duration,
+) -> bool {
+    !connected && attempt < JOIN_ATTEMPTS && (failed || elapsed >= JOIN_ATTEMPT_LIMIT)
+}
+
 /// The game's packets into a join (`localRx` of the transport's `UDP_STATS` line), and when that count last grew.
+/// [2026-11-02] Also the round-trip time to the host the transport last reported (`rttMs`), for the Realms page.
 pub(super) struct GameTrafficWatch {
     local_rx: Option<u64>,
     last_change: Instant,
+    rtt_ms: Option<u64>,
 }
 
 impl GameTrafficWatch {
@@ -212,11 +233,15 @@ impl GameTrafficWatch {
         Self {
             local_rx: None,
             last_change: now,
+            rtt_ms: None,
         }
     }
 
     /// One diagnostic line: a `UDP_STATS` line with a larger `localRx` than the last one moves `last_change` to `now`.
     pub(super) fn observe(&mut self, line: &str, now: Instant) {
+        if let Some(rtt) = udp_stats_rtt_ms(line) {
+            self.rtt_ms = Some(rtt);
+        }
         if let Some(rx) = udp_stats_local_rx(line) {
             let grew = match self.local_rx {
                 Some(previous) => rx > previous,
@@ -229,6 +254,11 @@ impl GameTrafficWatch {
         }
     }
 
+    /// [2026-11-02] The round-trip time reported since the last call, once.
+    pub(super) fn take_rtt_ms(&mut self) -> Option<u64> {
+        self.rtt_ms.take()
+    }
+
     /// Restarts the idle clock (when the leave is asked: the game may not have sent anything for a while before).
     pub(super) fn restart(&mut self, now: Instant) {
         self.last_change = now;
@@ -237,6 +267,17 @@ impl GameTrafficWatch {
     pub(super) fn idle(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.last_change)
     }
+}
+
+/// [2026-11-02] `rttMs` of a transport `UDP_STATS` line (a joiner's smoothed round-trip time to its host), or None: a transport
+/// without pings, or a host that does not answer them, writes no `rttMs`.
+pub(super) fn udp_stats_rtt_ms(line: &str) -> Option<u64> {
+    if !line.contains("UDP_STATS") {
+        return None;
+    }
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("rttMs="))
+        .and_then(|value| value.parse::<u64>().ok())
 }
 
 /// `localRx` of a transport `UDP_STATS` line (`UDP_STATS role=join path=remote localRx=1184 ...`), or None.
@@ -268,7 +309,8 @@ pub(super) fn hunt_join_leave_outcome(
 }
 
 /// One supervised session. `kind`, `hub_kind`, `handle` and `live` are set once the bootstrap says what the session is
-/// (before that, a registration only reserves the session id). `peer_sync` exists for a hub host only.
+/// (before that, a registration only reserves the session id). `peer_sync` exists for a hub host (its roster sync) and
+/// [2026-10-21] an ICE hunt host (removals only: a realm's host may drop a player mid-hunt).
 #[derive(Clone)]
 struct SupervisorRegistration {
     sender: mpsc::Sender<SupervisorCommand>,
@@ -287,6 +329,9 @@ struct SupervisorRegistration {
     relay_refreshed_at: Option<Instant>,
     /// [2026-10-17] The transport module cannot take a fresh relay credential into a running session (an older module).
     relay_refresh_unsupported: bool,
+    /// [2026-10-18] A realm hub join: the entry (`entryId` of its JOIN_RENDEZVOUS) it was started for. A repeated message for the
+    /// same entry leaves the running join alone; a new entry replaces it.
+    hub_entry_id: Option<String>,
 }
 
 /// How a session's transport module is reached: the Steam transport's one session, or an ICE session by handle.
@@ -447,6 +492,61 @@ fn session_directory(
 struct BoundedLog {
     file: File,
     written: u64,
+    /// [2026-11-03] The transport's `UDP_STATS` lines last written, by `role` and `path` (`StatsThrottle`).
+    stats: StatsThrottle,
+}
+
+/// [2026-11-03] The transport writes `UDP_STATS` every 2 s per path: half a host's session log and of the launcher's log. The
+/// session's watchers still read every line (`drain_*_diagnostics`); the logs get one a minute per role and path, and at once
+/// when a counter that marks a problem moved (anything but the packet counts and the round-trip time).
+#[derive(Default)]
+struct StatsThrottle {
+    last: HashMap<String, (Instant, String)>,
+}
+
+const STATS_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The counters of a `UDP_STATS` line that mark a problem, in the line's order (the packet counts and `rttMs` left out).
+fn stats_problem_counters(line: &str) -> String {
+    line.split_whitespace()
+        .filter(|field| {
+            field.contains('=')
+                && ![
+                    "role=",
+                    "path=",
+                    "localRx=",
+                    "localTx=",
+                    "transportRx=",
+                    "transportTx=",
+                    "rttMs=",
+                ]
+                .iter()
+                .any(|prefix| field.starts_with(prefix))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl StatsThrottle {
+    /// Whether this `UDP_STATS` line goes into the logs now.
+    fn admit(&mut self, line: &str, now: Instant) -> bool {
+        let key = line
+            .split_whitespace()
+            .filter(|field| field.starts_with("role=") || field.starts_with("path="))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let problems = stats_problem_counters(line);
+        let write = match self.last.get(&key) {
+            None => true,
+            Some((at, last_problems)) => {
+                now.duration_since(*at) >= STATS_LOG_INTERVAL || *last_problems != problems
+            }
+        };
+        if write {
+            self.last.insert(key, (now, problems));
+        }
+        write
+    }
 }
 
 type SharedLog = Arc<Mutex<BoundedLog>>;
@@ -480,6 +580,7 @@ fn session_log(
         Arc::new(Mutex::new(BoundedLog {
             file,
             written: header.len() as u64,
+            stats: StatsThrottle::default(),
         })),
     ))
 }
@@ -487,8 +588,11 @@ fn session_log(
 fn append_log(log: &SharedLog, stream: &str, line: &str) {
     let bounded = line.chars().take(4096).collect::<String>();
     let entry = format!("[{stream}] {bounded}");
-    process::append_active_session_log(&sanitize_central_log_line(&entry));
     let Ok(mut state) = log.lock() else { return };
+    if bounded.starts_with("UDP_STATS ") && !state.stats.admit(&bounded, Instant::now()) {
+        return;
+    }
+    process::append_active_session_log(&sanitize_central_log_line(&entry));
     if state.written >= MAX_BRIDGE_LOG_BYTES {
         return;
     }
@@ -571,9 +675,17 @@ fn drain_join_diagnostics(log: &SharedLog, link: Link, traffic: &mut GameTraffic
 /// source=local`) applied to the session's live state. The transport reports that admission as a diagnostic, not a peer
 /// event, so until now the realm panel never saw the host's own game and showed 0 players (15 Oct repro).
 fn drain_host_diagnostics(log: &SharedLog, link: Link, live: &hub::SharedLive) {
-    for line in link.drain_diagnostics() {
+    apply_host_diagnostics(log, link.drain_diagnostics(), live);
+}
+
+/// Each diagnostic line is logged; the two about this PC's own game reach the live state: its admission and, [2026-10-26] its packet
+/// count (`UDP_STATS role=host path=local`). The transport sends the count as a diagnostic too, and only the admission was applied, so
+/// `local_traffic_at` was never set and the idle rules never saw the host's game: a host alone in his own Training hub was stopped
+/// five minutes after it started (seen live; the earlier fix only worked in its unit test).
+fn apply_host_diagnostics(log: &SharedLog, lines: Vec<String>, live: &hub::SharedLive) {
+    for line in lines {
         append_log(log, "transport", &line);
-        if hub::is_local_admission(&line) {
+        if hub::is_local_admission(&line) || hub::host_local_rx(&line).is_some() {
             hub::apply_peer_line(live, &line, &crate::launch::logs::iso8601_now());
         }
     }
@@ -622,6 +734,11 @@ fn host_server_arguments(
     );
     // Host only: bind loopback (the runtime refuses host mode without it).
     arguments.push("-MULTIHOME=127.0.0.1".to_string());
+    // [2026-10-22] A hosted server is the same game exe under the same Windows
+    // user, so it read and, when it stopped, wrote the player's own settings (%LOCALAPPDATA%\Archon\Saved\Config\WindowsClient):
+    // a change the player saved while a realm server ran was written over with the server's older copy. Its own save folder
+    // (Archon\SavedHost: config, logs, crashes) keeps the player's settings the player's.
+    arguments.push(HOST_SAVED_DIR_SWITCH.to_string());
     arguments
 }
 
@@ -682,7 +799,13 @@ fn host_environment(set: &[(&str, &str)], removed: &[&str]) -> Vec<u16> {
             .any(|name| key.eq_ignore_ascii_case(name))
     };
     let mut entries = std::env::vars_os()
-        .filter(|(key, _)| !replaced(key))
+        .filter(|(key, value)| {
+            !replaced(key)
+                && !crate::launch::process::is_local_proxy_variable(
+                    &key.to_string_lossy(),
+                    &value.to_string_lossy(),
+                )
+        })
         .chain(set.iter().map(|(name, value)| (name.into(), value.into())))
         .collect::<Vec<(OsString, OsString)>>();
     entries.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
@@ -1135,6 +1258,7 @@ fn reserve_supervisor(session_id: &str) -> Result<SupervisorReservation, String>
             relay_expires_at: None,
             relay_refreshed_at: None,
             relay_refresh_unsupported: false,
+            hub_entry_id: None,
         },
     );
     Ok(SupervisorReservation {
@@ -1369,6 +1493,34 @@ fn set_peer_sync(session_id: &str, sender: mpsc::Sender<SyncCommand>) {
     update_registration(session_id, |entry| entry.peer_sync = Some(sender));
 }
 
+/// [2026-10-21] The realm's host removed a player from a hunt this launcher hosts (`REALM_HUNT_PEER_REMOVE`): the session's
+/// removal thread drops its link (every module call happens while the session is registered). False when that generation does
+/// not run here or the account id is not one the module could hold.
+pub fn request_peer_removal(
+    session_id: &str,
+    generation: u32,
+    account_id: &str,
+    reason: &'static str,
+) -> bool {
+    if !ice::safe_account(account_id) {
+        return false;
+    }
+    let sender = registry().lock().ok().and_then(|sessions| {
+        sessions
+            .get(session_id)
+            .filter(|entry| entry.generation == Some(generation))
+            .and_then(|entry| entry.peer_sync.clone())
+    });
+    sender.is_some_and(|sender| {
+        sender
+            .send(SyncCommand::Remove {
+                account_id: account_id.to_string(),
+                reason,
+            })
+            .is_ok()
+    })
+}
+
 /// A realm hub's host asked to re-read its roster now (`REALM_PEER_EXPECTED`). Ignored unless that generation runs.
 pub fn request_peer_sync(session_id: &str, generation: u32) {
     let sender = registry().lock().ok().and_then(|sessions| {
@@ -1403,15 +1555,43 @@ pub fn replace_running_join(session_id: &str) -> bool {
     false
 }
 
-/// [2026-10-15] The hunt joins among the registrations, with their senders (pure, tested).
+/// [2026-10-15] The hunt joins among the registrations, with their senders (pure, tested). [2026-10-18] `hub_session` is the hub
+/// being entered: never one of them, even when an older backend's join bootstrap did not say it is a hub (it registered as a hunt
+/// join, and the hub's next entry asked the working hub join to end).
 fn hunt_joins(
     sessions: &HashMap<String, SupervisorRegistration>,
+    hub_session: &str,
 ) -> Vec<(String, mpsc::Sender<SupervisorCommand>)> {
     sessions
         .iter()
-        .filter(|(_, entry)| entry.kind == Some(SessionKind::HuntJoin))
+        .filter(|(session_id, entry)| {
+            entry.kind == Some(SessionKind::HuntJoin) && session_id.as_str() != hub_session
+        })
         .map(|(session_id, entry)| (session_id.clone(), entry.sender.clone()))
         .collect()
+}
+
+/// [2026-10-18] Whether a realm hub's JOIN_RENDEZVOUS repeats the entry its running join was started for (pure, tested). The backend
+/// sends the same entry again when a member asks again while it waits; starting over would drop a link that works. A message
+/// without an entry id (an older backend), or a join started without one, is never taken for a repeat.
+pub fn is_repeat_hub_entry(running_entry: Option<&str>, message_entry: Option<&str>) -> bool {
+    matches!((running_entry, message_entry), (Some(running), Some(message)) if running == message)
+}
+
+/// The entry a running realm hub join was started for, if it recorded one.
+pub fn hub_join_entry(session_id: &str) -> Option<String> {
+    registry().lock().ok().and_then(|sessions| {
+        sessions
+            .get(session_id)
+            .and_then(|entry| entry.hub_entry_id.clone())
+    })
+}
+
+/// Records the entry a realm hub join was started for (after its start; see `is_repeat_hub_entry`).
+pub fn set_hub_join_entry(session_id: &str, entry_id: &str) {
+    update_registration(session_id, |entry| {
+        entry.hub_entry_id = Some(entry_id.to_string())
+    });
 }
 
 /// [2026-10-15] Ends this launcher's hunt joins when a realm hub join starts. The backend ends a hunt when its member asks for
@@ -1422,10 +1602,11 @@ fn hunt_joins(
 /// to travel: ending the join at once timed the game out to the login screen (16 Oct 09:29 UTC). Each hunt join is now asked to
 /// end once its game has left (`SupervisorCommand::StopWhenGameLeaves`: no packet from the game for `GAME_LEFT_IDLE`, at most
 /// `HUNT_JOIN_LEAVE_MAX`); the hub join starts alongside, as the transport runs several sessions. Returns at once.
-pub fn stop_hunt_joins_for_hub_join() {
+/// [2026-10-18] `hub_session`: the hub being entered, whose own join is never asked to end here.
+pub fn stop_hunt_joins_for_hub_join(hub_session: &str) {
     let joins = registry()
         .lock()
-        .map(|sessions| hunt_joins(&sessions))
+        .map(|sessions| hunt_joins(&sessions, hub_session))
         .unwrap_or_default();
     for (session_id, sender) in &joins {
         process::append_active_session_log(&format!(
@@ -1741,6 +1922,114 @@ mod tests {
     const STATS: &str = "UDP_STATS role=join path=remote localRx=1184 localTx=3467 transportRx=3467 transportTx=1184 \
                          oversized=0 foreign=0";
 
+    /// [2026-10-26] A log a test can write: a new file under the test's temporary folder.
+    fn test_log(name: &str) -> (PathBuf, SharedLog) {
+        let path = std::env::temp_dir().join(format!(
+            "paradox-p2p-{name}-{}-{}.log",
+            std::process::id(),
+            crate::launch::logs::iso8601_now().replace([':', '.'], "-")
+        ));
+        let file = File::create(&path).expect("the test log file");
+        (
+            path,
+            Arc::new(Mutex::new(BoundedLog {
+                file,
+                written: 0,
+                stats: StatsThrottle::default(),
+            })),
+        )
+    }
+
+    /// [2026-11-03] The logs get a transport `UDP_STATS` line once a minute per role and path, and at once when a problem counter
+    /// moves; the packet counts and the round-trip time alone never make one.
+    #[test]
+    fn transport_stats_reach_the_logs_once_a_minute_or_on_a_problem() {
+        let line = |path: &str, rx: u32, errors: u32| {
+            format!(
+                "UDP_STATS role=host path={path} localRx={rx} localTx={rx} transportRx=0 transportTx=0 oversized=0 foreign=0                  unknownPeers=0 backpressure=0 socketErrors={errors} admitted=1 rejected=0 disconnected=0 rttMs=40"
+            )
+        };
+        let mut throttle = StatsThrottle::default();
+        let start = Instant::now();
+        assert!(
+            throttle.admit(&line("local", 1, 0), start),
+            "the first line of a path"
+        );
+        assert!(
+            throttle.admit(&line("remote", 1, 0), start),
+            "another path has its own minute"
+        );
+        assert!(
+            !throttle.admit(&line("local", 50, 0), start + Duration::from_secs(2)),
+            "only the packet counts moved"
+        );
+        assert!(
+            throttle.admit(&line("local", 60, 1), start + Duration::from_secs(4)),
+            "a socket error"
+        );
+        assert!(!throttle.admit(&line("local", 70, 1), start + Duration::from_secs(30)));
+        assert!(
+            throttle.admit(&line("local", 80, 1), start + Duration::from_secs(65)),
+            "a minute after the last one written"
+        );
+    }
+
+    /// [2026-10-26] A player's Training hub: the transport's diagnostics (as the session log has them) make the host's own game present
+    /// for the idle rules once its packet count grows, through the same function the drain uses; a remote count does not.
+    #[test]
+    fn the_hosts_own_packet_count_from_the_diagnostics_marks_his_game_present() {
+        let (path, log) = test_log("host-diagnostics");
+        let live: hub::SharedLive = Arc::new(Mutex::new(hub::SessionLive::default()));
+        let stats = |path: &str, rx: u64| {
+            format!(
+                "UDP_STATS role=host path={path} localRx={rx} localTx={rx} transportRx=0 transportTx=0 oversized=0 \
+                 foreign=0 unknownPeers=0 backpressure=0 socketErrors=0 admitted=0 rejected=0 disconnected=0"
+            )
+        };
+        apply_host_diagnostics(
+            &log,
+            vec![
+                "ADMISSION_ACCEPTED role=host peer=8850841993159283814 source=local".to_string(),
+                "ICE_READY role=host stun=1 turn=2 relayOnly=1 peers=0".to_string(),
+                stats("local", 0),
+                stats("remote", 0),
+            ],
+            &live,
+        );
+        {
+            let state = live.lock().unwrap();
+            assert!(state.local_since.is_some(), "the own admission is applied");
+            assert_eq!(state.local_rx, Some(0));
+            assert!(
+                !hub::host_game_present(&state, Instant::now()),
+                "no packet yet: not present"
+            );
+        }
+        apply_host_diagnostics(&log, vec![stats("local", 85), stats("remote", 0)], &live);
+        {
+            let state = live.lock().unwrap();
+            assert_eq!(state.local_rx, Some(85));
+            assert!(
+                hub::host_game_present(&state, Instant::now()),
+                "a growing count: the host's game is in the session"
+            );
+        }
+        // A remote count never moves the host's own counter.
+        apply_host_diagnostics(&log, vec![stats("remote", 999)], &live);
+        assert_eq!(live.lock().unwrap().local_rx, Some(85));
+        // [2026-11-03] The watchers read every line; the log keeps a path's first one and then one a minute (StatsThrottle).
+        let written = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            written.contains("[transport] UDP_STATS role=host path=local localRx=0"),
+            "the path's first line is logged"
+        );
+        assert!(
+            !written.contains("localRx=85"),
+            "a packet count alone within the minute is not"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// [2026-10-16] The game's packets into a join are the transport's `localRx`; other lines and fields are not counted.
     #[test]
     fn udp_stats_local_rx_reads_the_games_packet_count() {
@@ -1751,6 +2040,14 @@ mod tests {
         );
         assert_eq!(udp_stats_local_rx("UDP_STATS role=join localRx=abc"), None);
         assert_eq!(udp_stats_local_rx("localRx=5 without the stats tag"), None);
+        // [2026-11-02] The round-trip time, when the transport measured one.
+        assert_eq!(udp_stats_rtt_ms(STATS), None);
+        assert_eq!(udp_stats_rtt_ms(&format!("{STATS} rttMs=87")), Some(87));
+        assert_eq!(udp_stats_rtt_ms("rttMs=87 without the stats tag"), None);
+        let mut traffic = GameTrafficWatch::new(Instant::now());
+        traffic.observe(&format!("{STATS} rttMs=64"), Instant::now());
+        assert_eq!(traffic.take_rtt_ms(), Some(64));
+        assert_eq!(traffic.take_rtt_ms(), None, "each value is handed on once");
     }
 
     /// [2026-10-16] A hunt join asked to end when its game leaves keeps running while the game sends, ends once it has sent
@@ -1797,6 +2094,41 @@ mod tests {
         assert_eq!(
             hunt_join_leave_outcome(start, &busy, at_limit),
             Some("timeout")
+        );
+    }
+
+    /// [2026-11-01] A join with no link to its host starts over after JOIN_ATTEMPT_LIMIT or at once on a failure, at most
+    /// JOIN_ATTEMPTS times; a join whose link connected waits for its admission and is never started over.
+    #[test]
+    fn a_join_that_never_connects_is_started_again_up_to_the_limit() {
+        let early = JOIN_ATTEMPT_LIMIT - Duration::from_secs(1);
+        assert!(
+            !join_attempt_restarts(1, false, false, early),
+            "still trying"
+        );
+        assert!(join_attempt_restarts(1, false, false, JOIN_ATTEMPT_LIMIT));
+        assert!(
+            join_attempt_restarts(1, false, true, Duration::from_secs(2)),
+            "failed at once"
+        );
+        assert!(join_attempt_restarts(JOIN_ATTEMPTS - 1, false, true, early));
+        assert!(
+            !join_attempt_restarts(JOIN_ATTEMPTS, false, true, early),
+            "the last attempt"
+        );
+        assert!(!join_attempt_restarts(
+            JOIN_ATTEMPTS,
+            false,
+            false,
+            Duration::from_secs(59)
+        ));
+        assert!(
+            !join_attempt_restarts(1, true, false, Duration::from_secs(59)),
+            "connected: waits for its admission"
+        );
+        assert!(
+            !join_attempt_restarts(1, true, true, early),
+            "refused by the host"
         );
     }
 
@@ -1903,6 +2235,7 @@ mod tests {
                 relay_expires_at: None,
                 relay_refreshed_at: None,
                 relay_refresh_unsupported: false,
+                hub_entry_id: None,
             }
         };
         let sessions: HashMap<String, SupervisorRegistration> = [
@@ -1910,16 +2243,37 @@ mod tests {
             ("hub-join", Some(SessionKind::HubJoin)),
             ("hunt-host", Some(SessionKind::HuntHost)),
             ("reserved", None),
+            // [2026-10-18] The hub being entered, registered as a hunt join by an older backend's join bootstrap.
+            ("entered-hub", Some(SessionKind::HuntJoin)),
         ]
         .into_iter()
         .map(|(session_id, kind)| (session_id.to_string(), registration(kind)))
         .collect();
-        let joined: Vec<String> = hunt_joins(&sessions)
+        let joined: Vec<String> = hunt_joins(&sessions, "entered-hub")
             .into_iter()
             .map(|(session_id, _)| session_id)
             .collect();
         assert_eq!(joined, vec!["hunt-join".to_string()]);
-        assert!(hunt_joins(&HashMap::new()).is_empty());
+        assert!(hunt_joins(&HashMap::new(), "entered-hub").is_empty());
+    }
+
+    /// [2026-10-18] A repeated hub entry keeps the running join; a new entry, or one without an id, does not count as a repeat.
+    #[test]
+    fn a_repeated_hub_entry_is_recognised_by_its_entry_id() {
+        assert!(is_repeat_hub_entry(Some("cand-1"), Some("cand-1")));
+        assert!(
+            !is_repeat_hub_entry(Some("cand-1"), Some("cand-2")),
+            "a new entry replaces the join"
+        );
+        assert!(
+            !is_repeat_hub_entry(None, Some("cand-1")),
+            "a join started without an entry id"
+        );
+        assert!(
+            !is_repeat_hub_entry(Some("cand-1"), None),
+            "a message from an older backend"
+        );
+        assert!(!is_repeat_hub_entry(None, None));
     }
 
     #[test]
@@ -2020,7 +2374,11 @@ mod tests {
         assert_eq!(args[6], "127.0.0.1:8791");
         assert_eq!(args[7..14], DIRECTOR_SERVER_SWITCHES);
         assert_eq!(args[14], "-MULTIHOME=127.0.0.1");
-        assert_eq!(args.len(), 15);
+        assert_eq!(
+            args[15], "-saveddirsuffix=Host",
+            "the player's own settings stay the player's"
+        );
+        assert_eq!(args.len(), 16);
     }
 
     #[test]

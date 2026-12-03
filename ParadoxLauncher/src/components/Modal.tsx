@@ -6,6 +6,8 @@ interface ModalProps {
   title: string;
   /** Visual tone: a warning gets a red rule down its edge. */
   tone?: "default" | "danger";
+  /** [2026-10-28] "wide" for a dialog that shows a list of results (the build check, Diagnostics). */
+  size?: "default" | "wide";
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
@@ -22,7 +24,7 @@ const openDialogs: symbol[] = [];
  * not close on a click outside: a dialog that asks for a decision needs an explicit answer. The scrim stops below
  * the title bar (z-index 100), so the window can still be dragged, minimised and closed.
  */
-export function Modal({ title, tone = "default", onClose, children, footer }: ModalProps) {
+export function Modal({ title, tone = "default", size = "default", onClose, children, footer }: ModalProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -75,6 +77,7 @@ export function Modal({ title, tone = "default", onClose, children, footer }: Mo
         ref={dialogRef}
         className="glass glass-strong modal"
         data-tone={tone}
+        data-size={size}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

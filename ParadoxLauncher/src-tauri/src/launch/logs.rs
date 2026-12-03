@@ -122,6 +122,16 @@ pub struct SessionMetadata {
     pub auth_scope: String,
     pub exit_code: Option<u32>,
     pub exited_at: Option<String>,
+    /// [2026-11-08] What the session played on and with, for the session list and the uploaded copy: the server's label in the
+    /// launcher's list, the realm entered (realms only), this launcher's version and the runtime release the ticket named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realm_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
 }
 
 pub fn write_metadata(dir: &Path, metadata: &SessionMetadata) {
@@ -147,6 +157,7 @@ pub fn record_play_log_starts(game_dir: &Path, session_dir: &Path) {
         session_dir,
         &game_dir.join(log_upload::CLIENT_LOG_NAME),
         realm_host.as_deref(),
+        &log_upload::hosted_server_logs(game_dir),
     );
 }
 
@@ -184,6 +195,28 @@ pub fn finish_session_logs(session_dir: &Path) {
             session_dir.join(format!("runtime-{}", log_upload::CLIENT_LOG_NAME)),
             window.bytes,
         );
+    }
+}
+
+/// [2026-10-29] Whether the runtime ran in a session's game, written when that game exited (launch/process.rs) and read by the
+/// connection check's "Last game" row.
+const RUNTIME_LOADED_FILE: &str = "runtime-loaded.txt";
+
+pub fn record_runtime_loaded(session_dir: &Path, loaded: bool) {
+    let _ = fs::write(
+        session_dir.join(RUNTIME_LOADED_FILE),
+        if loaded { "yes" } else { "no" },
+    );
+}
+
+pub fn runtime_loaded(session_dir: &Path) -> Option<bool> {
+    match fs::read_to_string(session_dir.join(RUNTIME_LOADED_FILE))
+        .ok()?
+        .trim()
+    {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
     }
 }
 

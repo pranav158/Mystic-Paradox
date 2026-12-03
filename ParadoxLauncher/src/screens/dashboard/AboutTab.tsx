@@ -1,7 +1,7 @@
 import { useEffect, useState, type CSSProperties, type MouseEvent } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { AetherMark } from "../../components/AetherMark";
+import { BrandLogo } from "../../components/BrandLogo";
 import { ArtBackdrop } from "../../components/ArtBackdrop";
 import { ChevronRightIcon, ExternalIcon, InfoIcon, LinkIcon, ShieldIcon } from "../../components/icons";
 import { useServices } from "../../services/ServicesContext";
@@ -10,6 +10,8 @@ import { useLegalViewer } from "../../components/LegalDocument";
 import { PublicBuildCheck } from "../../components/PublicBuildCheck";
 import { LEGAL } from "../../legal/legalMeta";
 import { useBuildBadge } from "../../lib/buildKind";
+// [2026-10-28] Credits an optional module must show here (src/upscaler/*Credit.tsx); none in a build without that folder.
+import { OPTIONAL_CREDITS } from "../../lib/optionalCredits";
 
 // [2026-10-15] The attribution notice that ADDITIONAL_TERMS.md (section 1) asks for in the Appropriate Legal Notices. The launcher is
 // the project's own code, so it shows no upstream credit; the original authors' notices stay in the source and NOTICE.md.
@@ -53,7 +55,7 @@ export function AboutTab() {
 
         <section className="glass glow card reveal" style={at(1)}>
           <div className="about-hero">
-            <div className="about-mark"><AetherMark title={null} /></div>
+            <div className="about-mark"><BrandLogo /></div>
             <div>
               <h2 className="about-title">Mystic Paradox</h2>
               <p className="section-desc">An unofficial community preservation project keeping the Shattered Isles alive after the storm.</p>
@@ -136,6 +138,8 @@ export function AboutTab() {
             </div>
           </div>
         </section>
+
+        {OPTIONAL_CREDITS.map((Credit, index) => <Credit key={index} style={at(5 + index)} />)}
 
         {legal.dialog}
       </div>

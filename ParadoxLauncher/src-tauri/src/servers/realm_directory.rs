@@ -46,6 +46,9 @@ struct RealmInfo {
 #[serde(rename_all = "camelCase")]
 struct HostInfo {
     display_name: Option<String>,
+    /// [2026-10-23] The host's Discord picture, when the server sends one.
+    #[serde(default)]
+    avatar_url: Option<String>,
 }
 
 /// What the realm panel and the confirmation dialog show. The full key is kept so the player's "Join" stores exactly the
@@ -181,6 +184,9 @@ struct InviteRealm {
 pub struct RealmInviteView {
     pub realm_name: String,
     pub host_name: Option<String>,
+    /// [2026-10-23] The host's Discord picture (cdn.discordapp.com), when the host's account is linked to Discord.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_avatar_url: Option<String>,
     pub at: Option<String>,
     pub online: bool,
 }
@@ -201,6 +207,9 @@ pub fn parse_invites(body: &[u8]) -> Result<Vec<RealmInviteView>, String> {
         .invites
         .into_iter()
         .map(|invite| RealmInviteView {
+            host_avatar_url: crate::commands::auth::checked_avatar_url(
+                invite.realm.host.avatar_url.clone(),
+            ),
             realm_name: invite.realm.name,
             host_name: invite
                 .realm
@@ -307,9 +316,164 @@ pub fn request_join(
     Err(refusal_text(status, &bytes))
 }
 
+// ---- [2026-10-22] Discover: the realms their hosts show to everyone ------------------------------------------------------
+
+/// The most realms one Discover read asks for, and the furthest it may page: the directory's own limits
+/// (ParadoxBackend src/realms/realmInput.ts `LIST_MAX_LIMIT`, `LIST_MAX_OFFSET`).
+pub const LISTED_MAX_LIMIT: u32 = 50;
+pub const LISTED_MAX_OFFSET: u32 = 10_000;
+
+/// `{ realms: RealmPublicInfo[] }`, reduced to what Discover shows.
+#[derive(Deserialize)]
+struct ListedEnvelope {
+    #[serde(default)]
+    realms: Vec<ListedInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedInfo {
+    name: String,
+    host: HostInfo,
+    #[serde(default)]
+    online: bool,
+    #[serde(default)]
+    serving: bool,
+    #[serde(default)]
+    player_count: u32,
+    #[serde(default)]
+    member_count: u32,
+    #[serde(default)]
+    join_policy: Option<String>,
+    #[serde(default)]
+    membership: Option<String>,
+    #[serde(default)]
+    requested: bool,
+    #[serde(default)]
+    invited: bool,
+    /// [2026-10-26] The operator features this realm (it comes first in the list).
+    #[serde(default)]
+    featured: bool,
+    /// [2026-10-26] Minutes the realm served with someone playing in it.
+    #[serde(default)]
+    hosted_minutes: u32,
+}
+
+/// One realm in Discover. No key and no address: a realm joined from Discover is confirmed by the host popup like any other.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedRealmView {
+    pub name: String,
+    pub host_name: Option<String>,
+    pub online: bool,
+    pub serving: bool,
+    pub player_count: u32,
+    pub member_count: u32,
+    /// `PUBLIC` or `INVITE_ONLY` (a SOLO realm is never listed to others).
+    pub join_policy: String,
+    pub member: bool,
+    pub own: bool,
+    pub requested: bool,
+    pub invited: bool,
+    /// [2026-10-26] Featured by the operator: shown with a Featured tag.
+    pub featured: bool,
+    /// [2026-10-26] Minutes the realm served with someone playing in it ("Hosted: 60 hrs"; Discover can sort by it).
+    pub hosted_minutes: u32,
+}
+
+/// Reads a page of listed realms. An entry whose name is not a realm name is left out (it could not be added anyway).
+pub fn parse_listed(body: &[u8]) -> Result<Vec<ListedRealmView>, String> {
+    let envelope: ListedEnvelope = serde_json::from_slice(body).map_err(|_| {
+        "The realm directory answered in a form this launcher does not read.".to_string()
+    })?;
+    Ok(envelope
+        .realms
+        .into_iter()
+        .filter_map(|realm| {
+            let name = validate_realm_name(&realm.name).ok()?;
+            let membership = realm.membership.as_deref();
+            Some(ListedRealmView {
+                name,
+                host_name: realm
+                    .host
+                    .display_name
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty()),
+                online: realm.online,
+                serving: realm.serving,
+                player_count: realm.player_count,
+                member_count: realm.member_count,
+                join_policy: realm
+                    .join_policy
+                    .unwrap_or_else(|| "INVITE_ONLY".to_string()),
+                member: matches!(membership, Some("MEMBER") | Some("HOST")),
+                own: membership == Some("HOST"),
+                requested: realm.requested,
+                invited: realm.invited,
+                featured: realm.featured,
+                hosted_minutes: realm.hosted_minutes,
+            })
+        })
+        .collect())
+}
+
+/// One page of the listed realms, online first (`GET /launcher/v1/realms/listed?limit=&offset=`).
+pub fn listed(app: &AppHandle, offset: u32, limit: u32) -> Result<Vec<ListedRealmView>, String> {
+    let limit = limit.clamp(1, LISTED_MAX_LIMIT);
+    if offset > LISTED_MAX_OFFSET {
+        return Ok(Vec::new());
+    }
+    let (status, body) = send(
+        app,
+        reqwest::Method::GET,
+        &format!("/launcher/v1/realms/listed?limit={limit}&offset={offset}"),
+        None,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(refusal_text(status, &body));
+    }
+    parse_listed(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_realms_are_read_with_their_state_and_the_players_standing() {
+        let body = br#"{"realms":[
+            {"realmId":"r1","name":"lyraspark","host":{"displayName":"LyraSpark"},"hostPublicKey":"KEY-0123456789abcdef",
+             "joinPolicy":"PUBLIC","listed":true,"online":true,"serving":true,"hubReady":true,"playerCount":7,"memberCount":31,
+             "membership":null,"requested":false,"invited":false,"featured":true,"hostedMinutes":3600},
+            {"name":"mysticfox","host":{"displayName":"MysticFox"},"joinPolicy":"INVITE_ONLY","online":true,"serving":false,
+             "playerCount":0,"memberCount":9,"membership":"HOST"},
+            {"name":"frost-keep","host":{"displayName":" "},"membership":"MEMBER","requested":true,"invited":true},
+            {"name":"Not A Realm Name","host":{}}
+        ]}"#;
+        let realms = parse_listed(body).unwrap();
+        assert_eq!(
+            realms.len(),
+            3,
+            "an entry that is not a realm name is left out"
+        );
+        assert_eq!(realms[0].name, "lyraspark");
+        assert_eq!(realms[0].host_name.as_deref(), Some("LyraSpark"));
+        assert!(realms[0].online && realms[0].serving);
+        assert_eq!((realms[0].player_count, realms[0].member_count), (7, 31));
+        assert_eq!(realms[0].join_policy, "PUBLIC");
+        assert!(!realms[0].member && !realms[0].own && !realms[0].requested && !realms[0].invited);
+        assert!(
+            realms[0].featured && !realms[1].featured && realms[0].hosted_minutes == 3600,
+            "only a featured realm says so"
+        );
+        assert!(realms[1].member && realms[1].own && !realms[1].serving);
+        assert!(realms[2].member && !realms[2].own && realms[2].requested && realms[2].invited);
+        assert_eq!(realms[2].host_name, None);
+        // An older answer without a policy reads as allowlisted (others ask to join).
+        assert_eq!(realms[2].join_policy, "INVITE_ONLY");
+        assert_eq!(parse_listed(br#"{}"#).unwrap(), Vec::new());
+        assert!(parse_listed(b"<html>").is_err());
+    }
 
     #[test]
     fn a_lookup_answer_is_read_with_its_fingerprint_and_ownership() {
@@ -369,6 +533,20 @@ mod tests {
             br#"{"realm":{"name":"ember-hold","host":{},"hostPublicKey":"KEY-0123456789abcdef"}}"#;
         let view = parse_lookup(body).unwrap();
         assert!(!view.member && !view.requested && !view.invited && !view.own);
+    }
+
+    // [2026-10-23] The inviting host's Discord picture, from Discord's image host only.
+    #[test]
+    fn invites_carry_the_hosts_discord_picture() {
+        let body = br#"{"invites":[{"realm":{"name":"ember-hold","host":{"displayName":"Tempest",
+            "avatarUrl":"https://cdn.discordapp.com/avatars/1/00.png?size=128"}},"at":null},
+            {"realm":{"name":"quiet-vale","host":{"displayName":"Mira","avatarUrl":"javascript:alert(1)"}},"at":null}]}"#;
+        let invites = parse_invites(body).unwrap();
+        assert_eq!(
+            invites[0].host_avatar_url.as_deref(),
+            Some("https://cdn.discordapp.com/avatars/1/00.png?size=128")
+        );
+        assert_eq!(invites[1].host_avatar_url, None);
     }
 
     #[test]

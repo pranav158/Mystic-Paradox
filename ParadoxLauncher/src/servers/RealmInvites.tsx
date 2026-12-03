@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { addServer, realmAnswerInvite, realmInvites, type RealmInvite, type ServerView } from "../api/tauri";
 import { Button } from "../components/Button";
+import { Modal } from "../components/Modal";
+import { PlayerAvatar } from "../components/PlayerAvatar";
 import { HostRealmIcon } from "../components/icons";
 import { formatWhen } from "../lib/sessions";
 import { useRealmTrust } from "./RealmTrust";
@@ -109,13 +111,40 @@ export function RealmInvitesProvider({ children }: { children: ReactNode }) {
   return <RealmInvitesContext.Provider value={value}>{children}</RealmInvitesContext.Provider>;
 }
 
-/** The invitations card at the top of the Realms page. Renders nothing while no invite waits. */
-export function RealmInvitations({ onChanged, style }: { onChanged?: (list: ServerView[]) => void; style?: CSSProperties }) {
+/**
+ * [2026-10-26] The Realms page's Invitations button: the count of
+ * waiting invites on it, the list in a popup.
+ */
+export function RealmInvitationsButton({ onChanged }: { onChanged?: (list: ServerView[]) => void }) {
+  const { invites } = useRealmInvites();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" className="btn btn-secondary btn-sm realm-invites-button" onClick={() => setOpen(true)}>
+        <HostRealmIcon />
+        Invitations
+        {invites.length > 0 && <span className="nav-badge">{invites.length}<span className="sr-only"> waiting</span></span>}
+      </button>
+      {open && (
+        <Modal
+          title="Realm invitations"
+          onClose={() => setOpen(false)}
+          footer={<div className="modal-actions"><Button variant="ghost" onClick={() => setOpen(false)}>Close</Button></div>}
+        >
+          <RealmInvitations onChanged={onChanged} inDialog />
+        </Modal>
+      )}
+    </>
+  );
+}
+
+/** The invitations: a card (renders nothing while no invite waits), or the Invitations popup's content (`inDialog`). */
+export function RealmInvitations({ onChanged, style, inDialog = false }: { onChanged?: (list: ServerView[]) => void; style?: CSSProperties; inDialog?: boolean }) {
   const { invites, accept, decline } = useRealmInvites();
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
 
-  if (invites.length === 0 && !message) return null;
+  if (invites.length === 0 && !message && !inDialog) return null;
 
   const answer = async (invite: RealmInvite, yes: boolean) => {
     if (busy) return;
@@ -125,7 +154,7 @@ export function RealmInvitations({ onChanged, style }: { onChanged?: (list: Serv
       if (yes) {
         const list = await accept(invite);
         if (list) onChanged?.(list);
-        setMessage({ tone: "ok", text: `You joined ${invite.realmName}. It is in your server list below.` });
+        setMessage({ tone: "ok", text: `You joined ${invite.realmName}. It is in Your realms.` });
       } else {
         await decline(invite);
         setMessage({ tone: "ok", text: `Invite to ${invite.realmName} declined.` });
@@ -136,6 +165,57 @@ export function RealmInvitations({ onChanged, style }: { onChanged?: (list: Serv
       setBusy(null);
     }
   };
+
+  const list = invites.length > 0 && (
+    <ul className="invite-list">
+      {invites.map((invite) => (
+        <li className="invite-row" key={invite.realmName}>
+          <PlayerAvatar className="avatar-sm" name={invite.hostName ?? invite.realmName} url={invite.hostAvatarUrl} />
+          <div className="invite-who">
+            <div className="invite-name">{invite.realmName}</div>
+            <div className="invite-meta">
+              {invite.hostName ? `Invited by ${invite.hostName}` : "Invited by its host"}
+              {invite.at ? ` · ${formatWhen(invite.at)}` : ""}
+              {invite.online ? " · Online now" : ""}
+            </div>
+          </div>
+          <div className="invite-actions">
+            <Button
+              size="sm"
+              disabled={busy != null}
+              loading={busy === `accept:${invite.realmName}`}
+              loadingLabel="Joining…"
+              onClick={() => void answer(invite, true)}
+            >
+              Accept
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy != null}
+              loading={busy === `decline:${invite.realmName}`}
+              loadingLabel="Declining…"
+              onClick={() => void answer(invite, false)}
+            >
+              Decline
+            </Button>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+  const feedback = message && <p className={`feedback ${message.tone}`} role={message.tone === "bad" ? "alert" : "status"}>{message.text}</p>;
+
+  if (inDialog) {
+    return (
+      <div className="realm-invites-dialog">
+        <p className="muted">A host invited you to their realm. Accept to join it with your Mystic Paradox account.</p>
+        {invites.length === 0 && !message && <p className="muted">No invitations right now.</p>}
+        {list}
+        {feedback}
+      </div>
+    );
+  }
 
   return (
     <section className="glass card reveal realm-invitations" style={style} aria-label="Realm invitations">
@@ -152,44 +232,8 @@ export function RealmInvitations({ onChanged, style }: { onChanged?: (list: Serv
             </div>
           </div>
         </div>
-        {invites.length > 0 && (
-          <ul className="invite-list">
-            {invites.map((invite) => (
-              <li className="invite-row" key={invite.realmName}>
-                <div className="invite-who">
-                  <div className="invite-name">{invite.realmName}</div>
-                  <div className="invite-meta">
-                    {invite.hostName ? `Invited by ${invite.hostName}` : "Invited by its host"}
-                    {invite.at ? ` · ${formatWhen(invite.at)}` : ""}
-                    {invite.online ? " · Online now" : ""}
-                  </div>
-                </div>
-                <div className="invite-actions">
-                  <Button
-                    size="sm"
-                    disabled={busy != null}
-                    loading={busy === `accept:${invite.realmName}`}
-                    loadingLabel="Joining…"
-                    onClick={() => void answer(invite, true)}
-                  >
-                    Accept
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy != null}
-                    loading={busy === `decline:${invite.realmName}`}
-                    loadingLabel="Declining…"
-                    onClick={() => void answer(invite, false)}
-                  >
-                    Decline
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        {message && <p className={`feedback ${message.tone}`} role={message.tone === "bad" ? "alert" : "status"}>{message.text}</p>}
+        {list}
+        {feedback}
       </div>
     </section>
   );

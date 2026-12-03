@@ -341,7 +341,7 @@ pub(super) fn parse_ice_ready(
 }
 
 /// Posts the module's pending signals and logs its peer events (and, for a host session, keeps `live` current).
-/// Signal contents (addresses, ICE credentials) are never logged; only their kind.
+/// Signal contents (addresses, ICE credentials) are never logged; only their kind. True when a `PEER_CONNECTED` event went by.
 pub(super) fn pump(
     app: &AppHandle,
     session_id: &str,
@@ -349,7 +349,8 @@ pub(super) fn pump(
     handle: SessionHandle,
     log: &SharedLog,
     live: Option<&SharedLive>,
-) {
+) -> bool {
+    let mut connected = false;
     for signal in handle.take_signals() {
         let url = format!(
             "{}/launcher/v1/p2p/hunts/{session_id}/signal",
@@ -389,10 +390,56 @@ pub(super) fn pump(
     }
     for event in handle.drain_peer_events() {
         append_log(log, "transport", &event);
+        connected |= event.starts_with("PEER_CONNECTED");
         if let Some(live) = live {
             hub::apply_peer_line(live, &event, &crate::launch::logs::iso8601_now());
         }
     }
+    connected
+}
+
+/// [2026-11-01] Tells the backend a join gave up before it was ready, so the member's game is told so instead of waiting on a hunt
+/// it will never reach. Best effort: an older backend has no such route (404), and nothing else depends on the answer.
+fn report_join_failed(
+    app: &AppHandle,
+    session_id: &str,
+    generation: u32,
+    attempts: u32,
+    reason: &str,
+    log: &SharedLog,
+) {
+    let url = format!(
+        "{}/launcher/v1/p2p/hunts/{session_id}/join-failed",
+        api_base_url()
+    );
+    let reason: String = reason
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_.:;()-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(160)
+        .collect();
+    let body =
+        serde_json::json!({ "generation": generation, "attempts": attempts, "reason": reason });
+    let status = send_authorized(app, |token| {
+        http_client()?
+            .post(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .map_err(|_| "Couldn't report the failed co-op join.".to_string())
+    })
+    .map(|response| response.status().as_u16().to_string())
+    .unwrap_or_else(|_| "unsent".to_string());
+    append_log(
+        log,
+        "launcher",
+        &format!("join failure reported attempts={attempts} status={status}"),
+    );
 }
 
 fn publish_route_ready_authorized(
@@ -487,27 +534,82 @@ pub(super) fn start_join(
     reservation.commit();
     session_cleanup.commit();
     let app_handle = app.clone();
+    // [2026-11-02] The realm this join plays in (servers/realm_ping.rs): read now, so a later selection does not take its pings.
+    let ping_realm = crate::servers::realm_ping::selected_realm(app);
     let session_owned = session_id.to_string();
     let bridge_instance_id = bootstrap.common.bridge_instance_id.clone();
+    let admission_key = runtime.admission_key.clone();
     std::thread::spawn(move || {
-        let started = Instant::now();
-        let ready = loop {
-            pump(&app_handle, &session_owned, generation, handle, &log, None);
-            drain_transport_diagnostics(&log, Link::Ice(handle));
-            if receiver.try_recv().is_ok() {
-                break Err("stopped before the co-op connection was ready".to_string());
-            }
-            match handle.wait_ready(Duration::from_millis(100)) {
-                transport::ReadyState::Ready(line) => break Ok(line),
-                transport::ReadyState::Failed(error) => break Err(error),
-                transport::ReadyState::Pending if started.elapsed() >= READY_TIMEOUT => {
-                    break Err("The co-op connection timed out before it was ready.".to_string())
+        let mut handle = handle;
+        let mut attempt = 1;
+        let mut stopped = false;
+        // [2026-11-01] A join that does not connect starts over with the same ticket and files (join_attempt_restarts): the host
+        // takes a joiner's new offer in place of the old link (ParadoxTransport ice_session.cpp, a second DESCRIPTION).
+        let ready = 'attempts: loop {
+            let started = Instant::now();
+            let mut connected = false;
+            let outcome = loop {
+                connected |= pump(&app_handle, &session_owned, generation, handle, &log, None);
+                drain_transport_diagnostics(&log, Link::Ice(handle));
+                if receiver.try_recv().is_ok() {
+                    stopped = true;
+                    break Err("stopped before the co-op connection was ready".to_string());
                 }
-                transport::ReadyState::Pending => {}
+                match handle.wait_ready(Duration::from_millis(100)) {
+                    transport::ReadyState::Ready(line) => break Ok(line),
+                    transport::ReadyState::Failed(error) => break Err(error),
+                    transport::ReadyState::Pending if started.elapsed() >= READY_TIMEOUT => {
+                        break Err("The co-op connection timed out before it was ready.".to_string())
+                    }
+                    transport::ReadyState::Pending
+                        if join_attempt_restarts(attempt, connected, false, started.elapsed()) =>
+                    {
+                        break Err(format!(
+                            "not connected after {}s",
+                            started.elapsed().as_secs()
+                        ))
+                    }
+                    transport::ReadyState::Pending => {}
+                }
+            };
+            let error = match outcome {
+                Ok(line) => break 'attempts Ok(line),
+                Err(error) => error,
+            };
+            if stopped || !join_attempt_restarts(attempt, connected, true, started.elapsed()) {
+                break Err(error);
+            }
+            handle.stop();
+            drain_transport_diagnostics(&log, Link::Ice(handle));
+            attempt += 1;
+            append_log(
+                &log,
+                "launcher",
+                &format!(
+                    "ICE_JOIN_RETRY attempt={attempt} after={}",
+                    error.replace(' ', "_")
+                ),
+            );
+            match transport::join_open(&admission_key, &config_path, &ticket_path, &secrets_path) {
+                Ok(next) => {
+                    handle = next;
+                    set_handle(&session_owned, handle);
+                }
+                Err(error) => break Err(error),
             }
         };
         let _ = std::fs::remove_file(&ticket_path);
         let _ = std::fs::remove_file(&secrets_path);
+        if let (Err(error), false) = (&ready, stopped) {
+            report_join_failed(
+                &app_handle,
+                &session_owned,
+                generation,
+                attempt,
+                error,
+                &log,
+            );
+        }
         let routed = ready.and_then(|line| {
             append_log(&log, "transport", &line);
             let local_port = parse_ice_ready(&line, "ROUTE_READY", force_relay, true)?;
@@ -537,6 +639,12 @@ pub(super) fn start_join(
                 loop {
                     pump(&app_handle, &session_owned, generation, handle, &log, None);
                     drain_join_diagnostics(&log, Link::Ice(handle), &mut traffic);
+                    // [2026-11-02] The round-trip time to the host, kept for the Realms page (servers/realm_ping.rs).
+                    if let (Some(rtt_ms), Some(realm)) =
+                        (traffic.take_rtt_ms(), ping_realm.as_deref())
+                    {
+                        crate::servers::realm_ping::note(&app_handle, realm, rtt_ms);
+                    }
                     match receiver.try_recv() {
                         Ok(SupervisorCommand::StopWhenGameLeaves) => {
                             if leave_asked.is_none() {

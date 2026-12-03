@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mystic Paradox Launcher",
-  "mainBinaryName": "launcher",
-  "version": "0.1.78",
+  "mainBinaryName": "Paradox",
+  "version": "0.1.106",
   "identifier": "dev.mysticfox.launcher",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -23,12 +23,13 @@
         "shadow": true,
         "center": true,
         "visible": false,
-        "backgroundColor": "#050a12"
+        "backgroundColor": "#050a12",
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'",
-      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:3000 https://paradox.mysticfox.dev https://api.mysticfox.dev; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.discordapp.com; script-src 'self'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:3000 https://paradox.mysticfox.dev https://api.mysticfox.dev; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.discordapp.com; script-src 'self'"
     }
   },
   "plugins": {
@@ -58,7 +59,8 @@
     ],
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "template": "nsis/installer.nsi"
       }
     }
   }

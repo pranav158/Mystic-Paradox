@@ -119,7 +119,7 @@ fn run_cycle(app: &AppHandle, processes: &[(&'static str, Option<u32>)]) -> bool
     let mut all_ok = true;
     for (role, pid) in processes {
         let Some(pid) = pid else { continue };
-        // guard::heartbeat writes the verdict, risk score and signals to the session log itself.
+        // guard::heartbeat logs only whether the heartbeat went through (never the verdict, the score or the signals).
         match guard::heartbeat(app, &token, *pid, &policy.channel, role) {
             Ok((session_id, sequence, healthy, _risk_score)) => set_verdict(
                 role,
@@ -133,8 +133,7 @@ fn run_cycle(app: &AppHandle, processes: &[(&'static str, Option<u32>)]) -> bool
                 all_ok = false;
                 set_verdict(role, None);
                 process::append_active_session_log(&format!(
-                    "guard heartbeat error role={role} policy={} (observe only, the game keeps running): {error}",
-                    policy.guard_enforcement
+                    "guard heartbeat error role={role} (the game keeps running): {error}"
                 ));
             }
         }

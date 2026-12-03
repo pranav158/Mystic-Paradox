@@ -1,10 +1,12 @@
 /* Home: hero art, launch panel, status cards, session history. */
 
+/* [2026-10-22] In a wide window the content stays a centred column of at most --home-max (the art still fills the
+   width): the padding grows instead of the console stretching across a maximised 2560 px screen. */
 .home {
   position: relative;
   isolation: isolate;
   min-height: 100%;
-  padding: calc(var(--titlebar-h) + clamp(22px, 7vh, 84px)) var(--gutter) 40px;
+  padding: calc(var(--titlebar-h) + clamp(22px, 7vh, 84px)) max(var(--gutter), (100% - var(--home-max)) / 2) 40px;
 }
 
 /* ---- Hero art (shared with the auth screens) ------------------------------ */
@@ -124,14 +126,15 @@
   white-space: nowrap;
 }
 
+/* [2026-10-28] Gold, like the eyebrow above it. */
 .hero-rule {
   display: block;
   width: 74px;
   height: 3px;
   margin: 12px 0 14px;
   border-radius: 3px;
-  background: linear-gradient(90deg, var(--aether), rgba(91, 163, 255, 0));
-  box-shadow: 0 0 14px rgba(91, 163, 255, 0.6);
+  background: linear-gradient(90deg, var(--gold), rgba(224, 194, 135, 0));
+  box-shadow: 0 0 12px rgba(224, 194, 135, 0.35);
   transform-origin: left;
   animation: grow-x 800ms var(--ease-out) 220ms both;
 }
@@ -151,14 +154,24 @@
   text-wrap: balance;
 }
 
+/* [2026-10-28] "Welcome back," and the chips on one line of the eyebrow's height: a chip is a little taller and overhangs it
+   evenly, so the line is as tall with or without chips and nothing under it moves when the game starts. */
+.hero-kicker {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 17px;
+}
+
 .hero-chips {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
-  margin-top: 18px;
+  min-width: 0;
 }
 
 .hero-chips .chip {
+  height: 22px;
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
 }
@@ -188,34 +201,31 @@
   border-radius: var(--r-xl) var(--r-xl) 0 0;
 }
 
+/* [2026-10-28] A larger logo (was 38 px in a 48 px emblem); still shorter than the card's text, so the card keeps its height. */
 .launch-emblem {
   position: relative;
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
+  width: 60px;
+  height: 60px;
   color: #dce9ff;
 }
 
 .launch-emblem::after {
   content: "";
   position: absolute;
-  top: 4px;
+  top: 6px;
   right: -11px;
-  bottom: 4px;
+  bottom: 6px;
   width: 1px;
   background: var(--line-2);
 }
 
-.launch-emblem svg {
-  width: 38px;
-  height: 38px;
+.launch-emblem svg,
+.launch-emblem .brand-logo {
+  width: 56px;
+  height: 56px;
   filter: drop-shadow(0 0 16px rgba(91, 163, 255, 0.4));
-  animation: hover-float 6s var(--ease-in-out) infinite;
-}
-
-@keyframes hover-float {
-  50% { transform: translateY(-4px) rotate(4deg); }
 }
 
 .launch-copy {
@@ -265,9 +275,16 @@
   white-space: nowrap;
 }
 
+/* [2026-10-28] The progress line runs along the card's bottom edge instead of taking a line under the text, which made the card
+   14 px taller while Play ran. */
 .launch .loader-bar {
-  max-width: 360px;
-  margin-top: 12px;
+  position: absolute;
+  right: 22px;
+  bottom: 0;
+  left: 22px;
+  max-width: none;
+  height: 2px;
+  margin: 0;
 }
 
 .launch-error {
@@ -325,16 +342,6 @@
   white-space: nowrap;
 }
 
-/* [2026-10-14] A realm's own name for it, under its realm name, when the player named it differently. */
-.play-server-detail {
-  overflow: hidden;
-  margin: 0;
-  color: var(--ink-3);
-  font-size: 12.5px;
-  line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 /* ---- Play button ------------------------------------------------------------ */
 
@@ -434,6 +441,21 @@
   box-shadow: inset 0 0 0 1px var(--line-3), 0 18px 40px -18px rgba(0, 0, 0, 0.9);
 }
 
+/* [2026-10-30] Restart realm (a runtime update waits for this PC's realm): gold with dark text. */
+.play.is-update {
+  background: linear-gradient(180deg, #e8ca8e 0%, #cca867 50%, #a9864b 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 240, 210, 0.35), inset 0 0 0 1px rgba(224, 194, 135, 0.3), 0 16px 36px -18px rgba(184, 149, 90, 0.7);
+  color: #1f1506;
+}
+
+.play.is-update:hover:not(:disabled) {
+  box-shadow: inset 0 1px 0 rgba(255, 240, 210, 0.4), inset 0 0 0 1px rgba(224, 194, 135, 0.4), 0 22px 46px -16px rgba(184, 149, 90, 0.85), 0 0 0 6px rgba(224, 194, 135, 0.1);
+}
+
+.launch-title.is-update {
+  color: var(--gold);
+}
+
 .play.is-running {
   background: linear-gradient(180deg, rgba(69, 217, 155, 0.24), rgba(69, 217, 155, 0.1));
   box-shadow: inset 0 0 0 1px rgba(69, 217, 155, 0.42), 0 16px 40px -18px rgba(69, 217, 155, 0.55);
@@ -464,28 +486,6 @@
 
 .launch-secondary {
   align-self: center;
-}
-
-/* [2026-10-15] The game folder and the launcher's version on one line: the path takes the room and ellipsizes, the chip keeps its
-   size. The compact chip is no taller than the path's line, so the card does not grow. */
-.launch-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  margin-top: 5px;
-}
-
-.launch-meta .launch-path {
-  min-width: 0;
-  margin-top: 0;
-}
-
-.chip.chip-compact {
-  flex: none;
-  height: 19px;
-  padding: 0 8px;
-  font-size: 10.5px;
 }
 
 /* ---- Status strip: three cells under the launch panel ------------------------- */
@@ -626,6 +626,21 @@ button.stat:hover {
   color: var(--gold);
 }
 
+/* [2026-10-28] A faint gold line runs from the title to the head's end (or to its button). */
+.panel-head > .panel-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.panel-title::after {
+  content: "";
+  flex: 1;
+  min-width: 24px;
+  height: 1px;
+  margin-left: 4px;
+  background: linear-gradient(90deg, rgba(224, 194, 135, 0.5), rgba(224, 194, 135, 0));
+}
+
 .session-list li {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -675,19 +690,146 @@ button.stat:hover {
 
 /* ---- Layouts ---------------------------------------------------------------- */
 
-/* Wide windows: history moves into a right-hand column once the status strip keeps its room. */
-/* Both columns end on one line: the launch panel grows (its content stays centred). */
-@container main (min-width: 1360px) {
-  .home-body {
-    grid-template-columns: minmax(0, 1fr) 340px;
-  }
+/* [2026-10-23] The Home layout: the hero, the launch bar, a row of quick tiles, then "This PC" and the recent
+   sessions side by side. Every block is one glass card on the same grid. */
+.home-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+}
 
-  .home-primary {
-    grid-template-rows: minmax(0, 1fr) auto;
-  }
+.home-a .home-body {
+  gap: 14px;
+}
 
-  .home-side .panel {
-    height: 100%;
+.home-a .launch {
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-card);
+}
+
+.launch-actions {
+  flex-direction: row;
+  align-items: center;
+  gap: 22px;
+}
+
+/* [2026-10-29] Two lines, both ending on one right edge: the kind with a slim status pill, then the name. */
+.launch-actions .play-server {
+  justify-items: end;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  text-align: right;
+}
+
+.launch-actions .play-server-head {
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.launch-actions .play-server-head .chip {
+  height: 21px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.launch-actions .play-server-name {
+  max-width: 100%;
+}
+
+.play-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.home-quick {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+}
+
+.glass.home-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  color: inherit;
+  text-align: left;
+  transition: transform var(--t-med) var(--ease-out), border-color var(--t-med);
+}
+
+.glass.home-tile:hover {
+  border-color: var(--aether-line);
+  transform: translateY(-2px);
+}
+
+.home-tile-copy {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+}
+
+.home-tile-label {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.home-tile-note {
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-tile-chev {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--ink-4);
+}
+
+.home-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.home-grid .panel-head {
+  min-height: 32px;
+}
+
+/* "This PC": the build, account and runtime as rows of one card. */
+.home-details .stats {
+  grid-template-columns: minmax(0, 1fr);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.home-details .stat {
+  padding: 10px 4px;
+}
+
+.home-details .stat + .stat {
+  border-top: 1px solid var(--line);
+  border-left: 0;
+}
+
+@container main (max-width: 960px) {
+  .home-quick {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container main (max-width: 900px) {
+  .home-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -718,11 +860,24 @@ button.stat:hover {
     display: none;
   }
 
-  .stats {
+  .launch-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .launch-actions .play-server {
+    text-align: left;
+  }
+
+  .launch-actions .play-server-head {
+    justify-content: flex-start;
+  }
+
+  .stats:not(.home-details .stats) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .stats > :last-child {
+  .stats:not(.home-details .stats) > :last-child {
     grid-column: 1 / -1;
     border-top: 1px solid var(--line);
     border-left: 0;
@@ -769,4 +924,37 @@ button.stat:hover {
   .play {
     height: 48px;
   }
+}
+
+/* [2026-10-29] The panel heads' buttons (Refresh in "This PC", Logs in "Recent sessions"): small outlined buttons that end the gold
+   line. Refresh keeps one width through its spinner and its "Updated" moment. */
+.panel-head .panel-action {
+  --h: 30px;
+  flex: none;
+  gap: 6px;
+  padding: 1px 12px 0;
+  border-color: var(--line-2);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.panel-head .panel-action svg,
+.panel-head .panel-action .spinner {
+  width: 15px;
+  height: 15px;
+}
+
+.panel-head .panel-action:hover:not(:disabled) {
+  border-color: var(--aether-line);
+  background: var(--aether-a10);
+}
+
+.panel-head .panel-action:disabled {
+  opacity: 1;
+}
+
+.panel-refresh {
+  min-width: 98px;
 }

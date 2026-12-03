@@ -6,9 +6,11 @@ import { AuthCard, AuthLayout } from "../components/AuthLayout";
 import { UsernameField, useUsernameField } from "../components/UsernameField";
 import { authErrorCode, stripAuthCode } from "../auth/authRules";
 
-// Shown when an account (typically a fresh Discord sign-in) has no username yet.
+// Shown when an account (typically a fresh Discord sign-in) has no username yet. [2026-10-20] Also after staff rejected the account's
+// username: the screen names it (it can't be used again, nor a respelling of it) and gives staff's reason.
 export function SetUsernameScreen() {
-  const { setUsername, logout } = useAuth();
+  const { account, setUsername, logout } = useAuth();
+  const rejected = account?.usernameRejected;
   const username = useUsernameField();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,8 +40,17 @@ export function SetUsernameScreen() {
 
   return (
     <AuthLayout>
-      <AuthCard title="Choose your username" subtitle="This is your name in-game and how other Slayers invite you.">
+      <AuthCard
+        title={rejected ? "Choose a new username" : "Choose your username"}
+        subtitle="This is your name in-game and how other Slayers invite you."
+      >
         <form onSubmit={handleSubmit} className="auth-form" noValidate>
+          {rejected && (
+            <Banner tone="muted">
+              Staff asked you to choose a new username. <strong>{rejected.name}</strong> can't be used again, nor a spelling close to it.
+              {rejected.reason ? <> Reason: {rejected.reason}</> : null}
+            </Banner>
+          )}
           {error && <Banner>{error}</Banner>}
           <UsernameField field={username} disabled={submitting} />
           <Button type="submit" size="lg" block loading={submitting} loadingLabel="Saving…" disabled={!username.ready}>

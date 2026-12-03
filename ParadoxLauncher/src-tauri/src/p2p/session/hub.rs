@@ -250,6 +250,34 @@ pub(crate) struct SessionLive {
     /// [2026-10-15] When the transport last admitted this PC's own game to the session (`is_local_admission`), RFC 3339.
     /// None when it never did. The realm panel lists the host there (realm.rs `host_place`).
     pub local_since: Option<String>,
+    /// [2026-10-20] The packets this PC's own game sent to the session (`localRx` of the transport's `UDP_STATS role=host
+    /// path=local` line), and when that count last grew: the host's game is in the session while it keeps growing.
+    pub local_rx: Option<u64>,
+    pub local_traffic_at: Option<std::time::Instant>,
+}
+
+/// [2026-10-20] How long after its last packet the host's own game still counts as present in a session it hosts. The
+/// transport writes `UDP_STATS` every 2 s; a game in the session sends far more often than that.
+pub(crate) const HOST_GAME_PRESENT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [2026-10-20] Whether this PC's own game is in the session: its packets to it grew within `HOST_GAME_PRESENT_WINDOW`. The idle
+/// rules count it as a player (seen live: a Training hub with only its host inside was stopped as idle 75 s
+/// after the host walked in, because only remote peers were counted, and the host went back to the menu).
+pub(crate) fn host_game_present(live: &SessionLive, now: std::time::Instant) -> bool {
+    live.local_traffic_at
+        .is_some_and(|at| now.saturating_duration_since(at) < HOST_GAME_PRESENT_WINDOW)
+}
+
+/// `localRx` of a host session's `UDP_STATS role=host path=local` line (this PC's own game's packets), or None.
+pub(crate) fn host_local_rx(line: &str) -> Option<u64> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if !fields.contains(&"UDP_STATS")
+        || !fields.contains(&"role=host")
+        || !fields.contains(&"path=local")
+    {
+        return None;
+    }
+    super::udp_stats_local_rx(line)
 }
 
 pub(crate) type SharedLive = Arc<Mutex<SessionLive>>;
@@ -287,6 +315,17 @@ pub(crate) fn is_local_admission(line: &str) -> bool {
 /// drains, and the realm status reads the result, so the two cannot drift apart. A line that is not a peer event changes
 /// nothing.
 pub(crate) fn apply_peer_line(live: &SharedLive, line: &str, now_iso: &str) {
+    if let Some(rx) = host_local_rx(line) {
+        if let Ok(mut live) = live.lock() {
+            if live.local_rx.is_some_and(|before| rx > before)
+                || (live.local_rx.is_none() && rx > 0)
+            {
+                live.local_traffic_at = Some(std::time::Instant::now());
+            }
+            live.local_rx = Some(rx);
+        }
+        return;
+    }
     if is_local_admission(line) {
         if let Ok(mut live) = live.lock() {
             live.local_since = Some(now_iso.to_string());
@@ -393,6 +432,10 @@ pub(crate) fn peer_diff(linked: &HashSet<String>, wanted: &[WantedPeer]) -> Peer
 pub(crate) trait PeerRoster {
     fn add(&self, peer: &WantedPeer) -> bool;
     fn remove(&self, account_id: &str);
+    /// [2026-10-21] A removal with its own reason (a kick or ban); the module only logs the reason.
+    fn remove_for(&self, account_id: &str, _reason: &str) {
+        self.remove(account_id);
+    }
 }
 
 impl PeerRoster for SessionHandle {
@@ -402,6 +445,10 @@ impl PeerRoster for SessionHandle {
 
     fn remove(&self, account_id: &str) {
         self.remove_peer(account_id, PEER_REMOVE_REASON);
+    }
+
+    fn remove_for(&self, account_id: &str, reason: &str) {
+        self.remove_peer(account_id, reason);
     }
 }
 
@@ -442,7 +489,23 @@ pub(crate) fn apply_peer_diff(
 pub(crate) enum SyncCommand {
     /// Sync now (a member is expected, or was removed).
     Now,
+    /// [2026-10-21] Drop this account's link now (the realm's host kicked or banned it); `reason` goes to the module's log.
+    Remove {
+        account_id: String,
+        reason: &'static str,
+    },
     Stop,
+}
+
+/// Applies a removal to a roster: the account's link is dropped and it is no longer counted as linked.
+fn remove_now(
+    roster: &impl PeerRoster,
+    linked: &mut HashSet<String>,
+    account_id: &str,
+    reason: &str,
+) {
+    roster.remove_for(account_id, reason);
+    linked.remove(account_id);
 }
 
 pub(super) fn fetch_peer_list(
@@ -496,12 +559,20 @@ pub(super) fn spawn_peer_sync(
         loop {
             match receiver.recv_timeout(PEER_SYNC_INTERVAL) {
                 Ok(SyncCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                // A member the backend stops listing goes with the sync below anyway; this only drops it at once.
+                Ok(SyncCommand::Remove { account_id, reason }) => {
+                    remove_now(&handle, &mut linked, &account_id, reason)
+                }
                 Ok(SyncCommand::Now) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            // Triggers that queued up while the last sync ran are one sync.
+            // Triggers that queued up while the last sync ran are one sync; removals among them are applied.
             while let Ok(command) = receiver.try_recv() {
-                if matches!(command, SyncCommand::Stop) {
-                    return;
+                match command {
+                    SyncCommand::Stop => return,
+                    SyncCommand::Remove { account_id, reason } => {
+                        remove_now(&handle, &mut linked, &account_id, reason)
+                    }
+                    SyncCommand::Now => {}
                 }
             }
             match fetch_peer_list(&app, &session_id, generation) {
@@ -548,6 +619,31 @@ pub(super) fn spawn_peer_sync(
                         );
                     }
                     failures = failures.saturating_add(1);
+                }
+            }
+        }
+    });
+    (sender, join)
+}
+
+/// [2026-10-21] A hunt's host has no roster sync (its joiners are fixed at start), but the realm's host may still remove a player
+/// (`REALM_HUNT_PEER_REMOVE`): this thread drops that account's link when told. The supervisor stops and joins it before it stops
+/// the transport session, as it does a hub's sync, so the module call happens while the session is registered.
+pub(super) fn spawn_hunt_peer_removal(
+    handle: SessionHandle,
+    log: &SharedLog,
+) -> (mpsc::Sender<SyncCommand>, std::thread::JoinHandle<()>) {
+    let (sender, receiver) = mpsc::channel();
+    let log = Arc::clone(log);
+    let join = std::thread::spawn(move || {
+        let mut linked: HashSet<String> = HashSet::new();
+        while let Ok(command) = receiver.recv() {
+            match command {
+                SyncCommand::Stop => return,
+                SyncCommand::Now => {}
+                SyncCommand::Remove { account_id, reason } => {
+                    remove_now(&handle, &mut linked, &account_id, reason);
+                    append_log(&log, "launcher", &format!("PEER_REMOVED reason={reason}"));
                 }
             }
         }
@@ -755,6 +851,51 @@ mod tests {
         assert_eq!(live.peers.len(), 1, "the host's own game is not a peer");
     }
 
+    /// [2026-10-20] The lines of a player's Training hub: the host's own game is present while its local
+    /// packets grow, and only the host session's `path=local` count is read.
+    #[test]
+    fn the_host_own_game_is_present_while_its_local_packets_grow() {
+        let stats = |role: &str, path: &str, local_rx: u64| {
+            format!(
+                "UDP_STATS role={role} path={path} localRx={local_rx} localTx={local_rx} transportRx=0 transportTx=0 \
+                 oversized=0 foreign=0 unknownPeers=0 backpressure=0 socketErrors=0 admitted=0 rejected=0 disconnected=0"
+            )
+        };
+        assert_eq!(host_local_rx(&stats("host", "local", 35)), Some(35));
+        assert_eq!(host_local_rx(&stats("host", "remote", 35)), None);
+        assert_eq!(host_local_rx(&stats("join", "local", 35)), None);
+        assert_eq!(host_local_rx("PEER_ADMITTED account=u-1 route=relay"), None);
+
+        let live: SharedLive = Arc::new(Mutex::new(SessionLive::default()));
+        let now = std::time::Instant::now();
+        apply_peer_line(&live, &stats("host", "local", 0), "t1");
+        apply_peer_line(&live, &stats("host", "remote", 0), "t1");
+        assert!(
+            !host_game_present(&live.lock().unwrap(), now),
+            "a hub nobody entered yet"
+        );
+        apply_peer_line(&live, &stats("host", "local", 35), "t2");
+        assert!(host_game_present(
+            &live.lock().unwrap(),
+            std::time::Instant::now()
+        ));
+        let at = live.lock().unwrap().local_traffic_at.unwrap();
+        apply_peer_line(&live, &stats("host", "local", 35), "t3");
+        assert_eq!(
+            live.lock().unwrap().local_traffic_at,
+            Some(at),
+            "an unchanged count does not refresh it"
+        );
+        assert!(!host_game_present(
+            &live.lock().unwrap(),
+            at + HOST_GAME_PRESENT_WINDOW
+        ));
+        assert!(
+            live.lock().unwrap().peers.is_empty(),
+            "the host's own game is not a peer"
+        );
+    }
+
     #[test]
     fn live_peers_follow_admission_loss_and_removal() {
         let mut live = SessionLive::default();
@@ -836,6 +977,23 @@ mod tests {
         fn remove(&self, account_id: &str) {
             self.calls.borrow_mut().push(format!("remove {account_id}"));
         }
+
+        fn remove_for(&self, account_id: &str, reason: &str) {
+            self.calls
+                .borrow_mut()
+                .push(format!("remove {account_id} {reason}"));
+        }
+    }
+
+    /// [2026-10-21] A kick or ban drops the account at once, with its reason, and it is no longer linked.
+    #[test]
+    fn a_removal_drops_the_account_with_its_reason() {
+        let roster = FakeRoster::default();
+        let mut linked: HashSet<String> = ["a", "b"].iter().map(|text| text.to_string()).collect();
+        remove_now(&roster, &mut linked, "b", "kicked");
+        assert_eq!(*roster.calls.borrow(), ["remove b kicked"]);
+        assert_eq!(linked.len(), 1);
+        assert!(linked.contains("a"));
     }
 
     #[test]

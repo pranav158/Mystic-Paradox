@@ -17,16 +17,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use super::control;
 use super::session::{
-    hosted_sessions, is_session_running, set_hub_afk_seconds, start_host_bundle,
+    host_game_present, hosted_sessions, is_session_running, set_hub_afk_seconds, start_host_bundle,
     stop_session_generation, HostedSession, HubKind, PeerLive, SessionKind,
 };
-use super::{coop_artifacts, start_host_transport};
+use super::start_host_transport;
 use crate::commands::auth::{api_base_url, http_client, refresh_native_session, send_authorized};
 use crate::install::paths;
 use crate::launch::logs::iso8601_now;
@@ -38,9 +38,14 @@ use crate::servers::active_target;
 /// little free memory and plenty of commit turned down every Training and hunt start. The backend's realm rule is the same.
 pub(crate) const HOST_MEMORY_FLOOR_MIB: u64 = 3072;
 /// Commit available (physical memory plus page file) a host needs before one more server starts (MiB): the backend's realm floor.
-pub(crate) const HOST_COMMIT_FLOOR_MIB: u64 = 4096;
+/// [2026-10-22] 3 GB (was 4 GB): a realm server uses about 1.4 GB, so 3 GB still leaves it
+/// room to grow; the backend's default is the same (p2p/realm/realmHubPolicy.ts, P2P_REALM_MIN_COMMIT_HEADROOM_MIB).
+/// [2026-11-02] 2 GB (was 3 GB): a realm server uses about 1.4 GB.
+pub(crate) const HOST_COMMIT_FLOOR_MIB: u64 = 2048;
 const MAX_PLAYERS_LIMIT: u32 = 64;
 const MAX_SERVERS_LIMIT: u32 = 8;
+/// [2026-10-26] The fewest servers a host may allow.
+const MIN_SERVERS: u32 = 3;
 /// 0 means "never" (the runtime floors any other value at 60 s).
 const AFK_SECONDS_LIMIT: u32 = 7200;
 const DEFAULT_MAX_PLAYERS: u32 = 16;
@@ -112,6 +117,8 @@ pub struct RealmSummary {
     /// [2026-10-15] "INVITE_ONLY" (approved players only) or "PUBLIC" (anyone); [2026-10-16] or "SOLO" (the host alone);
     /// "" when the server did not say.
     pub join_policy: String,
+    /// [2026-10-22] The realm is shown in Discover (the directory's listed realms).
+    pub listed: bool,
     /// [2026-10-15] Players waiting for the host's approval.
     pub join_request_count: u32,
 }
@@ -122,6 +129,9 @@ pub struct RealmSummary {
 pub struct JoinRequestSummary {
     pub account_id: String,
     pub display_name: Option<String>,
+    /// [2026-10-23] The Discord picture (cdn.discordapp.com), when the account is linked to Discord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     pub at: Option<String>,
 }
 
@@ -176,6 +186,9 @@ pub struct PlayerSummary {
 pub struct BanSummary {
     pub account_id: String,
     pub display_name: Option<String>,
+    /// [2026-10-23] The Discord picture (cdn.discordapp.com), when the account is linked to Discord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     pub reason: Option<String>,
     pub at: Option<String>,
 }
@@ -249,13 +262,14 @@ pub(crate) enum CapacityDecision {
     Refuse { reason: &'static str },
 }
 
-/// `floor((GB - 4) / 1.5)` clamped to 1..=6, in integer math as `floor(2 * (GB - 4) / 3)`. Below 4 GB there is no room
-/// for a second server, so the answer is 1. `physical_gb` is the installed memory in whole GB (MiB / 1024).
+/// `floor((GB - 4) / 1.5)` clamped to MIN_SERVERS..=6, in integer math as `floor(2 * (GB - 4) / 3)`. [2026-10-26] Never under
+/// MIN_SERVERS (3): the commit floor still refuses a server the PC has no room for, with its own reason. `physical_gb` is the
+/// installed memory in whole GB (MiB / 1024).
 pub(crate) fn default_max_servers(physical_gb: u64) -> u32 {
     if physical_gb < 4 {
-        return 1;
+        return MIN_SERVERS;
     }
-    (2 * (physical_gb - 4) / 3).clamp(1, MAX_SERVERS_CAP as u64) as u32
+    (2 * (physical_gb - 4) / 3).clamp(MIN_SERVERS as u64, MAX_SERVERS_CAP as u64) as u32
 }
 
 /// A hunt or hub offer (or a Training start) is accepted only with the commit floor available and a server slot left.
@@ -346,9 +360,9 @@ pub(crate) fn validate_options(options: &RealmHostOptions) -> Result<(), String>
             "The player limit must be from 1 to {MAX_PLAYERS_LIMIT}."
         ));
     }
-    if !(1..=MAX_SERVERS_LIMIT).contains(&options.max_servers) {
+    if !(MIN_SERVERS..=MAX_SERVERS_LIMIT).contains(&options.max_servers) {
         return Err(format!(
-            "The server limit must be from 1 to {MAX_SERVERS_LIMIT}."
+            "The server limit must be from {MIN_SERVERS} to {MAX_SERVERS_LIMIT}."
         ));
     }
     if options
@@ -477,6 +491,9 @@ struct HostedRealm {
     /// [2026-10-15] "INVITE_ONLY" or "PUBLIC"; "" when the server did not say.
     #[serde(default)]
     join_policy: String,
+    /// [2026-10-22] Shown in Discover; a realm is created unlisted.
+    #[serde(default)]
+    listed: bool,
     /// [2026-10-15] Players waiting for the host's approval.
     #[serde(default)]
     join_request_count: u32,
@@ -514,6 +531,8 @@ struct MemberView {
 struct BanView {
     account_id: String,
     display_name: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
     reason: Option<String>,
     at: Option<String>,
 }
@@ -617,21 +636,54 @@ impl Failure {
 }
 
 /// The sentence the realm panel shows for a host eligibility reason (`HostIneligibilityReason`, realmHubPolicy.ts).
-fn ineligible_text(reason: Option<&str>) -> &'static str {
+/// [2026-10-26] Each
+/// sentence says what this PC lacks, with its own numbers where the launcher can read them, and what the player can do about it.
+fn ineligible_text(reason: Option<&str>) -> String {
     match reason {
         Some("HOST_PRESENCE_MISSING" | "HOST_PRESENCE_STALE") => {
-            "it has not reported as a host recently. Keep the launcher open for a minute, then try again."
+            "the launcher has not checked in with the server for a minute. Keep the launcher open and connected, wait a minute, then \
+             try again."
+                .to_string()
         }
-        Some("HOST_MEMORY_LOW") => "it has too little free memory.",
-        Some("HOST_CPU_UNSUITABLE") => "its processor is busy or the PC is in power saver.",
-        Some("HOST_NETWORK_UNSUITABLE") => "its connection is too slow for hosting.",
-        Some("HOST_GUARD_UNVERIFIED") => "Launcher Guard has not verified it yet.",
-        Some("HOST_RUNTIME_UNVERIFIED") => "its game files are not verified. Repair the installation.",
-        Some("HOST_LAUNCHER_OUTDATED") => "this launcher is too old to host. Update it.",
-        Some("HOST_COOLDOWN") => "it is cooling down after a session that failed.",
-        Some("HOST_CONSENT_REQUIRED") => "hosting has not been agreed on this PC.",
-        _ => "the server's checks did not pass.",
+        Some("HOST_MEMORY_LOW") => memory_sentence(control::memory_status().1),
+        Some("HOST_CPU_UNSUITABLE") => {
+            "the processor is too busy. Close other programs (browsers, recording or streaming apps, other games), then try again."
+                .to_string()
+        }
+        Some("HOST_NETWORK_UNSUITABLE") => {
+            "the internet connection is too slow or unsteady for hosting right now. Pause downloads and streams, or use a wired \
+             connection, then try again."
+                .to_string()
+        }
+        Some("HOST_GUARD_UNVERIFIED") => {
+            "the launcher's security check has not finished yet. Wait a minute, or restart the launcher, then try again.".to_string()
+        }
+        // [2026-10-26] Only when no newer runtime is published (start_hub installs that one): the files really differ.
+        Some("HOST_RUNTIME_UNVERIFIED") => {
+            "its game files do not match the server's. Use Repair on the Library page, then try again.".to_string()
+        }
+        Some("HOST_LAUNCHER_OUTDATED") => "this launcher is too old to host. Update it from the prompt at start, then try again.".to_string(),
+        Some("HOST_COOLDOWN") => "a server on this PC failed a moment ago. Wait a few minutes, then try again.".to_string(),
+        Some("HOST_CONSENT_REQUIRED") => "hosting is not turned on for this PC yet. Start the realm from this page to agree to it.".to_string(),
+        _ => "the server could not accept this PC right now. Try again in a minute; if it keeps happening, send your logs from \
+              Settings."
+            .to_string(),
     }
+}
+
+/// [2026-10-26] Pure: the memory sentence, with the memory Windows can still give a new server (commit available) and what a realm
+/// server needs (HOST_COMMIT_FLOOR_MIB).
+/// [2026-11-02] That memory is not the free RAM Task Manager shows: it is the commit headroom (Task Manager, Performance, Memory,
+/// "Committed": the second number minus the first) plus what the page file can still grow by, so the sentence says where to see it.
+pub(crate) fn memory_sentence(commit_available_mib: u64) -> String {
+    let gb = |mib: u64| format!("{:.1}", mib as f64 / 1024.0);
+    format!(
+        "Windows can give a new server {} GB of memory (free memory plus the page file; Task Manager, Performance, Memory, \
+         \"Committed\"), and a realm server needs {} GB. Close programs you are not using (browsers, other games), or let Windows \
+         manage the page file size (Change memory settings on this page), then try again.",
+        gb(commit_available_mib),
+        gb(HOST_COMMIT_FLOOR_MIB)
+    )
 }
 
 fn answered(response: Response) -> Result<Response, Failure> {
@@ -706,7 +758,8 @@ fn cached_hosted(app: Option<&AppHandle>, refresh: bool) -> Option<HostedRealm> 
         .and_then(|cache| cache.hosted.clone())
 }
 
-fn refresh_cache(app: &AppHandle) {
+/// Reads the account's realm again. True when the server answered (with a realm or with none).
+fn refresh_cache(app: &AppHandle) -> bool {
     let fetched = get(app, MINE)
         .ok()
         .and_then(|response| response.json::<MineView>().ok())
@@ -735,6 +788,52 @@ fn refresh_cache(app: &AppHandle) {
             list_own_realm(app, &realm);
         }
     }
+    answered
+}
+
+/// [2026-10-19] Every account with full access gets its realm without pressing a button: the realm is named after the
+/// username (there is nothing to choose) and starts Allowlisted (only players the host lets in; the panel's default). Once per
+/// account and launcher run, after the server said the account has none. A limited or signed-out account makes no request. A
+/// refusal (no username yet) is logged and the Host realm page still offers "Create your realm".
+pub(crate) fn ensure_own_realm(app: &AppHandle) {
+    static DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static RUNNING: Mutex<()> = Mutex::new(());
+    let Ok(_running) = RUNNING.try_lock() else {
+        return;
+    };
+    let Ok(account) = crate::commands::auth::current_account_id(app) else {
+        return;
+    };
+    if lock(&DONE).contains(&account) {
+        return;
+    }
+    if !refresh_cache(app) {
+        return;
+    }
+    lock(&DONE).push(account);
+    if !realm_absent() {
+        return;
+    }
+    match create_realm(app, "INVITE_ONLY") {
+        Ok(realm) => {
+            realm_log(&format!(
+                "own realm created automatically name={}",
+                realm.name
+            ));
+            list_own_realm(app, &realm);
+            refresh_cache(app);
+        }
+        Err(error) => realm_log(&format!("own realm not created automatically: {error}")),
+    }
+}
+
+/// [2026-10-19] Checks every 20 s whether the signed-in account needs its realm (`ensure_own_realm`): at startup, after an
+/// account gets full access and after another account signs in. Without a session or with a limited one it sends nothing.
+pub(crate) fn start_own_realm_watch(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        ensure_own_realm(&app);
+        std::thread::sleep(Duration::from_secs(20));
+    });
 }
 
 /// [2026-10-16, owner] The label of the host's own realm in the server list: "MysticFox's Realm", with the username as the server
@@ -798,10 +897,14 @@ fn list_own_realm(app: &AppHandle, realm: &HostedRealm) {
         Ok(added)
     });
     match outcome {
-        Ok(true) => realm_log(&format!(
-            "own realm added to the server list name={}",
-            realm.name
-        )),
+        Ok(true) => {
+            realm_log(&format!(
+                "own realm added to the server list name={}",
+                realm.name
+            ));
+            // [2026-10-19] The server list on screen reads it again (Home then offers "Use my realm").
+            let _ = app.emit(SERVERS_CHANGED_EVENT, ());
+        }
         Ok(false) => {}
         Err(error) => {
             lock(&LISTED).retain(|name| name != &realm.name);
@@ -888,6 +991,11 @@ fn read_limits(dir: &Path) -> Result<(BTreeMap<String, RealmHostOptions>, bool),
             stored
                 .servers
                 .into_iter()
+                // [2026-10-26] A limit saved under the old minimum (1 or 2) comes back as MIN_SERVERS.
+                .map(|(id, mut options)| {
+                    options.max_servers = options.max_servers.max(MIN_SERVERS);
+                    (id, options)
+                })
                 .filter(|(id, options)| {
                     !id.is_empty() && id.len() <= 64 && validate_options(options).is_ok()
                 })
@@ -968,6 +1076,8 @@ pub(crate) fn forget_realm_host_limits(app: &AppHandle, server_id: &str) {
 
 /// The Tauri event a Home banner listens for (`realm-notice` in src/api/tauri.ts).
 pub(crate) const REALM_NOTICE_EVENT: &str = "realm-notice";
+/// [2026-10-19] The server list changed natively (the own realm was added): the UI reads it again.
+pub(crate) const SERVERS_CHANGED_EVENT: &str = "servers-changed";
 
 /// What a member of a realm is told when a session of the realm ended for a reason worth a word. Plain text, as written.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -993,6 +1103,176 @@ pub(super) fn leave_notice(reason: &str) -> Option<RealmNotice> {
 /// Emits the notice for a leave, if it has one. The game keeps running: this never ends it.
 pub(super) fn notify_session_leave(app: &AppHandle, reason: &str) {
     if let Some(notice) = leave_notice(reason) {
+        let _ = app.emit(REALM_NOTICE_EVENT, notice);
+    }
+}
+
+/// [2026-10-21] The longest sentence a removal notice shows (the backend's is shorter: a realm name and a 200-character reason).
+const REMOVAL_SENTENCE_MAX_CHARS: usize = 300;
+
+/// [2026-10-21] A kick or ban as the backend tells it (`REALM_REMOVAL_NOTICE`), with its sentence: same event and shape as a
+/// leave notice, so the Home banner shows it; it replaces the plain "removed" banner the hub's leave showed a moment before.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RemovalNotice {
+    pub reason: &'static str,
+    pub message: String,
+    /// The sentence names the realm: the banner adds no realm name of its own (that would be the selected server's).
+    #[serde(rename = "namesRealm")]
+    pub names_realm: bool,
+}
+
+/// The reasons a removal notice is shown for.
+pub(super) fn removal_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "KICKED" => Some("KICKED"),
+        "BANNED" => Some("BANNED"),
+        _ => None,
+    }
+}
+
+/// The notice for a kick or ban: the backend's sentence as plain text (control characters dropped, at most
+/// `REMOVAL_SENTENCE_MAX_CHARS`), or the leave notice's own sentence when it sent none. Any other reason shows nothing.
+pub(super) fn removal_notice(reason: &str, message: &str) -> Option<RemovalNotice> {
+    let reason = removal_reason(reason)?;
+    let text: String = message
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(REMOVAL_SENTENCE_MAX_CHARS)
+        .collect();
+    let text = text.trim();
+    let message = if text.is_empty() {
+        leave_notice(reason)?.message.to_string()
+    } else {
+        text.to_string()
+    };
+    Some(RemovalNotice {
+        reason,
+        message,
+        names_realm: true,
+    })
+}
+
+/// What the transport module is told when a realm hunt's host drops a removed player (its log only).
+pub(super) fn hunt_removal_reason(reason: &str) -> &'static str {
+    if reason == "BANNED" {
+        "banned"
+    } else {
+        "kicked"
+    }
+}
+
+/// The file the game's runtime reads to show the notice in game (`%LOCALAPPDATA%\MysticParadox\realm-notice.txt`): `MPNOTICE1`,
+/// the notice's id, the unix milliseconds it was written and the sentence, one per line. The runtime shows a notice once, and
+/// never one written before its game started or more than 10 minutes ago.
+pub(crate) fn game_notice_body(id: &str, written_unix_ms: u128, message: &str) -> String {
+    let id: String = id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .take(64)
+        .collect();
+    let message: String = message
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    format!("MPNOTICE1\n{id}\n{written_unix_ms}\n{message}\n")
+}
+
+/// Written whole to a temporary file, then moved over the old one (the runtime never reads half a notice).
+fn write_game_notice(id: &str, message: &str) {
+    let Some(dir) =
+        std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("MysticParadox"))
+    else {
+        return;
+    };
+    let written = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let temporary = dir.join("realm-notice.txt.tmp");
+    let result = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&temporary, game_notice_body(id, written, message)))
+        .and_then(|_| std::fs::rename(&temporary, dir.join("realm-notice.txt")));
+    if let Err(error) = result {
+        realm_log(&format!("the game's realm notice was not written: {error}"));
+    }
+}
+
+/// [2026-10-26] What the host is told when the operator stops or restarts its realm from the dashboard: one sentence, with the
+/// operator's reason when it sent one (plain text, control characters dropped, at most `REMOVAL_SENTENCE_MAX_CHARS`). None for an
+/// action this launcher does not know.
+pub(crate) fn operator_sentence(action: &str, reason: &str) -> Option<String> {
+    let done = match action {
+        "stop" => "stopped",
+        "restart" => "restarted",
+        _ => return None,
+    };
+    let reason: String = reason
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(REMOVAL_SENTENCE_MAX_CHARS)
+        .collect();
+    let reason = reason.trim().trim_end_matches('.');
+    Some(if reason.is_empty() {
+        format!("Mystic Paradox {done} your realm.")
+    } else {
+        format!("Mystic Paradox {done} your realm: {reason}.")
+    })
+}
+
+/// [2026-10-26] The operator's
+/// stop or restart (`REALM_HOST_COMMAND` on the control channel): the panel's own Stop realm / Restart realm, for the realm servers
+/// this launcher started and nothing else. The host is told why on the panel, on Home and in game. A realm that is not running is
+/// left alone, and so is an action this launcher does not know.
+pub(super) fn operator_command(app: &AppHandle, action: &str, reason: &str) {
+    let Some(sentence) = operator_sentence(action, reason) else {
+        realm_log(&format!(
+            "realm host command ignored: unknown action {action:?}"
+        ));
+        return;
+    };
+    let options = {
+        let _lifecycle = lock(lifecycle());
+        let (state, options) = {
+            let host = lock(host_state());
+            (host.state, host.options)
+        };
+        if state == HostState::Stopped {
+            realm_log(&format!(
+                "realm host command {action}: the realm is not running"
+            ));
+            return;
+        }
+        realm_log(&format!("realm host {action} by the operator"));
+        stop_locked(app, None);
+        options
+    };
+    if action == "restart" {
+        match start_realm(app, options) {
+            Ok(()) => set_notice(Some(sentence.clone())),
+            Err(message) => set_error(format!("{sentence} It did not start again: {message}")),
+        }
+    } else {
+        set_notice(Some(sentence.clone()));
+    }
+    let _ = app.emit(
+        REALM_NOTICE_EVENT,
+        RemovalNotice {
+            reason: "OPERATOR",
+            message: sentence.clone(),
+            names_realm: true,
+        },
+    );
+    let written = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    write_game_notice(&format!("operator-{action}-{written}"), &sentence);
+}
+
+/// [2026-10-21] Emits a kick or ban notice (`REALM_REMOVAL_NOTICE`) and hands its sentence to the game. Never ends a session.
+pub(super) fn notify_removal(app: &AppHandle, id: &str, reason: &str, message: &str) {
+    if let Some(notice) = removal_notice(reason, message) {
+        write_game_notice(id, &notice.message);
         let _ = app.emit(REALM_NOTICE_EVENT, notice);
     }
 }
@@ -1202,6 +1482,7 @@ pub(super) fn snapshot(app: Option<&AppHandle>, refresh: bool) -> RealmHostStatu
             name: realm.name.clone(),
             serving,
             join_policy: realm.join_policy.clone(),
+            listed: realm.listed,
             join_request_count: realm.join_request_count,
         }),
         no_realm: hosted.is_none() && realm_absent(),
@@ -1218,6 +1499,9 @@ pub(super) fn snapshot(app: Option<&AppHandle>, refresh: bool) -> RealmHostStatu
                     .map(|ban| BanSummary {
                         account_id: ban.account_id.clone(),
                         display_name: ban.display_name.clone(),
+                        avatar_url: crate::commands::auth::checked_avatar_url(
+                            ban.avatar_url.clone(),
+                        ),
                         reason: ban.reason.clone(),
                         at: ban.at.clone(),
                     })
@@ -1317,16 +1601,63 @@ pub async fn realm_host_stop(app: AppHandle) -> RealmHostStatus {
     .await
 }
 
+/// [2026-10-26] Stop, then start again with the same limits: Ramsgate, Training and every hunt
+/// on this PC close first, and the start runs all its checks again (it also installs a published runtime update when nothing
+/// runs from the game folder). A realm that is not running is not started.
 #[tauri::command]
-pub async fn realm_host_kick(app: AppHandle, account_id: String) -> RealmHostStatus {
+pub async fn realm_host_restart(app: AppHandle) -> RealmHostStatus {
+    run(app, |app| {
+        let options = {
+            let _lifecycle = lock(lifecycle());
+            let (state, options) = {
+                let host = lock(host_state());
+                (host.state, host.options)
+            };
+            if state == HostState::Stopped {
+                None
+            } else {
+                realm_log("realm host restart requested");
+                stop_locked(app, None);
+                Some(options)
+            }
+        };
+        match options {
+            None => {
+                set_error("The realm is not running, so there is nothing to restart.".to_string())
+            }
+            Some(options) => match start_realm(app, options) {
+                Ok(()) => set_notice(Some("The realm restarted.".to_string())),
+                Err(message) => set_error(format!(
+                    "The realm stopped but did not start again: {message}"
+                )),
+            },
+        }
+        snapshot(Some(app), true)
+    })
+    .await
+}
+
+/// [2026-10-21] A kick takes an optional reason, checked as a ban's: the kicked player is told it (the backend's notice).
+#[tauri::command]
+pub async fn realm_host_kick(
+    app: AppHandle,
+    account_id: String,
+    reason: Option<String>,
+) -> RealmHostStatus {
     run(app, move |app| {
-        member_action(
-            app,
-            &account_id,
-            "kick",
-            json!({}),
-            "The player was removed from the realm.",
-        );
+        match ban_reason(reason) {
+            Ok(reason) => {
+                let body = reason.map_or_else(|| json!({}), |reason| json!({ "reason": reason }));
+                member_action(
+                    app,
+                    &account_id,
+                    "kick",
+                    body,
+                    "The player was removed from the realm.",
+                );
+            }
+            Err(message) => set_error(message),
+        }
         snapshot(Some(app), true)
     })
     .await
@@ -1506,6 +1837,16 @@ pub async fn realm_host_create(app: AppHandle, join_policy: String) -> RealmHost
     .await
 }
 
+/// [2026-10-22] Shows the realm in Discover, or takes it out (the realm is created unlisted).
+#[tauri::command]
+pub async fn realm_host_set_listed(app: AppHandle, listed: bool) -> RealmHostStatus {
+    run(app, move |app| {
+        set_listed(app, listed);
+        snapshot(Some(app), true)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn realm_host_set_join_policy(app: AppHandle, join_policy: String) -> RealmHostStatus {
     run(app, move |app| {
@@ -1577,6 +1918,10 @@ fn invite_sentence(answer: &Value, typed: &str) -> String {
 pub struct RealmPersonSummary {
     pub account_id: String,
     pub display_name: Option<String>,
+    /// [2026-10-23] The Discord picture (cdn.discordapp.com), when the account is linked to Discord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+
     /// When they joined (an allowed player) or were invited (an invite).
     pub at: Option<String>,
 }
@@ -1609,6 +1954,8 @@ struct PeopleHostedView {
 struct PeopleMemberView {
     account_id: String,
     display_name: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
     role: String,
     joined_at: Option<String>,
 }
@@ -1652,13 +1999,22 @@ fn parse_people(body: &[u8]) -> Result<RealmPeopleStatus, String> {
         .map(|member| RealmPersonSummary {
             account_id: member.account_id,
             display_name: member.display_name,
+            avatar_url: crate::commands::auth::checked_avatar_url(member.avatar_url),
             at: member.joined_at,
         })
         .collect();
     members.sort_by(|a, b| b.at.cmp(&a.at));
+    let invites = hosted
+        .player_invites
+        .into_iter()
+        .map(|invite| RealmPersonSummary {
+            avatar_url: crate::commands::auth::checked_avatar_url(invite.avatar_url),
+            ..invite
+        })
+        .collect();
     Ok(RealmPeopleStatus {
         members,
-        invites: hosted.player_invites,
+        invites,
         error: None,
     })
 }
@@ -1683,6 +2039,28 @@ fn set_join_policy(app: &AppHandle, join_policy: &str) {
         Ok(_) => {
             realm_log(&format!("realm join policy set to {join_policy}"));
             set_notice(Some(sentence.to_string()));
+        }
+        Err(failure) => set_error(failure.readable()),
+    }
+}
+
+/// [2026-10-22] Whether the realm is shown in Discover, through the same settings route.
+fn set_listed(app: &AppHandle, listed: bool) {
+    match post(
+        app,
+        &format!("{MINE}/settings"),
+        &json!({ "listed": listed }),
+    ) {
+        Ok(_) => {
+            realm_log(&format!("realm listed set to {listed}"));
+            set_notice(Some(
+                if listed {
+                    "Your realm is shown in Discover now. Who can join still decides who gets in."
+                } else {
+                    "Your realm is no longer shown in Discover. Players can still join it by your username."
+                }
+                .to_string(),
+            ));
         }
         Err(failure) => set_error(failure.readable()),
     }
@@ -1750,25 +2128,54 @@ fn start_realm(app: &AppHandle, options: RealmHostOptions) -> Result<(), String>
     if let Err(error) = save_limits(app, options) {
         realm_log(&format!("saving the realm limits failed: {error}"));
     }
-    if coop_artifacts().is_none() {
-        return Err(
-            "Co-op hunts are off on this server, so this PC cannot host a realm.".to_string(),
-        );
-    }
+    // [2026-10-29] The server, the game folder and the memory are checked before the co-op files: a later Dauntless release, or a
+    // folder another project changed, was reported as "co-op files do not match" with Repair as the advice.
     let target = active_target(app);
     if !target.uses_official_feed() {
         return Err("Select the official server or a Paradox realm to host a realm.".to_string());
     }
-    let (free_mib, commit_mib) = control::memory_status();
-    if commit_mib < HOST_COMMIT_FLOOR_MIB {
-        return Err(format!(
-            "Hosting needs {HOST_COMMIT_FLOOR_MIB} MiB of memory available (including the page file); {commit_mib} MiB is available."
+    let Some(exe) = target.exe_path.clone() else {
+        return Err(
+            "Choose your Dauntless 1.14.7 folder in Library first, then start the realm."
+                .to_string(),
+        );
+    };
+    // A later release cannot run the runtime at all, whatever the server's game-files mode.
+    let root = crate::launch::game_files::install_root(&exe)?;
+    let build = crate::launch::game_build::check(&root, None, false);
+    if build.verdict == crate::launch::game_build::BuildVerdict::OtherVersion {
+        realm_log(&format!(
+            "realm host start refused: another Dauntless release ({})",
+            build.summary
         ));
+        return Err(build.summary);
+    }
+    // [2026-10-20] The game folder is checked before the realm's servers start from it (launch/game_files.rs): another project's
+    // loader in it crashed realm hubs at start ("InternalServer readiness timed out", 20 Oct).
+    let mode = crate::commands::auth::fetch_policy_cached(app)
+        .ok()
+        .and_then(|policy| policy.game_files);
+    crate::launch::game_files::gate(app, &exe, mode.as_deref(), &|line| realm_log(line))
+        .map_err(|refusal| host_game_files_refusal(&refusal))?;
+    let memory = control::memory_detail();
+    let (free_mib, commit_mib) = (memory.free_mib, memory.commit_now_mib);
+    if commit_mib < HOST_COMMIT_FLOOR_MIB {
+        realm_log(&format!(
+            "host start refused: {commit_mib} MiB of commit headroom for a new server, {free_mib} MiB free physical memory; \
+             needs {HOST_COMMIT_FLOOR_MIB} MiB"
+        ));
+        return Err(memory_sentence(commit_mib));
     }
     if low_free_memory(free_mib) {
         realm_log(&format!(
             "host start with {free_mib} MiB free physical memory (under {HOST_MEMORY_FLOOR_MIB} MiB, logged only); {commit_mib} MiB commit available"
         ));
+    }
+    // [2026-10-19] Read now (installing the co-op files if needed), not the control loop's last result: a new tester could
+    // not host until the launcher was restarted (a test).
+    if let Err(reason) = super::switch_for_host_start(app) {
+        realm_log(&format!("realm host start refused: co-op off ({reason})"));
+        return Err(host_start_refusal(&reason));
     }
     ensure_host_transport(app)?;
     // Before the hub start, not after it: the backend's refusal waits for a report that says the transport is ready.
@@ -1812,6 +2219,11 @@ fn start_realm(app: &AppHandle, options: RealmHostOptions) -> Result<(), String>
             Ok(())
         }
         Err(error) => {
+            let error = if error == RUNTIME_UPDATE_WAITING {
+                RUNTIME_UPDATE_WAITING_START.to_string()
+            } else {
+                error
+            };
             let mut host = lock(host_state());
             host.heartbeat_stop = None;
             host.state = HostState::Stopped;
@@ -1819,6 +2231,112 @@ fn start_realm(app: &AppHandle, options: RealmHostOptions) -> Result<(), String>
             Err(error)
         }
     }
+}
+
+/// [2026-10-20] The game-files refusal on the Host realm page: the sentence without its code, and where the Clean up is.
+fn host_game_files_refusal(refusal: &str) -> String {
+    let dirty = refusal.starts_with(crate::launch::game_files::GAME_FILES_DIRTY);
+    let text = refusal.split_once(": ").map_or(refusal, |(_, text)| text);
+    if dirty {
+        format!("{text} Open Library, Game files, choose Clean up, then start the realm again.")
+    } else {
+        text.to_string()
+    }
+}
+
+/// The player's words for a co-op switch that stays off at a realm start: the server's switch, a refusal the screens already
+/// word (a limited account), or the files.
+/// [2026-10-29] Each cause has its own words: before, everything but the first two read "its co-op files do not match ... choose
+/// Repair", also when the server could not be reached, its file list could not be read, or a file could not be read.
+fn host_start_refusal(reason: &str) -> String {
+    // [2026-11-01] A launcher below the file list's minimum: Guard's own sentence (update the launcher), never a file to repair.
+    if let Some(start) = reason.find(crate::launch::guard::LAUNCHER_OUT_OF_DATE) {
+        let sentence = &reason[start..];
+        return sentence
+            .split_once("; installing the runtime files failed")
+            .map_or(sentence, |(sentence, _)| sentence)
+            .to_string();
+    }
+    // An account refusal's own sentence, without its code (the Host realm page shows the text as it is).
+    if reason.starts_with("AUTH_") {
+        return reason
+            .split_once(": ")
+            .map_or(reason, |(_, sentence)| sentence)
+            .to_string();
+    }
+    if reason.contains("co-op hunts are off on this server") {
+        return "Co-op hunts are off on this server, so this PC cannot host a realm.".to_string();
+    }
+    if reason.contains("DISABLE_COOP_TRANSPORT.flag") {
+        return "Co-op is switched off on this PC by the file DISABLE_COOP_TRANSPORT.flag in the game folder. Delete it, then \
+                start the realm again."
+            .to_string();
+    }
+    let (reason, install_error) = match reason.split_once("; installing the runtime files failed: ")
+    {
+        Some((reason, install)) => (reason, Some(install)),
+        None => (reason, None),
+    };
+    let install_note = install_error
+        .map(|error| format!(" Installing it again failed: {}.", trim_sentence(error)))
+        .unwrap_or_default();
+    if reason.starts_with("Can't reach")
+        || reason.contains("Couldn't fetch the signed Guard manifest")
+    {
+        return "This PC cannot host a realm right now: the Mystic Paradox server can't be reached. Check your internet \
+                connection, then start the realm again."
+            .to_string();
+    }
+    if let Some(name) = between(reason, "Required Guard artifact ", " is missing") {
+        return format!(
+            "This PC cannot host a realm yet: {name} is missing from your game folder.{install_note} An antivirus may have \
+             removed it (check its quarantine and allow the game folder); then open Library and choose Repair."
+        );
+    }
+    if let Some(name) = between(reason, "Guard artifact ", " failed verification") {
+        return format!(
+            "This PC cannot host a realm yet: {name} in your game folder is not the version the server lists for your account \
+             (an older one, or a file another program changed).{install_note} Open Library and choose Repair, then start the \
+             realm again."
+        );
+    }
+    if reason.contains("reparse point") {
+        return "This PC cannot host a realm: a folder inside the game's Archon folder is a link or junction, so the game's \
+                files are not where they seem. Install Dauntless in a normal folder, then start the realm again."
+            .to_string();
+    }
+    if reason.starts_with("Couldn't read") || reason.starts_with("Couldn't inspect") {
+        return crate::install::os_errors::explain(
+            "This PC cannot host a realm yet: a file in the game folder could not be read",
+            reason,
+        );
+    }
+    if reason.contains("Guard manifest") || reason.contains("co-op set") {
+        return format!(
+            "This PC cannot host a realm right now: the server's file list for your account could not be used ({}). Try \
+             again in a few minutes; if it stays, tell us on Discord.",
+            trim_sentence(reason)
+        );
+    }
+    match install_error {
+        Some(error) => format!(
+            "This PC cannot host a realm yet: the co-op files could not be installed ({}).",
+            trim_sentence(error)
+        ),
+        None => format!("This PC cannot host a realm yet: {}", reason.trim()),
+    }
+}
+
+/// The text between `start` and `end` in `text`, when both are there.
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = text.find(start)? + start.len();
+    let length = text[from..].find(end)?;
+    Some(&text[from..from + length]).filter(|found| !found.is_empty())
+}
+
+/// A sentence without its closing full stop, to sit inside another one.
+fn trim_sentence(text: &str) -> &str {
+    text.trim().trim_end_matches('.')
 }
 
 #[derive(Deserialize)]
@@ -1864,26 +2382,85 @@ fn is_report_pending(failure: &Failure) -> bool {
         )
 }
 
+/// [2026-10-26] The backend refused this PC's game files (HOST_RUNTIME_UNVERIFIED). Usually a runtime was published while this
+/// PC hosted: a game keeps the runtime it started with, and a hub needs the published one.
+fn is_runtime_refusal(failure: &Failure) -> bool {
+    failure.code == "REALM_HOST_INELIGIBLE"
+        && failure.reason.as_deref() == Some("HOST_RUNTIME_UNVERIFIED")
+}
+
+/// [2026-10-26] `start_hub`'s answer when a runtime update is ready but the game folder is in use (the game, or a hunt or hub this
+/// PC hosts): the supervisor waits without counting a failed restart; a start from the page asks the player to close the game.
+pub(crate) const RUNTIME_UPDATE_WAITING: &str = "RUNTIME_UPDATE_WAITING";
+const RUNTIME_UPDATE_WAIT_STEP: Duration = Duration::from_secs(30);
+const RUNTIME_UPDATE_WAITING_RESTART: &str =
+    "A game update is ready. Close the game: once nothing runs from the game folder, the realm installs it and starts again by itself.";
+const RUNTIME_UPDATE_WAITING_START: &str =
+    "A game update is ready. Close the game, then start the realm: it installs the update first.";
+
+enum HostingRuntimeUpdate {
+    Installed(String),
+    GameRunning,
+    NotNeeded,
+    Failed(String),
+}
+
+/// Whether the account channel publishes a newer runtime than the one in the selected server's game folder.
+fn runtime_update_published(app: &AppHandle) -> Result<Option<String>, String> {
+    let channel = crate::commands::auth::fetch_policy_cached(app)?.channel;
+    let status = tauri::async_runtime::block_on(crate::commands::updates::check_runtime_update(
+        app.clone(),
+        channel.clone(),
+    ))?;
+    Ok((status.feed_managed && status.available).then_some(channel))
+}
+
+/// [2026-10-26] A HOST_RUNTIME_UNVERIFIED refusal:
+/// when a newer runtime is published, install it now if nothing runs from the game folder, else report that the game must close.
+fn update_runtime_for_hosting(app: &AppHandle) -> HostingRuntimeUpdate {
+    let channel = match runtime_update_published(app) {
+        Ok(Some(channel)) => channel,
+        Ok(None) => return HostingRuntimeUpdate::NotNeeded,
+        Err(error) => return HostingRuntimeUpdate::Failed(error),
+    };
+    match crate::launch::process::is_dauntless_process_running() {
+        Ok(false) => {}
+        Ok(true) => return HostingRuntimeUpdate::GameRunning,
+        Err(error) => return HostingRuntimeUpdate::Failed(error),
+    }
+    match tauri::async_runtime::block_on(crate::commands::updates::install_runtime_update(
+        app.clone(),
+        channel,
+    )) {
+        Ok(status) => HostingRuntimeUpdate::Installed(status.version.unwrap_or_default()),
+        Err(error) => HostingRuntimeUpdate::Failed(error),
+    }
+}
+
 const REPORT_WAIT_STEP: Duration = Duration::from_secs(5);
 const REPORT_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// One hub start: `hubs/start`, then the host bundle (which fetches the bootstrap, starts the server and the transport,
 /// and sends route-ready). Returns the hub's session id once it is RUNNING.
-fn start_hub(app: &AppHandle, max_players: u32) -> Result<String, String> {
-    let body = json!({ "hubKind": "RAMSGATE", "maxPlayers": max_players });
+/// Posts the hub start, waiting up to `REPORT_WAIT_LIMIT` for this PC's host report to land.
+fn post_hub_start(app: &AppHandle, body: &Value) -> Result<Response, Failure> {
     let waited_from = Instant::now();
-    let started = loop {
-        let attempt = match post(app, HUB_START, &body) {
+    loop {
+        let attempt = match post(app, HUB_START, body) {
             Err(failure) if failure.code == "REALM_HUB_EXISTS" => {
                 // The backend still holds the previous hub (its lease has not lapsed): end it, then start again once.
                 let _ = post(app, HUB_STOP, &json!({ "hubKind": "RAMSGATE" }));
-                post(app, HUB_START, &body)
+                post(app, HUB_START, body)
             }
             other => other,
         };
         match attempt {
+            // [2026-10-26] A refused runtime with a newer one published is not a late report: no 30 s wait for it.
             Err(failure)
-                if is_report_pending(&failure) && waited_from.elapsed() < REPORT_WAIT_LIMIT =>
+                if is_report_pending(&failure)
+                    && waited_from.elapsed() < REPORT_WAIT_LIMIT
+                    && !(is_runtime_refusal(&failure)
+                        && matches!(runtime_update_published(app), Ok(Some(_)))) =>
             {
                 realm_log(&format!(
                     "hub start waits for this PC's next host report reason={}",
@@ -1891,10 +2468,35 @@ fn start_hub(app: &AppHandle, max_players: u32) -> Result<String, String> {
                 ));
                 std::thread::sleep(REPORT_WAIT_STEP);
             }
-            other => break other,
+            other => return other,
         }
+    }
+}
+
+fn start_hub(app: &AppHandle, max_players: u32) -> Result<String, String> {
+    let body = json!({ "hubKind": "RAMSGATE", "maxPlayers": max_players });
+    let response = match post_hub_start(app, &body) {
+        Ok(response) => response,
+        Err(failure) if is_runtime_refusal(&failure) => match update_runtime_for_hosting(app) {
+            HostingRuntimeUpdate::Installed(version) => {
+                realm_log(&format!(
+                    "runtime {version} installed for hosting (the backend refused the old one); hub start again"
+                ));
+                report_host_presence(app);
+                post_hub_start(app, &body).map_err(|failure| failure.readable())?
+            }
+            HostingRuntimeUpdate::GameRunning => {
+                realm_log("hub start waits: a game update is ready and the game folder is in use");
+                return Err(RUNTIME_UPDATE_WAITING.to_string());
+            }
+            HostingRuntimeUpdate::NotNeeded => return Err(failure.readable()),
+            HostingRuntimeUpdate::Failed(error) => {
+                realm_log(&format!("runtime update for hosting failed: {error}"));
+                return Err(format!("The game update could not be installed: {error}"));
+            }
+        },
+        Err(failure) => return Err(failure.readable()),
     };
-    let response = started.map_err(|failure| failure.readable())?;
     let hub: HubStarted = response
         .json()
         .map_err(|_| "The server returned an invalid hub answer.".to_string())?;
@@ -2096,10 +2698,13 @@ fn supervise(app: AppHandle, stop: Receiver<()>) {
                 let uptime = run
                     .started
                     .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+                // [2026-10-20] The host's own game counts as someone present (`host_game_present`).
                 let present = hosted_sessions()
                     .iter()
                     .find(|session| session.session_id == run.session_id)
-                    .is_some_and(|session| !session.live.peers.is_empty());
+                    .is_some_and(|session| {
+                        !session.live.peers.is_empty() || host_game_present(&session.live, now)
+                    });
                 if scheduled_restart_due(uptime, present) {
                     realm_log(&format!(
                         "scheduled hub restart uptimeSeconds={}",
@@ -2170,6 +2775,13 @@ fn supervise(app: AppHandle, stop: Receiver<()>) {
                             "realm hub restarted attempt={attempt} session={session_id}"
                         ));
                     }
+                    Err(error) if error == RUNTIME_UPDATE_WAITING => {
+                        // Waiting for the game to close is not a failed restart: it never stops the hosting.
+                        attempts.pop();
+                        lock(host_state()).notice =
+                            Some(info_notice(RUNTIME_UPDATE_WAITING_RESTART));
+                        due = Some(now + RUNTIME_UPDATE_WAIT_STEP);
+                    }
                     Err(error) => {
                         realm_log(&format!(
                             "realm hub restart attempt={attempt} failed: {error}"
@@ -2197,11 +2809,10 @@ fn training_sweep(app: &AppHandle, idle: &mut HashMap<String, Instant>, now: Ins
         .collect();
     idle.retain(|id, _| training.iter().any(|session| &session.session_id == id));
     for session in training {
-        let since = next_idle_since(
-            idle.get(&session.session_id).copied(),
-            session.live.peers.len(),
-            now,
-        );
+        // [2026-10-20] The host's own game is a player too: only remote peers were counted, so a Training hub with just its host
+        // inside was stopped as idle and the host went back to the menu (seen live).
+        let present = session.live.peers.len() + usize::from(host_game_present(&session.live, now));
+        let since = next_idle_since(idle.get(&session.session_id).copied(), present, now);
         match since {
             Some(at) => {
                 idle.insert(session.session_id.clone(), at);
@@ -2256,6 +2867,99 @@ pub(super) fn offer_refusal() -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    // [2026-10-29] Each reason the co-op files stay off has its own words; none of them is the old "do not match ... Repair" for
+    // a cause Repair cannot fix.
+    #[test]
+    fn a_refused_realm_start_names_its_own_cause() {
+        let offline = host_start_refusal("Can't reach the Mystic Paradox server right now.");
+        assert!(
+            offline.contains("can't be reached") && offline.contains("internet"),
+            "{offline}"
+        );
+        let missing = host_start_refusal(
+            "Required Guard artifact winmm.dll is missing.; installing the runtime files failed: The runtime file in the game \
+             folder could not be replaced: the disk is full. Free some space on the game's drive, then try again.",
+        );
+        assert!(
+            missing.contains("winmm.dll is missing from your game folder"),
+            "{missing}"
+        );
+        assert!(missing.contains("the disk is full"), "{missing}");
+        let changed =
+            host_start_refusal("Guard artifact ParadoxTransport.dll failed verification.");
+        assert!(
+            changed.contains("ParadoxTransport.dll in your game folder is not the version"),
+            "{changed}"
+        );
+        assert!(changed.contains("Repair"), "{changed}");
+        let flag = host_start_refusal("DISABLE_COOP_TRANSPORT.flag is present");
+        assert!(flag.contains("Delete it"), "{flag}");
+        let locked = host_start_refusal(
+            "Couldn't read file: The process cannot access the file because it is being used by another process. (os error 32)",
+        );
+        assert!(
+            locked.contains("another program is using the file"),
+            "{locked}"
+        );
+        let list = host_start_refusal("The Guard manifest envelope was malformed.");
+        assert!(
+            list.contains("file list") && !list.contains("Repair"),
+            "{list}"
+        );
+        assert_eq!(
+            host_start_refusal("co-op hunts are off on this server"),
+            "Co-op hunts are off on this server, so this PC cannot host a realm."
+        );
+        assert_eq!(
+            host_start_refusal("AUTH_ACCESS_LIMITED: Your account has no tester access yet."),
+            "Your account has no tester access yet."
+        );
+        // An unknown reason is shown as it is, not as a file mismatch.
+        assert_eq!(
+            host_start_refusal("something new"),
+            "This PC cannot host a realm yet: something new"
+        );
+        // [2026-11-01] A launcher below the file list's minimum is told to update, never to repair files.
+        let old = crate::launch::guard::launcher_out_of_date("0.1.96", "0.1.98");
+        assert_eq!(
+            host_start_refusal(&format!(
+                "{old}; installing the runtime files failed: No runtime update is published for this channel."
+            )),
+            old
+        );
+        assert!(
+            old.contains("0.1.96") && old.contains("0.1.98") && old.contains("Update now"),
+            "{old}"
+        );
+    }
+
+    // [2026-10-23] Discord pictures on the allowed players and invites: kept when on Discord's image host, dropped otherwise.
+    #[test]
+    fn the_people_lists_carry_discord_pictures_from_discords_image_host_only() {
+        let body = br#"{"hosted":{"members":[
+            {"accountId":"a","displayName":"Nova","avatarUrl":"https://cdn.discordapp.com/avatars/1/a_00.gif?size=128","role":"MEMBER","joinedAt":null},
+            {"accountId":"b","displayName":"Mira","avatarUrl":"https://example.com/x.png","role":"MEMBER","joinedAt":null}],
+            "playerInvites":[{"accountId":"c","displayName":"Guest","avatarUrl":"https://cdn.discordapp.com/avatars/2/00.png","at":null}]},"memberOf":[]}"#;
+        let status = parse_people(body).unwrap();
+        let picture = |id: &str| {
+            status
+                .members
+                .iter()
+                .chain(status.invites.iter())
+                .find(|person| person.account_id == id)
+                .and_then(|person| person.avatar_url.clone())
+        };
+        assert_eq!(
+            picture("a").as_deref(),
+            Some("https://cdn.discordapp.com/avatars/1/a_00.gif?size=128")
+        );
+        assert_eq!(picture("b"), None, "another host is never loaded");
+        assert_eq!(
+            picture("c").as_deref(),
+            Some("https://cdn.discordapp.com/avatars/2/00.png")
+        );
+    }
+
     // [2026-10-16] The host's allowed players and invites, and the invite notice.
     #[test]
     fn the_people_lists_keep_members_without_the_host_newest_first_and_the_invites() {
@@ -2306,11 +3010,12 @@ mod tests {
 
     #[test]
     fn default_max_servers_follows_the_formula_and_clamps() {
-        assert_eq!(default_max_servers(0), 1);
-        assert_eq!(default_max_servers(2), 1);
-        assert_eq!(default_max_servers(4), 1); // (4 - 4) / 1.5 = 0, clamped up
-        assert_eq!(default_max_servers(6), 1); // 2 / 1.5 = 1.33, floor 1
-        assert_eq!(default_max_servers(8), 2); // 4 / 1.5 = 2.67, floor 2
+        // [2026-10-26] Never under MIN_SERVERS (3).
+        assert_eq!(default_max_servers(0), 3);
+        assert_eq!(default_max_servers(2), 3);
+        assert_eq!(default_max_servers(4), 3); // (4 - 4) / 1.5 = 0, clamped up
+        assert_eq!(default_max_servers(6), 3); // 2 / 1.5 = 1.33, clamped up
+        assert_eq!(default_max_servers(8), 3); // 4 / 1.5 = 2.67, clamped up
         assert_eq!(default_max_servers(10), 4); // 6 / 1.5 = 4
         assert_eq!(default_max_servers(16), 6); // 12 / 1.5 = 8, clamped to 6
         assert_eq!(default_max_servers(64), 6);
@@ -2320,9 +3025,9 @@ mod tests {
     // [2026-10-16] The commit available decides (HOST_COMMIT_FLOOR_MIB); low free physical memory only logs (low_free_memory).
     #[test]
     fn capacity_refuses_below_the_commit_floor_and_at_the_server_limit() {
-        assert_eq!(capacity_decision(4096, 0, 1), CapacityDecision::Accept);
+        assert_eq!(capacity_decision(2048, 0, 1), CapacityDecision::Accept);
         assert_eq!(
-            capacity_decision(4095, 0, 1),
+            capacity_decision(2047, 0, 1),
             CapacityDecision::Refuse {
                 reason: "HOST_BUSY"
             }
@@ -2349,6 +3054,34 @@ mod tests {
         assert!(low_free_memory(2006));
         assert!(low_free_memory(3071));
         assert!(!low_free_memory(3072));
+    }
+
+    #[test]
+    fn a_refused_runtime_is_told_apart_and_worded_for_the_player() {
+        let refusal = |reason: &str| Failure {
+            status: 409,
+            code: "REALM_HOST_INELIGIBLE".to_string(),
+            message: String::new(),
+            reason: Some(reason.to_string()),
+        };
+        assert!(is_runtime_refusal(&refusal("HOST_RUNTIME_UNVERIFIED")));
+        assert!(!is_runtime_refusal(&refusal("HOST_PRESENCE_MISSING")));
+        assert!(is_report_pending(&refusal("HOST_RUNTIME_UNVERIFIED")));
+        let text = ineligible_text(Some("HOST_RUNTIME_UNVERIFIED"));
+        assert!(text.contains("Repair on the Library page"), "{text}");
+        assert!(!text.contains("not verified"), "{text}");
+        // [2026-10-26] The memory sentence carries this PC's numbers and what to do.
+        let memory = memory_sentence(1_740);
+        assert!(
+            memory.contains("give a new server 1.7 GB of memory")
+                && memory.contains("needs 2.0 GB"),
+            "{memory}"
+        );
+        assert!(memory.contains("page file"), "{memory}");
+        assert!(
+            RUNTIME_UPDATE_WAITING_RESTART.starts_with("A game update is ready. Close the game")
+        );
+        assert!(RUNTIME_UPDATE_WAITING_START.contains("start the realm"));
     }
 
     #[test]
@@ -2480,10 +3213,16 @@ mod tests {
     fn options_are_checked_at_their_limits() {
         let ok = RealmHostOptions {
             max_players: 1,
-            max_servers: 1,
+            max_servers: 3,
             afk_seconds: None,
         };
         assert!(validate_options(&ok).is_ok());
+        // [2026-10-26] Under MIN_SERVERS (3) is refused.
+        assert!(validate_options(&RealmHostOptions {
+            max_servers: 2,
+            ..ok
+        })
+        .is_err());
         let top = RealmHostOptions {
             max_players: 64,
             max_servers: 8,
@@ -2578,6 +3317,7 @@ mod tests {
                 name: "tempest".into(),
                 serving: true,
                 join_policy: "INVITE_ONLY".into(),
+                listed: true,
                 join_request_count: 2,
             }),
             no_realm: false,
@@ -2613,6 +3353,8 @@ mod tests {
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["state"], json!("online"));
         assert_eq!(value["realm"]["serving"], json!(true));
+        assert_eq!(value["realm"]["listed"], json!(true));
+        assert!(value["realm"].get("islandDifficulty").is_none());
         assert_eq!(value["hub"]["sessionId"], json!("s"));
         assert_eq!(value["players"][0]["where"]["kind"], json!("HUB"));
         assert_eq!(value["players"][0]["where"]["sessionId"], json!("s"));
@@ -2678,6 +3420,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(created.realm.name, "mysticfox");
+        // [2026-10-22] An answer without the flag is an unlisted realm.
+        assert!(!created.realm.listed);
         assert_eq!(created.realm.host_public_key, "KEY-0123456789abcdef");
         assert_eq!(
             created
@@ -2740,6 +3484,76 @@ mod tests {
         for reason in ["TRAVEL", "LEFT", "REALM_RELEASED", "UNKNOWN", ""] {
             assert_eq!(leave_notice(reason), None, "{reason}");
         }
+    }
+
+    /// [2026-10-21] A kick or ban notice carries the backend's sentence (the realm's name and the host's reason) as plain text.
+    #[test]
+    fn a_kick_or_ban_notice_shows_the_backends_sentence_as_plain_text() {
+        assert_eq!(
+            removal_notice("KICKED", "You were kicked from the realm Foxden: afk"),
+            Some(RemovalNotice {
+                reason: "KICKED",
+                message: "You were kicked from the realm Foxden: afk".to_string(),
+                names_realm: true
+            })
+        );
+        let noisy = removal_notice("BANNED", "  banned\n\u{7}there ").unwrap();
+        assert_eq!(noisy.message, "bannedthere");
+        assert_eq!(
+            removal_notice("BANNED", "").unwrap().message,
+            "You were banned from this realm.",
+            "no sentence: the leave notice's own"
+        );
+        assert_eq!(
+            removal_notice("KICKED", &"x".repeat(500))
+                .unwrap()
+                .message
+                .len(),
+            300
+        );
+        assert_eq!(removal_notice("LEFT", "You left."), None);
+        assert_eq!(hunt_removal_reason("BANNED"), "banned");
+        assert_eq!(hunt_removal_reason("KICKED"), "kicked");
+        assert_eq!(hunt_removal_reason(""), "kicked");
+    }
+
+    /// [2026-10-26] The operator's stop or restart from the dashboard: one sentence, with the reason when there is one.
+    #[test]
+    fn the_operators_realm_command_reads_as_one_sentence() {
+        assert_eq!(
+            operator_sentence("stop", "server update.").as_deref(),
+            Some("Mystic Paradox stopped your realm: server update.")
+        );
+        assert_eq!(
+            operator_sentence("restart", "").as_deref(),
+            Some("Mystic Paradox restarted your realm.")
+        );
+        assert_eq!(
+            operator_sentence("stop", " new\nruntime \u{7}").as_deref(),
+            Some("Mystic Paradox stopped your realm: newruntime.")
+        );
+        assert_eq!(
+            operator_sentence("delete", "x"),
+            None,
+            "an unknown action does nothing"
+        );
+    }
+
+    /// [2026-10-21] The game's notice file: four lines the runtime reads; the id and the sentence cannot add lines.
+    #[test]
+    fn the_games_notice_file_has_four_lines() {
+        assert_eq!(
+            game_notice_body(
+                "7f2c-11",
+                1_700_000_000_123,
+                "You were kicked from the realm Foxden: afk"
+            ),
+            "MPNOTICE1\n7f2c-11\n1700000000123\nYou were kicked from the realm Foxden: afk\n"
+        );
+        assert_eq!(
+            game_notice_body("a\nb/c", 1, "line\nbreak"),
+            "MPNOTICE1\nabc\n1\nlinebreak\n"
+        );
     }
 
     /// [2026-10-15] The host's own row goes to the listed session its game last connected to, and only while the game runs
@@ -2867,7 +3681,8 @@ mod tests {
         let (saved, damaged) = read_limits(&dir).unwrap();
         assert!(!damaged);
         assert_eq!(saved.get("official"), Some(&limits(24, 3, Some(1200))));
-        assert_eq!(saved.get("s-aaaaaaaaaaaa"), Some(&limits(8, 2, None)));
+        // [2026-10-26] A server limit under the minimum comes back as MIN_SERVERS (3).
+        assert_eq!(saved.get("s-aaaaaaaaaaaa"), Some(&limits(8, 3, None)));
 
         // Removing a server removes only its entry; removing a missing one writes nothing.
         let before = std::fs::read_to_string(dir.join(LIMITS_FILE)).unwrap();
@@ -2904,11 +3719,13 @@ mod tests {
         .unwrap();
         let (saved, damaged) = read_limits(&dir).unwrap();
         assert!(!damaged);
+        // [2026-10-26] 0 servers is raised to MIN_SERVERS (3) rather than dropped.
         assert_eq!(
             saved.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["good"]
+            ["good", "no-servers"]
         );
         assert_eq!(saved.get("good"), Some(&limits(16, 3, Some(0))));
+        assert_eq!(saved.get("no-servers"), Some(&limits(16, 3, None)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2927,7 +3744,7 @@ mod tests {
         );
         let (saved, damaged) = read_limits(&dir).unwrap();
         assert!(!damaged);
-        assert_eq!(saved.get("official"), Some(&limits(16, 2, None)));
+        assert_eq!(saved.get("official"), Some(&limits(16, 3, None)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2955,10 +3772,15 @@ mod tests {
             message: String::new(),
             reason: Some("HOST_MEMORY_LOW".into()),
         };
-        assert_eq!(
-            failure.readable(),
-            "This PC cannot host the realm right now: it has too little free memory."
+        // [2026-10-26] The memory refusal says this PC's numbers and what to do.
+        let text = failure.readable();
+        assert!(
+            text.starts_with(
+                "This PC cannot host the realm right now: Windows can give a new server "
+            ),
+            "{text}"
         );
+        assert!(text.contains("a realm server needs 2.0 GB"), "{text}");
         let other = Failure {
             status: 503,
             code: "P2P_DISABLED".into(),

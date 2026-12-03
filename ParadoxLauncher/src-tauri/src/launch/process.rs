@@ -10,6 +10,55 @@ static CLIENT_GAME_PID: AtomicU32 = AtomicU32::new(0);
 static CLIENT_SCOPE: Mutex<Option<String>> = Mutex::new(None);
 /// Emitted with the exit code when the launcher's own game client exits.
 pub const GAME_EXITED_EVENT: &str = "game-exited";
+/// [2026-10-29] Sent after `game-exited` when the game ran without the Mystic Paradox runtime; the payload is the player's text.
+pub const GAME_RUNTIME_MISSING_EVENT: &str = "game-runtime-missing";
+/// A game that ran at least this long has written to the runtime log if the runtime loaded (it logs as it loads).
+const RUNTIME_LOG_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// [2026-10-29] Whether the runtime wrote to its client log during a Play session (`None`: not known).
+pub fn runtime_ran(session_dir: &Path) -> Option<bool> {
+    super::log_upload::log_grew(
+        super::log_upload::read_session_offsets(session_dir)
+            .client_log
+            .as_ref(),
+    )
+}
+
+/// [2026-10-29] A game that closed as it started: its code in hex (as Windows and crash reports write it) and, when the code names
+/// one, the cause and the fix.
+fn early_exit_message(code: u32) -> String {
+    match crate::install::os_errors::exit_code_advice(code) {
+        Some(advice) => format!("Dauntless closed as it started (code 0x{code:08X}): {advice}"),
+        None => format!(
+            "Dauntless closed as it started (code 0x{code:08X}). Check Library, Game files for files another program added, \
+             then try again."
+        ),
+    }
+}
+
+/// [2026-10-29] Why a game ran without the runtime.
+pub fn runtime_missing_message() -> String {
+    format!(
+        "Your game ran without the Mystic Paradox runtime, so it could not reach our servers. {}",
+        runtime_not_loaded_help()
+    )
+}
+
+/// [2026-10-29] Why the runtime did not load in the game or a realm server, and what the player can do: under Wine its built-in
+/// winmm.dll was used instead of the game folder's; on Windows the file was blocked or replaced.
+pub fn runtime_not_loaded_help() -> String {
+    match super::wine::host() {
+        Some(wine) => format!(
+            "{} used its own winmm.dll instead of the one in the game folder. Start Dauntless from this launcher, which sets winmm \
+             to native for it. If it happens again, set winmm to \"native, builtin\" in winecfg (Libraries) for this prefix, or \
+             start the launcher with WINEDLLOVERRIDES=\"winmm=n,b\".",
+            wine.describe()
+        ),
+        None => "The game folder's winmm.dll did not load: an antivirus may have blocked it (Windows Security > Protection \
+                 history), or another program replaced it. Open Library, choose Repair, then try again."
+            .to_string(),
+    }
+}
 
 fn active_session_log_dir() -> &'static Mutex<Option<PathBuf>> {
     static ACTIVE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -134,7 +183,10 @@ fn dauntless_processes() -> Result<Vec<Option<String>>, String> {
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
             if name.eq_ignore_ascii_case(GAME_EXE_NAME) {
-                found.push(process_command_line(entry.th32ProcessID));
+                found.push(
+                    process_command_line(entry.th32ProcessID)
+                        .or_else(|| command_line_from_peb(entry.th32ProcessID)),
+                );
             }
             ok = Process32NextW(snapshot, &mut entry);
         }
@@ -196,6 +248,82 @@ fn process_command_line(process_id: u32) -> Option<String> {
     }
 }
 
+/// [2026-10-29] The command line read from the process's own parameters (PEB -> RTL_USER_PROCESS_PARAMETERS.CommandLine), for a
+/// system that does not answer ProcessCommandLineInformation (older Wine). Without it a realm's servers, which run the game program
+/// with `-server`, counted as a running game and Play was refused while the realm ran. x64 layout only, like the launcher.
+fn command_line_from_peb(process_id: u32) -> Option<String> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+    /// PEB.ProcessParameters and RTL_USER_PROCESS_PARAMETERS.CommandLine on x64.
+    const PEB_PROCESS_PARAMETERS: usize = 0x20;
+    const PARAMETERS_COMMAND_LINE: usize = 0x70;
+    unsafe {
+        let process = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            0,
+            process_id,
+        );
+        if process.is_null() {
+            return None;
+        }
+        let read = |address: usize, into: &mut [u8]| {
+            let mut done = 0usize;
+            ReadProcessMemory(
+                process,
+                address as *const _,
+                into.as_mut_ptr().cast(),
+                into.len(),
+                &mut done,
+            ) != 0
+                && done == into.len()
+        };
+        let result = (|| {
+            // PROCESS_BASIC_INFORMATION: ExitStatus (padded to 8), PebBaseAddress, ...
+            let mut basic = [0usize; 6];
+            let status = NtQueryInformationProcess(
+                process,
+                ProcessBasicInformation,
+                basic.as_mut_ptr().cast(),
+                std::mem::size_of_val(&basic) as u32,
+                std::ptr::null_mut(),
+            );
+            if status < 0 || basic[1] == 0 {
+                return None;
+            }
+            let mut pointer = [0u8; 8];
+            if !read(basic[1] + PEB_PROCESS_PARAMETERS, &mut pointer) {
+                return None;
+            }
+            let parameters = usize::from_le_bytes(pointer);
+            // UNICODE_STRING: Length (u16), MaximumLength (u16), padding, Buffer.
+            let mut header = [0u8; 16];
+            if parameters == 0 || !read(parameters + PARAMETERS_COMMAND_LINE, &mut header) {
+                return None;
+            }
+            let length = u16::from_le_bytes([header[0], header[1]]) as usize;
+            let buffer = usize::from_le_bytes(header[8..16].try_into().ok()?);
+            if buffer == 0 || length == 0 || !length.is_multiple_of(2) || length > 64 * 1024 {
+                return None;
+            }
+            let mut bytes = vec![0u8; length];
+            if !read(buffer, &mut bytes) {
+                return None;
+            }
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        })();
+        CloseHandle(process);
+        result
+    }
+}
+
 pub struct LaunchIdentity {
     pub account_id: String,
     pub display_name: String,
@@ -208,12 +336,26 @@ pub struct LaunchSettings<'a> {
     pub backend_url: Option<&'a str>,
     /// The auth scope key the game is launched under (`AuthScope::key`).
     pub scope_key: &'a str,
+    /// [2026-10-30] The graphics settings for this Play (`GRAPHICS_ENV`); `None` = none handed over.
+    pub graphics: Option<&'a str>,
 }
 
 /// [2026-10-13 realms S1] The address the runtime uses instead of its built-in one. Only the launcher sets it, and
 /// only for a local server; an inherited value is always dropped so a stray variable cannot point the official
 /// game at another backend.
 const BACKEND_URL_ENV: &str = "MYSTICPARADOX_BACKEND_URL";
+/// [2026-10-30] The graphics settings an optional launcher module chose for this Play ("upscaler=... latency=..."), read by the
+/// runtime in place of switch files beside the game. Set only by the launcher; an inherited value is always dropped.
+const GRAPHICS_ENV: &str = "MYSTICPARADOX_GRAPHICS";
+
+/// A graphics settings line is lower-case words, digits, `=`, `.` and spaces, at most 160 characters (the runtime reads 255).
+fn valid_graphics_settings(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 160
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"=. ".contains(&b))
+}
 
 fn is_sanitized_runtime_env_name(name: &str) -> bool {
     [
@@ -221,9 +363,32 @@ fn is_sanitized_runtime_env_name(name: &str) -> bool {
         "MYSTICPARADOX_ALLOW_DAMAGE_DEBUG",
         "MYSTICPARADOX_DEBUG_DAMAGE_MULTIPLIER",
         BACKEND_URL_ENV,
+        GRAPHICS_ENV,
     ]
     .iter()
     .any(|blocked| name.eq_ignore_ascii_case(blocked))
+}
+
+/// [2026-10-20] The game's web requests (libcurl) follow the HTTP_PROXY / HTTPS_PROXY / ALL_PROXY variables. A proxy on this PC
+/// (a loopback address) can only be another project's redirect tool, often long closed, and the game then reaches no server: such a
+/// variable is left out of the game's and the realm servers' environment. A proxy elsewhere on the network stays.
+pub fn is_local_proxy_variable(name: &str, value: &str) -> bool {
+    if !["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|proxy| name.eq_ignore_ascii_case(proxy))
+    {
+        return false;
+    }
+    let value = value.trim().to_ascii_lowercase();
+    let address = value
+        .split_once("://")
+        .map_or(value.as_str(), |(_, rest)| rest);
+    let address = address.rsplit_once('@').map_or(address, |(_, host)| host);
+    let host = match address.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => address.split([':', '/']).next().unwrap_or_default(),
+    };
+    host == "localhost" || host.starts_with("127.") || host == "::1" || host == "0.0.0.0"
 }
 
 /// `backend_url` is `Some` only for a local server (`ServerTarget::backend_url`); official and Paradox-realm servers
@@ -231,11 +396,15 @@ fn is_sanitized_runtime_env_name(name: &str) -> bool {
 fn build_game_environment(
     runtime_profile: &str,
     backend_url: Option<&str>,
+    graphics: Option<&str>,
 ) -> Result<Vec<u16>, String> {
     use std::os::windows::ffi::OsStrExt;
 
     if runtime_profile != "production" && runtime_profile != "development" {
         return Err("Invalid centrally authorized runtime profile.".to_string());
+    }
+    if graphics.is_some_and(|text| !valid_graphics_settings(text)) {
+        return Err("Invalid graphics settings.".to_string());
     }
     // Re-validated here as well: whatever reaches the game's environment is exactly the canonical
     // `scheme://host[:port]` form, never free text.
@@ -251,7 +420,9 @@ fn build_game_environment(
     let mut entries = std::env::vars_os()
         .filter_map(|(key, value)| {
             let key_lossy = key.to_string_lossy();
-            if is_sanitized_runtime_env_name(&key_lossy) {
+            if is_sanitized_runtime_env_name(&key_lossy)
+                || is_local_proxy_variable(&key_lossy, &value.to_string_lossy())
+            {
                 return None;
             }
             let mut encoded = key.encode_wide().collect::<Vec<_>>();
@@ -272,6 +443,23 @@ fn build_game_environment(
             .collect::<Vec<_>>();
         encoded.push(0);
         entries.push((BACKEND_URL_ENV.to_lowercase(), encoded));
+    }
+    if let Some(text) = graphics {
+        let mut encoded = format!("{GRAPHICS_ENV}={text}")
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        encoded.push(0);
+        entries.push((GRAPHICS_ENV.to_lowercase(), encoded));
+    }
+    // [2026-10-29] Under Wine the game has to load the game folder's winmm.dll, the runtime's loader (launch/wine.rs).
+    if let Some(overrides) = super::wine::game_dll_overrides() {
+        let name = super::wine::DLL_OVERRIDES_ENV;
+        entries.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        let mut encoded = format!("{name}={overrides}")
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        encoded.push(0);
+        entries.push((name.to_lowercase(), encoded));
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
 
@@ -405,18 +593,29 @@ pub fn spawn_game(
         .collect();
     // A rejected environment returns here. Release per-Play resources through the same path every
     // other spawn failure uses, so a failed Play attempt leaves nothing running behind it.
-    let mut environment =
-        match build_game_environment(settings.runtime_profile, settings.backend_url) {
-            Ok(value) => value,
-            Err(error) => {
-                release_play_resources();
-                logs::append_launcher_log(
-                    session_dir,
-                    &format!("game environment rejected: {error}"),
-                );
-                return Err(error);
-            }
-        };
+    let mut environment = match build_game_environment(
+        settings.runtime_profile,
+        settings.backend_url,
+        settings.graphics,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            release_play_resources();
+            logs::append_launcher_log(session_dir, &format!("game environment rejected: {error}"));
+            return Err(error);
+        }
+    };
+    if let (Some(wine), Some(overrides)) = (super::wine::host(), super::wine::game_dll_overrides())
+    {
+        logs::append_launcher_log(
+            session_dir,
+            &format!(
+                "running on {}: the game starts with {}={overrides}",
+                wine.describe(),
+                super::wine::DLL_OVERRIDES_ENV
+            ),
+        );
+    }
 
     // [2026-10-15] Borderless launch: the game reads its display mode from its settings file when it starts, so the
     // mode is set here, before the process exists. Non-fatal: a failure is logged and the game starts anyway.
@@ -514,17 +713,33 @@ pub fn spawn_game(
             let err = GetLastError();
             release_play_resources();
             logs::append_launcher_log(session_dir, &format!("CreateProcess failed (error {err})"));
-            return Err(format!(
-                "Couldn't start Dauntless (CreateProcess error {err})."
+            // [2026-10-29] The cause and the fix, not the bare number (the page cut it to "an error").
+            return Err(crate::install::os_errors::explain(
+                "Dauntless could not start",
+                &std::io::Error::from_raw_os_error(err as i32).to_string(),
             ));
         }
-        if let Err(error) = super::supervisor::assign_process_handle(pi.hProcess) {
-            TerminateProcess(pi.hProcess, 0xE201);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            release_play_resources();
-            logs::append_launcher_log(session_dir, &format!("process protection failed: {error}"));
-            return Err(error);
+        match super::supervisor::assign_process(pi.hProcess) {
+            Ok(super::supervisor::Protection::Shared) => {}
+            Ok(super::supervisor::Protection::Own { shared_error }) => {
+                logs::append_launcher_log(
+                    session_dir,
+                    &format!(
+                        "process protection: own job (the shared job refused it, error {shared_error})"
+                    ),
+                );
+            }
+            Err(error) => {
+                TerminateProcess(pi.hProcess, 0xE201);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                release_play_resources();
+                logs::append_launcher_log(
+                    session_dir,
+                    &format!("process protection failed: {error}"),
+                );
+                return Err(error);
+            }
         }
         if ResumeThread(pi.hThread) == u32::MAX {
             let err = GetLastError();
@@ -561,7 +776,7 @@ pub fn spawn_game(
             metadata.exited_at = Some(logs::iso8601_now());
             logs::write_metadata(session_dir, &metadata);
             logs::finish_session_logs(session_dir);
-            return Err(format!("Dauntless exited immediately (code: {code})."));
+            return Err(early_exit_message(code));
         }
 
         // Past the previous behavior of discarding the handle here: retain hProcess (an
@@ -573,11 +788,14 @@ pub fn spawn_game(
             session_dir,
             "post-spawn crash check passed; monitoring in background",
         );
+        // [2026-11-01] Under Wine: whether the game draws through WineD3D (slow) or DXVK (launch/wine_graphics.rs).
+        super::wine_graphics::watch(app.clone(), pi.dwProcessId, session_dir.to_path_buf());
 
         let h_process = SendableHandle(pi.hProcess);
         let process_id = pi.dwProcessId;
         let session_dir_owned = session_dir.to_path_buf();
         let app = app.clone();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             // `let h_process = h_process;` forces the closure to capture the whole
             // SendableHandle (and use its `unsafe impl Send`) — with 2021 edition disjoint
@@ -602,6 +820,21 @@ pub fn spawn_game(
             // Home flips back from "running" to Play without a manual status check.
             use tauri::Emitter;
             let _ = app.emit(GAME_EXITED_EVENT, code);
+            // [2026-10-29] A game that ran without our runtime reached no server of ours; Home says why (after the exit event,
+            // which puts Play back).
+            let ran = (started.elapsed() >= RUNTIME_LOG_GRACE)
+                .then(|| runtime_ran(&session_dir_owned))
+                .flatten();
+            if let Some(ran) = ran {
+                logs::record_runtime_loaded(&session_dir_owned, ran);
+            }
+            if ran == Some(false) {
+                logs::append_launcher_log(
+                    &session_dir_owned,
+                    "the game ran without the Mystic Paradox runtime: its log did not grow",
+                );
+                let _ = app.emit(GAME_RUNTIME_MISSING_EVENT, runtime_missing_message());
+            }
         });
     }
 
@@ -611,6 +844,23 @@ pub fn spawn_game(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_line_read_from_the_process_parameters_matches_the_system_answer() {
+        let own = std::process::id();
+        let from_peb = command_line_from_peb(own).expect("the own command line from the PEB");
+        assert_eq!(Some(from_peb), process_command_line(own));
+    }
+
+    #[test]
+    fn the_runtime_missing_text_says_what_to_do() {
+        let text = runtime_missing_message();
+        assert!(
+            text.starts_with("Your game ran without the Mystic Paradox runtime"),
+            "{text}"
+        );
+        assert!(text.contains("Repair"), "{text}");
+    }
 
     #[test]
     fn dedicated_server_arguments_are_distinct_from_client_arguments() {
@@ -636,6 +886,27 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_on_this_pc_is_dropped_and_a_network_proxy_stays() {
+        for (name, value) in [
+            ("HTTPS_PROXY", "http://127.0.0.1:8888"),
+            ("https_proxy", "127.0.0.1:8080"),
+            ("ALL_PROXY", "socks5://user:pass@localhost:1080"),
+            ("HTTP_PROXY", "http://[::1]:3128/"),
+            ("http_proxy", "0.0.0.0:80"),
+        ] {
+            assert!(is_local_proxy_variable(name, value), "{name}={value}");
+        }
+        for (name, value) in [
+            ("HTTPS_PROXY", "http://proxy.corp.example:3128"),
+            ("HTTP_PROXY", "10.0.0.5:8080"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+            ("PATH", "127.0.0.1"),
+        ] {
+            assert!(!is_local_proxy_variable(name, value), "{name}={value}");
+        }
+    }
+
+    #[test]
     fn protected_game_environment_sanitizes_local_runtime_mutation_switches() {
         assert!(is_sanitized_runtime_env_name(
             "MYSTICPARADOX_RUNTIME_PROFILE"
@@ -648,12 +919,12 @@ mod tests {
         ));
         assert!(!is_sanitized_runtime_env_name("SystemRoot"));
 
-        let environment = build_game_environment("production", None).unwrap();
+        let environment = build_game_environment("production", None, None).unwrap();
         let flattened = String::from_utf16_lossy(&environment).replace('\0', "\n");
         assert!(flattened
             .lines()
             .any(|line| line == "MYSTICPARADOX_RUNTIME_PROFILE=production"));
-        assert!(build_game_environment("local-debug", None).is_err());
+        assert!(build_game_environment("local-debug", None, None).is_err());
     }
 
     fn environment_lines(environment: &[u16]) -> Vec<String> {
@@ -673,7 +944,8 @@ mod tests {
 
         // Official and Paradox realm: nothing new, even when the launcher's own environment carries a value.
         std::env::set_var(name, "https://inherited.example.com");
-        let official = environment_lines(&build_game_environment("production", None).unwrap());
+        let official =
+            environment_lines(&build_game_environment("production", None, None).unwrap());
         std::env::remove_var(name);
         assert!(
             !official
@@ -687,7 +959,8 @@ mod tests {
 
         // Local: exactly one entry, the canonical address, and the rest of the block is the official one.
         let local = environment_lines(
-            &build_game_environment("production", Some("https://realm.example.com:8443")).unwrap(),
+            &build_game_environment("production", Some("https://realm.example.com:8443"), None)
+                .unwrap(),
         );
         let entries: Vec<&String> = local
             .iter()
@@ -713,7 +986,46 @@ mod tests {
             "",
         ] {
             assert!(
-                build_game_environment("production", Some(bad)).is_err(),
+                build_game_environment("production", Some(bad), None).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graphics_settings_reach_the_game_only_from_the_launcher() {
+        assert!(is_sanitized_runtime_env_name(GRAPHICS_ENV));
+
+        std::env::set_var(GRAPHICS_ENV, "upscaler=taa");
+        let without = environment_lines(&build_game_environment("production", None, None).unwrap());
+        let with = environment_lines(
+            &build_game_environment("production", None, Some("upscaler=fsr sharpness=0.40"))
+                .unwrap(),
+        );
+        std::env::remove_var(GRAPHICS_ENV);
+
+        assert!(
+            !without.iter().any(|line| line.starts_with(GRAPHICS_ENV)),
+            "none chosen: the game gets none, not the inherited one"
+        );
+        let entries: Vec<&String> = with
+            .iter()
+            .filter(|line| line.starts_with(GRAPHICS_ENV))
+            .collect();
+        assert_eq!(
+            entries,
+            [&"MYSTICPARADOX_GRAPHICS=upscaler=fsr sharpness=0.40".to_string()]
+        );
+        // Words only: no path, no other variable, nothing long.
+        for bad in [
+            "",
+            "upscaler=fsr\nX=1",
+            "upscaler=C:\\x",
+            "UPSCALER=FSR",
+            &"a".repeat(161),
+        ] {
+            assert!(
+                build_game_environment("production", None, Some(bad)).is_err(),
                 "{bad:?}"
             );
         }

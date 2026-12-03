@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { acknowledgeLocalServer, getOfficialPlay, listServers, selectServer, type ServerView } from "../api/tauri";
+import { acknowledgeLocalServer, getOfficialPlay, listServers, onServersChanged, selectServer, type ServerView } from "../api/tauri";
 import type { OfficialPlay } from "../api/types";
 import { LocalServerWarning } from "../components/LocalServerWarning";
 
@@ -64,7 +64,16 @@ export function ServerProvider({ children }: { children: ReactNode }) {
     listServers()
       .then((servers) => { if (!cancelled) setList({ ready: true, servers }); })
       .catch(() => { if (!cancelled) setList({ ready: true, servers: [] }); });
-    return () => { cancelled = true; };
+    // [2026-10-19] The launcher added the account's own realm by itself: read the list again.
+    const unlisten = onServersChanged(() => {
+      listServers()
+        .then((servers) => { if (!cancelled) setList({ ready: true, servers }); })
+        .catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+      void unlisten.then((stop) => stop()).catch(() => {});
+    };
   }, []);
 
   // [2026-10-15] The official server's status is read whichever server is selected: the switcher, the Servers tab and

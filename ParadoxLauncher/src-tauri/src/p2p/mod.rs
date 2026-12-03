@@ -185,6 +185,39 @@ fn refresh_switch(app: &AppHandle) -> Option<CoopArtifacts> {
     record_switch(result)
 }
 
+/// [2026-10-19] Forgets the last switch result, so the next read evaluates it again: the account just got full access, or
+/// the runtime install just changed the co-op files.
+pub(crate) fn recheck_switch_soon() {
+    if let Ok(mut state) = switch_state().lock() {
+        state.checked_at = None;
+    }
+}
+
+/// [2026-10-19] A realm host start's own reading of the switch: evaluated now, not the control loop's last result (a minute
+/// old, or from before the account got full access). When co-op is on for the account but the co-op files are missing or
+/// belong to another channel (a first run, an account on another channel), the account channel's runtime set is installed
+/// first (a no-op when it is current) and the switch read again. The reason is returned when co-op stays off.
+pub(crate) fn switch_for_host_start(app: &AppHandle) -> Result<CoopArtifacts, String> {
+    let policy = crate::commands::auth::fetch_policy_cached(app)?;
+    let token = crate::commands::auth::current_access_token(app)?;
+    let mut result = evaluate_switch(app, policy.coop_hunts, &policy.channel, &token);
+    if result.is_err() && policy.coop_hunts {
+        let install = tauri::async_runtime::block_on(
+            crate::commands::updates::install_runtime_update(app.clone(), policy.channel.clone()),
+        );
+        match install {
+            Ok(_) => result = evaluate_switch(app, policy.coop_hunts, &policy.channel, &token),
+            Err(error) => {
+                result = result.map_err(|reason| {
+                    format!("{reason}; installing the runtime files failed: {error}")
+                })
+            }
+        }
+    }
+    let reason = result.as_ref().err().cloned();
+    record_switch(result).ok_or_else(|| reason.unwrap_or_else(|| "co-op is off".to_string()))
+}
+
 /// Play: re-reads the switch with the policy Play just fetched. The returned co-op file names join the runtime set
 /// reported for the game ticket; `start_play_transport` starts the transport only when the switch is on.
 pub fn prepare_play(
@@ -220,7 +253,9 @@ pub struct P2PStartResult {
 
 /// Launcher start: host presence, the control channel and host/join sessions.
 pub fn start(app: AppHandle) {
-    control::start(app);
+    control::start(app.clone());
+    // [2026-10-19] An account with full access gets its realm by itself.
+    realm::start_own_realm_watch(app);
 }
 
 /// Settings → co-op card (`src/p2p/CoopCard.tsx`).

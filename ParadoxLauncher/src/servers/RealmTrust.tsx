@@ -78,7 +78,8 @@ export function RealmTrustProvider({ children }: { children: ReactNode }) {
     onRealmNotice((next) => {
       if (cancelled) return;
       const current = selectedRef.current;
-      setNotice({ ...next, realm: current?.kind === "paradox_realm" ? serverNaming(current).primary : null });
+      // [2026-10-21] A sentence that names its realm gets no prefix: the selected server may be another realm.
+      setNotice({ ...next, realm: !next.namesRealm && current?.kind === "paradox_realm" ? serverNaming(current).primary : null });
     })
       .then((unlisten) => {
         if (cancelled) unlisten();

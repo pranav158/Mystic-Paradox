@@ -37,7 +37,9 @@ export function serverNaming(server: NamedServer): ServerNaming {
   const name = (server.name ?? "").trim();
   const realm = (server.realmName ?? "").trim();
   if (server.kind !== "paradox_realm" || !realm) return { primary: name, secondary: null };
-  if (!name || sameName(name, realm)) return { primary: realm, secondary: null };
+  // [2026-10-29] A realm's name is its host's username: a label that is the username itself (any capitals, "MysticFox") reads
+  // "MysticFox's Realm", and a realm without a label "<realm name>'s Realm"; the realm name (its id) is always the second line.
+  if (!name || sameName(name, realm)) return { primary: realmLabelForUsername(name || realm), secondary: realm };
   return { primary: name, secondary: realm };
 }
 

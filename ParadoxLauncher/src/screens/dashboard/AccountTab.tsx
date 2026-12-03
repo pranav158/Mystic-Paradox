@@ -12,6 +12,7 @@ import { Banner } from "../../components/Banner";
 import { Button } from "../../components/Button";
 import { DeactivationBanner } from "../../components/DeactivationBanner";
 import { DeleteAccountDialog } from "../../components/DeleteAccountDialog";
+import { PlayerAvatar } from "../../components/PlayerAvatar";
 import { useLegalViewer } from "../../components/LegalDocument";
 import { TextField } from "../../components/TextField";
 
@@ -116,7 +117,8 @@ export function AccountTab() {
 
         <section className="glass glow card reveal" style={at(1)} aria-label="Profile">
           <div className="profile">
-            <span className="avatar" aria-hidden="true">{displayName.slice(0, 1).toUpperCase()}</span>
+            {/* [2026-10-26] The Discord picture (a GIF plays), else the initial. */}
+            <PlayerAvatar name={displayName} url={account?.discord?.avatarUrl} />
             <div className="min-w-0">
               <h2 className="profile-name" title={displayName}>{displayName}</h2>
               <p className="profile-email">{account?.email || "No email on this account"}</p>
@@ -125,7 +127,9 @@ export function AccountTab() {
         </section>
 
         <section className="glass card reveal" style={at(2)} aria-label="Account status">
-          <div className="section">
+          {/* [2026-10-26] Only when something is wrong: an approved account needs no
+              row (the launcher still checks the account in the background, and every server request is checked by the backend). */}
+          {!good && <div className="section">
             <div className="section-row">
               <div className="section-head">
                 <div className={`section-icon ${good ? "good" : "warn"}`}><ShieldIcon /></div>
@@ -141,7 +145,7 @@ export function AccountTab() {
                 </button>
               </div>
             </div>
-          </div>
+          </div>}
           {/* [2026-10-15] Linked as <name> (Unlink), or not linked (Link Discord). A missing status shows no actions. */}
           {officialNetwork && account && (
             <div className="section">

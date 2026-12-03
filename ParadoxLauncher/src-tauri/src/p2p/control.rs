@@ -247,17 +247,38 @@ fn cpu_load_percent() -> f64 {
     }
 }
 
+/// Free physical memory and the memory Windows can give a new server (MiB): the commit headroom now.
 pub(super) fn memory_status() -> (u64, u64) {
-    unsafe {
+    let detail = memory_detail();
+    (detail.free_mib, detail.commit_now_mib)
+}
+
+/// The parts of memory_status, for the messages and realm-host.log.
+pub(super) struct MemoryDetail {
+    pub free_mib: u64,
+    /// Commit limit minus commit charge now (`ullAvailPageFile`; Task Manager's Committed, second number minus first).
+    pub commit_now_mib: u64,
+}
+
+pub(super) fn memory_detail() -> MemoryDetail {
+    // SAFETY: `status` is zeroed with its length set, as GlobalMemoryStatusEx requires.
+    let (free_mib, commit_now_mib) = unsafe {
         let mut status: MEMORYSTATUSEX = std::mem::zeroed();
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut status) == 0 {
-            return (0, 0);
+            return MemoryDetail {
+                free_mib: 0,
+                commit_now_mib: 0,
+            };
         }
         (
             status.ullAvailPhys / 1_048_576,
             status.ullAvailPageFile / 1_048_576,
         )
+    };
+    MemoryDetail {
+        free_mib,
+        commit_now_mib,
     }
 }
 
@@ -364,6 +385,10 @@ fn submit_presence(app: &AppHandle, access_token: &str) -> Result<bool, String> 
     let (artifacts, runtime_supported) = runtime_artifacts(app);
     let (free_memory, commit_headroom) = memory_status();
     let cpu = cpu_load_percent();
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1);
+    let saver = power_saver();
     let ping_start = Instant::now();
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(4))
@@ -411,11 +436,9 @@ fn submit_presence(app: &AppHandle, access_token: &str) -> Result<bool, String> 
         observed_at: iso_now(),
         free_physical_memory_mi_b: free_memory,
         commit_headroom_mi_b: commit_headroom,
-        logical_cpu_count: std::thread::available_parallelism()
-            .map(|value| value.get())
-            .unwrap_or(1),
+        logical_cpu_count: logical_cpus,
         cpu_load_percent: cpu,
-        power_saver: power_saver(),
+        power_saver: saver,
         runtime_supported,
         transport_ready: false,
         peer_id: None,
@@ -684,11 +707,26 @@ fn handle_control(
         "JOIN_RENDEZVOUS" if !session_id.is_empty() => {
             let realm_hub =
                 message.payload.get("sessionKind").and_then(Value::as_str) == Some("REALM_HUB");
+            let entry_id = message.payload.get("entryId").and_then(Value::as_str);
+            // [2026-10-18] The same entry again (the member asked again while its join runs): the running join is kept. Starting
+            // over dropped a working link at the end of a co-op hunt, and the game gave up before the new one was ready.
+            if realm_hub
+                && p2p_session::is_session_running(&session_id)
+                && p2p_session::is_repeat_hub_entry(
+                    p2p_session::hub_join_entry(&session_id).as_deref(),
+                    entry_id,
+                )
+            {
+                process::append_active_session_log(&format!(
+                    "realm hub join kept: this entry is already joined (session={session_id})"
+                ));
+                return Ok(());
+            }
             // [2026-10-15] A hub's entry means the account is leaving its hunt: the hunt's join ends, so the host stops listing
             // this player there (`stop_hunt_joins_for_hub_join`). [2026-10-16] It ends once the game has left the hunt, not
             // before the hub join starts: the game still travels over it (the airship timed out to the login screen).
             if realm_hub {
-                p2p_session::stop_hunt_joins_for_hub_join();
+                p2p_session::stop_hunt_joins_for_hub_join(&session_id);
             }
             if p2p_session::is_session_running(&session_id) {
                 // A realm hub join that is still registered is replaced: its member re-entered the hub, and the old
@@ -703,6 +741,9 @@ fn handle_control(
             *access_token = refresh_native_session(app)?.access_token;
             p2p_session::start_join_bundle(app, access_token, &session_id)
                 .map_err(|_| "Join bootstrap did not reach readiness.".to_string())?;
+            if let (true, Some(entry_id)) = (realm_hub, entry_id) {
+                p2p_session::set_hub_join_entry(&session_id, entry_id);
+            }
         }
         // [2026-10-14] A realm hub's member left the hub (travel, kick, ban, host offline): the join ends, the game
         // keeps running (the terminal branch below stops this session's join only).
@@ -726,6 +767,49 @@ fn handle_control(
             if let Some(generation) = message.generation {
                 p2p_session::request_peer_sync(&session_id, generation);
             }
+        }
+        // [2026-10-21] A kick or ban, told with the realm's name and the host's reason: the Home banner shows the sentence and
+        // the game is handed it (realm-notice.txt; the runtime shows it in game). Never ends a session by itself.
+        "REALM_REMOVAL_NOTICE" => {
+            let field = |name: &str| {
+                message
+                    .payload
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            };
+            process::append_active_session_log(&format!(
+                "realm removal notice reason={}",
+                super::realm::removal_reason(field("reason")).unwrap_or("UNKNOWN")
+            ));
+            super::realm::notify_removal(
+                app,
+                &message.message_id,
+                field("reason"),
+                field("message"),
+            );
+        }
+        // [2026-10-21] The realm's host removed a player from a realm hunt this launcher hosts: its link is dropped now (a hunt
+        // has no roster sync; the backend no longer lets that player in).
+        "REALM_HUNT_PEER_REMOVE" if !session_id.is_empty() => {
+            let account = message
+                .payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let reason = super::realm::hunt_removal_reason(
+                message
+                    .payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let queued = message.generation.is_some_and(|generation| {
+                p2p_session::request_peer_removal(&session_id, generation, account, reason)
+            });
+            process::append_active_session_log(&format!(
+                "realm hunt peer removal session={session_id} reason={reason} queued={queued}"
+            ));
         }
         // [2026-10-13] The other side's ICE description or candidate (session/ice.rs). Not delivered when this
         // launcher does not run that session generation; never retried.
@@ -751,6 +835,25 @@ fn handle_control(
             if let Some(generation) = message.generation {
                 let _ = p2p_session::stop_session_generation(&session_id, generation);
             }
+        }
+        // [2026-10-26] The operator stops or restarts this PC's realm from the dashboard. On its own thread: a restart runs the
+        // realm's whole start, which reports presence through this loop's lock and must not wait for this loop.
+        "REALM_HOST_COMMAND" => {
+            let action = message
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let reason = message
+                .payload
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            process::append_active_session_log(&format!("p2p realm host command {action}"));
+            let app = app.clone();
+            std::thread::spawn(move || super::realm::operator_command(&app, &action, &reason));
         }
         _ => {}
     }

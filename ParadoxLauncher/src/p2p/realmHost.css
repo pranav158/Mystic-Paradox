@@ -104,6 +104,26 @@
   font-size: 12.5px;
 }
 
+/* [2026-10-22] "Show my realm in Discover", under Who can join. */
+.rh-listed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.rh-listed-title {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.rh-listed .rh-sub {
+  margin-top: 2px;
+}
+
 .rh-limits {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -277,6 +297,11 @@
   line-height: 1.5;
 }
 
+/* [2026-10-26] Island difficulty: where the tier applies, under the tier's own line. */
+.rh-difficulty-note {
+  margin-top: 8px;
+}
+
 /* [2026-10-16] Create your realm: the button under the join modes, at the card's right edge. */
 .rh-create-actions {
   display: flex;
@@ -368,4 +393,286 @@
   display: flex;
   flex: none;
   gap: 8px;
+}
+
+/* [2026-10-22] The low-memory notice's "Open memory settings" (Windows' page file settings). */
+.rh-notice-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.rh-notice-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* [2026-10-23] The allowed players list: its search, and Previous / Page / Next under it. */
+.rh-people-search {
+  max-width: 320px;
+  margin-bottom: 10px;
+}
+
+.rh-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.rh-scope {
+  margin-bottom: 6px;
+}
+
+/* ---- [2026-10-26] ----------------------------------------------------------- */
+
+/* The people of the realm: four buttons, each opening its list in a popup (Join requests with the sidebar's count badge). */
+.rh-people-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-block: 12px;
+}
+
+.rh-people-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rh-people-button .nav-badge {
+  margin-left: 2px;
+}
+
+/* The settings side by side on a wide page, one column on a narrow one. */
+.rh-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+
+@container main (min-width: 980px) {
+  .rh-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .rh-grid > .rh-col + .rh-col {
+    border-left: 1px solid var(--line);
+  }
+}
+
+.rh-grid .rh-mode-word {
+  display: none;
+}
+
+.rh-col > .section:first-child {
+  border-top: 0;
+}
+
+.rh-limits {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+/* In a popup: no second heading under the popup's own title, and a long list scrolls inside it. */
+.rh-dialog .rh-head .rh-heading {
+  display: none;
+}
+
+.rh-dialog .section {
+  padding-inline: 0;
+  border-top: 0;
+}
+
+.rh-dialog .rh-list {
+  max-height: min(52vh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.rh-hosting-note {
+  margin-top: 10px;
+}
+
+/* [2026-10-26] Each part of the page apart: the status
+   with its notes, the players bar with its label, then the settings as two tiles with room inside. */
+.rh-hosting-note {
+  margin-top: 16px;
+}
+
+.rh .rh-hosting-note + .note {
+  margin-top: 10px;
+}
+
+/* [2026-10-26] The people tiles: an icon, the name, the count on the right. */
+.rh-people-bar.section {
+  display: block;
+  padding: 20px 22px;
+}
+
+.rh-people-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+@container main (max-width: 900px) {
+  .rh-people-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.rh-people-button {
+  --tone: var(--aether);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 62px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.015));
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 650;
+  text-align: left;
+  transition: border-color var(--t-fast), background-color var(--t-fast), transform var(--t-fast), box-shadow var(--t-med);
+}
+
+.rh-people-button[data-tone="good"] { --tone: var(--ok); }
+.rh-people-button[data-tone="bad"] { --tone: var(--bad); }
+
+.rh-people-button:hover {
+  border-color: color-mix(in srgb, var(--tone) 45%, transparent);
+  background: color-mix(in srgb, var(--tone) 9%, transparent);
+  box-shadow: 0 10px 26px -18px color-mix(in srgb, var(--tone) 80%, transparent);
+  transform: translateY(-1px);
+}
+
+.rh-people-button:focus-visible {
+  outline: 2px solid var(--aether);
+  outline-offset: 2px;
+}
+
+.rh-tile-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--tone) 28%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+  color: color-mix(in srgb, var(--tone) 70%, white);
+}
+
+.rh-tile-icon svg {
+  width: 19px;
+  height: 19px;
+}
+
+.rh-tile-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rh-tile-count {
+  display: grid;
+  place-items: center;
+  min-width: 30px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+/* Someone waits (join requests) or is banned: the tile takes its colour. */
+.rh-people-button[data-attention="true"] {
+  border-color: color-mix(in srgb, var(--tone) 40%, transparent);
+  background: color-mix(in srgb, var(--tone) 8%, transparent);
+}
+
+.rh-people-button[data-attention="true"] .rh-tile-count {
+  background: color-mix(in srgb, var(--tone) 85%, black);
+  color: #fff;
+}
+
+.rh-people-button[data-tone="bad"][data-attention="true"] .rh-tile-count {
+  background: color-mix(in srgb, var(--tone) 22%, transparent);
+  color: color-mix(in srgb, var(--tone) 70%, white);
+}
+
+/* [2026-10-26] Show my realm in Discover leads its tile: no line above it. */
+.rh-col .rh-listed-section .rh-listed {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.rh-grid {
+  gap: 18px;
+  padding: 20px 22px 22px;
+}
+
+.rh-col {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.rh-col > .section {
+  padding: 20px 22px;
+}
+
+.rh-col .rh-heading {
+  font-size: 15px;
+}
+
+.rh-col .rh-sub {
+  line-height: 1.5;
+}
+
+.rh-col .rh-modes {
+  margin-top: 16px;
+}
+
+.rh-col .rh-mode-detail {
+  margin-top: 14px;
+}
+
+.rh-col .rh-listed {
+  margin-top: 20px;
+  padding-top: 18px;
+}
+
+.rh-col .rh-limits {
+  gap: 18px;
+  margin-top: 18px;
+}
+
+.rh-col .rh-meters {
+  gap: 20px 28px;
+  margin-top: 18px;
+}
+
+.rh-col .rh-difficulty-note {
+  margin-top: 10px;
 }

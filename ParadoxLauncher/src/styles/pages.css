@@ -21,10 +21,12 @@
   transform: scale(1.1);
 }
 
+/* [2026-10-22] Centred in a wide window (maximised or full screen): it used to stick to the left edge. */
 .subpage-inner {
   display: grid;
   gap: 16px;
   max-width: var(--page-max);
+  margin-inline: auto;
 }
 
 .page-head {
@@ -124,6 +126,8 @@
   display: flex;
   flex: none;
   flex-wrap: wrap;
+  /* [2026-10-28] A chip beside the buttons (About's build check) sits on their middle line, not at their top. */
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
 }
@@ -166,6 +170,27 @@
 .feedback.ok { color: #9eecc8; }
 .feedback.bad { color: #ffb0bd; }
 
+/* [2026-10-20] Library -> Game files: other projects' files, missing or changed game files, config lines. */
+.file-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.file-list .dim { color: var(--ink-3); }
+
+/* [2026-11-01] Settings -> Logs: the Privacy Policy to accept before a player who is not a tester sends logs. */
+.log-privacy {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  margin-top: 10px;
+}
+
 /* [2026-10-17] Settings -> Logs: what an upload sends, and the files it could not send. */
 .log-contents {
   margin-top: 12px;
@@ -174,10 +199,55 @@
   line-height: 1.55;
 }
 
+/* [2026-10-26] The toggle reads as a control (a small pill with a turning arrow), not a stray line of text, and sits level
+   with the card's text column. */
+.log-contents {
+  margin-left: 56px;
+}
+
 .log-contents summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   width: fit-content;
-  cursor: pointer;
+  padding: 4px 12px 4px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
   color: var(--ink-2);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  transition: background-color var(--t-fast), border-color var(--t-fast);
+}
+
+.log-contents summary::-webkit-details-marker {
+  display: none;
+}
+
+.log-contents summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--t-fast);
+}
+
+.log-contents[open] summary::before {
+  transform: rotate(45deg);
+}
+
+.log-contents summary:hover {
+  border-color: var(--line-3);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+@media (max-width: 720px) {
+  .log-contents {
+    margin-left: 0;
+  }
 }
 
 .log-contents ul,
@@ -192,6 +262,11 @@
   font-size: 12.5px;
   line-height: 1.55;
   overflow-wrap: anywhere;
+}
+
+/* [2026-11-08] An upload's result inside a session (Sessions page): its "left out" list sits at the result's own edge. */
+.log-result .log-contents {
+  margin-left: 0;
 }
 
 .grid-2 {
@@ -330,11 +405,12 @@
   color: #e3eeff;
 }
 
-.about-mark svg {
+/* [2026-10-28] The logo stands still here, as on Home's Play card. */
+.about-mark svg,
+.about-mark .brand-logo {
   width: 52px;
   height: 52px;
   filter: drop-shadow(0 0 14px rgba(91, 163, 255, 0.5));
-  animation: hover-float 7s var(--ease-in-out) infinite;
 }
 
 .about-title {
@@ -431,6 +507,11 @@ button.link-row {
   padding: 0;
   display: grid;
   gap: 10px;
+  transition: opacity var(--t-med) var(--ease-out);
+}
+/* [2026-10-28] In the popup, Check again keeps the last rows, dimmed, until the new ones arrive. */
+.build-check-list[data-busy="true"] {
+  opacity: 0.45;
 }
 .build-check-row {
   padding: 12px 14px;
@@ -446,7 +527,12 @@ button.link-row {
   align-items: flex-start;
   gap: 12px;
 }
+/* [2026-10-28] The name and the file on one line (the popup is wide enough), so the four rows fit the default window. */
 .build-check-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
   flex: 1;
   min-width: 0;
 }
@@ -470,7 +556,7 @@ button.link-row {
   font-size: 12.5px;
 }
 .build-check-row .section-desc {
-  margin: 6px 0 0;
+  margin: 2px 0 0;
 }
 .build-check-hashes {
   display: grid;
@@ -487,4 +573,314 @@ button.link-row {
 .subpage .section-desc code {
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+/* [2026-10-28] Home's Diagnostics popup (components/ConnectionCheckCard.tsx): a summary line with the latency and Run again, then one
+   row per check (its mark, name and detail, the verdict on the right). The summary takes the colour of the result. */
+.diag {
+  --diag-tone: var(--aether);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag[data-tone="good"] { --diag-tone: var(--ok); }
+.diag[data-tone="warn"] { --diag-tone: var(--warn); }
+.diag[data-tone="bad"] { --diag-tone: var(--bad); }
+
+.diag-summary {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--diag-tone) 28%, transparent);
+  border-radius: 16px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--diag-tone) 12%, transparent), rgba(255, 255, 255, 0.02));
+}
+
+.diag-summary-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--diag-tone) 18%, transparent);
+  color: color-mix(in srgb, var(--diag-tone) 60%, white);
+}
+
+.diag-summary-mark svg {
+  width: 20px;
+  height: 20px;
+}
+
+.diag-summary-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.diag-summary-title {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.diag-summary-sub {
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* The latency as a figure, divided from the summary text by a line. */
+.diag-latency {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex: none;
+  padding: 0 14px 0 16px;
+  border-left: 1px solid var(--line-2);
+}
+
+.diag-latency-value {
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.diag-latency-value small {
+  margin-left: 3px;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diag-latency[data-empty="true"] .diag-latency-value {
+  color: var(--ink-3);
+}
+
+/* [2026-10-29] Measuring: three dots rise and brighten in turn, as tall as the number they stand in for, centred over "Latency"
+   (the label is the column's widest line, so it stays put). Reduced motion stills them (base.css). */
+.diag-latency[data-measuring="true"] {
+  align-items: center;
+}
+
+.diag-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 2px;
+  vertical-align: bottom;
+}
+
+.diag-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--aether);
+  opacity: 0.3;
+  animation: diag-dot 1s var(--ease-in-out) infinite;
+}
+
+.diag-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.diag-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes diag-dot {
+  0%, 100% { opacity: 0.3; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+
+.diag-latency-label {
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.diag-run {
+  flex: none;
+}
+
+.diag-list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(0, 0, 0, 0.16);
+  list-style: none;
+  transition: opacity var(--t-med) var(--ease-out);
+}
+
+/* A second run keeps the first run's rows, dimmed, until its own arrive. */
+.diag[aria-busy="true"] .diag-list {
+  opacity: 0.45;
+}
+
+.diag-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 11px 14px;
+}
+
+.diag-row + .diag-row {
+  border-top: 1px solid var(--line);
+}
+
+.diag-mark {
+  --tone: var(--ink-3);
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: color-mix(in srgb, var(--tone) 60%, white);
+}
+
+.diag-mark svg {
+  width: 15px;
+  height: 15px;
+}
+
+.diag-mark.good { --tone: var(--ok); }
+.diag-mark.warn { --tone: var(--warn); }
+.diag-mark.bad { --tone: var(--bad); }
+
+.diag-label {
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.diag-detail {
+  color: var(--ink-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.diag-row .chip {
+  justify-content: center;
+  min-width: 76px;
+}
+
+.diag-foot {
+  margin: 0;
+}
+
+/* A narrow popup: the latency and Run again move under the summary text. */
+@media (max-width: 640px) {
+  .diag-summary {
+    flex-wrap: wrap;
+  }
+
+  .diag-summary-copy {
+    flex-basis: calc(100% - 54px);
+  }
+
+  .diag-latency {
+    align-items: flex-start;
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .diag-run {
+    margin-left: auto;
+  }
+}
+
+/* [2026-11-02] The ban screen (screens/dashboard/BannedTab.tsx): the eyebrow in the alert colour, the staff's message set apart. */
+.banned-page .banned-eyebrow {
+  color: var(--bad);
+}
+
+.banned-message {
+  border-color: var(--bad-line);
+}
+
+.banned-message .section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* [2026-11-02] The automated enforcement notice: the facts as a two-column list, the rule and details, then the legal text. */
+.banned-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 24px;
+  margin: 4px 0 0;
+  font-size: 14px;
+}
+
+.banned-facts dt {
+  color: var(--ink-3);
+}
+
+.banned-facts dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.banned-ref {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  letter-spacing: 0.04em;
+}
+
+.banned-status {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+.banned-rule {
+  margin: 6px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.banned-rule span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--ink-3);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.banned-legal .section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.banned-legal p:not(.eyebrow) {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.banned-legal .banned-legal-links {
+  margin-top: 2px;
 }

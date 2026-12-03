@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { LauncherNotices, LauncherPolicy, LogPaths, LogUploadProgress, LogUploadReport, OfficialPlay, ServerStatusResponse, UsernameAvailabilityResponse } from "./types";
+import type { ConnectionCheckReport, LauncherNotices, LauncherPolicy, LogCleanupReport, LogPaths, LogUploadPreview, LogUploadProgress, LogUploadReport, OfficialPlay, ServerStatusResponse, UsernameAvailabilityResponse } from "./types";
 import type { SessionSummary } from "../lib/sessions";
 
 /** [2026-10-13 realms S1] The three kinds of server the launcher can play on. */
@@ -22,6 +22,19 @@ export interface InstallStatus {
   playBlockedReason?: string | null;
   /** False when the realm's own runtime files are used and the launcher neither checks nor updates them. */
   runtimeManaged?: boolean;
+  /** [2026-10-28] Which Dauntless the located folder holds (read from the folder alone). */
+  gameBuild?: GameBuild | null;
+}
+
+/** [2026-10-28] Which Dauntless a game folder holds (launch/game_build.rs): 1.14.7, another release (such as 2.1.1), a changed
+ *  game program, or a folder that does not say. */
+export interface GameBuild {
+  verdict: "expected" | "otherVersion" | "changed" | "unknown";
+  /** "1.14.7", "2.1.1", or "2.x" for a later release known only by its engine. */
+  version?: string | null;
+  changelist?: number | null;
+  /** One sentence for the player. */
+  summary: string;
 }
 
 /** The selected server's installation, or `serverId`'s. */
@@ -74,6 +87,8 @@ export interface ServerView {
   acknowledged: boolean;
   /** "Don't show again" is saved for this server. */
   warningRemembered: boolean;
+  /** [2026-11-02] A realm's last measured ping from this PC (servers/RealmPing.tsx), when it was played. */
+  lastPing?: { ms: number; at: string } | null;
 }
 
 export interface NewServerRequest {
@@ -147,10 +162,48 @@ export async function realmLookup(serverId: string): Promise<RealmLookup> {
   return invoke<RealmLookup>("realm_lookup", { serverId });
 }
 
+/**
+ * [2026-10-22] A realm its host shows in Discover (the directory's listed realms, online first). What anyone signed in may
+ * see: no address, only the realm, its host's name, whether it can be entered, how many play there and who may join.
+ */
+export interface ListedRealm {
+  /** The realm name (the host's username in lower case): what `addServer` takes. */
+  name: string;
+  hostName: string | null;
+  /** The host's launcher is reporting in. */
+  online: boolean;
+  /** The host is online and the realm's Ramsgate is running: Play can enter it. */
+  serving: boolean;
+  /** Players in the realm right now. */
+  playerCount: number;
+  memberCount: number;
+  /** "PUBLIC" (anyone signed in) or "INVITE_ONLY" (allowlisted: others ask to join). */
+  joinPolicy: string;
+  /** The signed-in player may enter (a member, or the host). */
+  member: boolean;
+  /** The signed-in player hosts this realm. */
+  own: boolean;
+  /** The signed-in player's join request waits for the host. */
+  requested: boolean;
+  /** The host invited the signed-in player. */
+  invited: boolean;
+  /** [2026-10-26] The operator features this realm (it comes first); absent from an older launcher core. */
+  featured?: boolean;
+  /** [2026-10-26] Minutes the realm served with someone playing in it ("Hosted: 60 hrs"). */
+  hostedMinutes?: number;
+}
+
+/** [2026-10-22] One page of the realms shown in Discover (needs the official sign-in). */
+export async function realmListed(offset: number, limit: number): Promise<ListedRealm[]> {
+  return invoke<ListedRealm[]>("realm_listed", { offset, limit });
+}
+
 /** [2026-10-16] A realm invite the signed-in player has not answered. */
 export interface RealmInvite {
   realmName: string;
   hostName: string | null;
+  /** [2026-10-23] The host's Discord picture, when the host's account is linked to Discord. */
+  hostAvatarUrl?: string;
   at: string | null;
   online: boolean;
 }
@@ -189,13 +242,21 @@ export const REALM_JOIN_REQUESTED = "REALM_JOIN_REQUESTED";
 
 /** A member's realm session ended for a reason worth a banner. The game keeps running. */
 export interface RealmNotice {
-  reason: "HOST_OFFLINE" | "KICKED" | "BANNED";
+  // [2026-10-26] OPERATOR: Mystic Paradox stopped or restarted the player's own realm from the dashboard.
+  reason: "HOST_OFFLINE" | "KICKED" | "BANNED" | "OPERATOR";
   message: string;
+  /** [2026-10-21] A kick or ban told by the backend: its sentence names the realm itself (and the host's reason). */
+  namesRealm?: boolean;
 }
 
 /** Fires when a realm this player is in ends for them (the host went offline, or they were removed or banned). */
 export function onRealmNotice(handler: (notice: RealmNotice) => void): Promise<UnlistenFn> {
   return listen<RealmNotice>("realm-notice", (event) => handler(event.payload));
+}
+
+/** [2026-10-19] Fires when the launcher changed the server list by itself (it added the account's own realm). */
+export function onServersChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen("servers-changed", () => handler());
 }
 
 export async function isGameRunning(): Promise<boolean> {
@@ -205,6 +266,137 @@ export async function isGameRunning(): Promise<boolean> {
 /** Fires with the exit code when the game client started by this launcher exits. */
 export function onGameExited(handler: (exitCode: number) => void): Promise<UnlistenFn> {
   return listen<number>("game-exited", (event) => handler(event.payload));
+}
+
+/** [2026-10-29] After "game-exited", when the game ran without the Mystic Paradox runtime: why, and what to do (launch/process.rs). */
+export function onGameRuntimeMissing(handler: (message: string) => void): Promise<UnlistenFn> {
+  return listen<string>("game-runtime-missing", (event) => handler(event.payload));
+}
+
+/** [2026-10-20] The game-files check (launch/game_files.rs): Play's refusal codes. */
+export const GAME_FILES_DIRTY = "GAME_FILES_DIRTY";
+export const GAME_FILES_DAMAGED = "GAME_FILES_DAMAGED";
+
+export interface GameFilesExtra {
+  path: string;
+  isDir: boolean;
+  bytes: number;
+}
+
+export interface GameFilesReport {
+  checkedAt: string;
+  mode: "block" | "warn" | "off";
+  full: boolean;
+  /** False when no signed list could be had: nothing was checked. */
+  available: boolean;
+  unavailableReason?: string;
+  scan: { extras: GameFilesExtra[]; missing: string[]; wrongSize: string[]; modified: string[]; checkedFiles: number };
+  /** [2026-10-28] Which Dauntless the folder holds, its game program checked against the signed list. */
+  build?: GameBuild;
+  configIssues: Array<{ file: string; lines: string[]; wholeFile?: boolean; backup?: string }>;
+  moved?: { folder?: string | null; moved: string[]; failed: string[] };
+  runtimeError?: string;
+  clean: boolean;
+  refusal?: string;
+}
+
+/** Checks the selected server's game folder: names and sizes, or with `full` every file's hash (progress events). */
+export async function checkGameFiles(full: boolean): Promise<GameFilesReport> {
+  return invoke<GameFilesReport>("check_game_files", { full });
+}
+
+/** Moves other projects' files aside, removes config lines pointing at other servers, then repairs our runtime. */
+export async function cleanGameFiles(): Promise<GameFilesReport> {
+  return invoke<GameFilesReport>("clean_game_files");
+}
+
+/** Progress of a full check. */
+export function onGameFilesProgress(handler: (progress: { done: number; total: number }) => void): Promise<UnlistenFn> {
+  return listen<{ done: number; total: number }>("game-files-progress", (event) => handler(event.payload));
+}
+
+/** [2026-10-20] A Windows hosts file line that sends one of our servers' names, or the co-op relay's, somewhere else. */
+export interface HostsOverride {
+  host: string;
+  address: string;
+  line: number;
+  text: string;
+}
+
+export interface HostsReport {
+  path: string;
+  readable: boolean;
+  overrides: HostsOverride[];
+}
+
+/** Reads the hosts file (no administrator needed) for lines naming our servers or the relay. */
+export async function checkHostsFile(): Promise<HostsReport> {
+  return invoke<HostsReport>("check_hosts_file");
+}
+
+/** [2026-11-01] A runtime or extra-file download (install/download.rs): kept on disk while it runs and continued after a stop. */
+export interface RuntimeDownloadProgress {
+  name: string;
+  received: number;
+  total: number;
+  /** The bytes an earlier attempt or launcher run had kept when this one started. */
+  resumedFrom: number;
+  state: "downloading" | "done" | "failed";
+  error?: string | null;
+}
+
+/** Fires about four times a second while the launcher downloads a runtime file, then once with "done" or "failed". */
+export function onRuntimeDownloadProgress(handler: (progress: RuntimeDownloadProgress) => void): Promise<UnlistenFn> {
+  return listen<RuntimeDownloadProgress>("runtime-download-progress", (event) => handler(event.payload));
+}
+
+/** [2026-11-01] Under Wine: what the last game drew through (launch/wine_graphics.rs). WineD3D is Wine's slow OpenGL mode. */
+export interface WineGraphics {
+  renderer: "wined3d" | "other";
+  detectedAt: string;
+  /** The Wine the launcher runs on, e.g. "Linux, Proton (Wine 9.0)". */
+  wine: string;
+  /** "Linux" or "Darwin" (macOS), when Wine says. */
+  system?: string | null;
+}
+
+/** The last game's graphics layer under Wine; null on Windows or before the first game. */
+export async function wineGraphicsStatus(): Promise<WineGraphics | null> {
+  return invoke<WineGraphics | null>("wine_graphics_status");
+}
+
+/** Fires a few seconds after Play under Wine, once the game's graphics layer is known. */
+export function onWineGraphics(handler: (record: WineGraphics) => void): Promise<UnlistenFn> {
+  return listen<WineGraphics>("wine-graphics", (event) => handler(event.payload));
+}
+
+/** [2026-10-20] Play's refusal for a folder with other projects' files (`GAME_FILES_DIRTY: ...`): its sentence, or null. */
+export function gameFilesRefusal(text: string | undefined | null): { dirty: boolean; message: string } | null {
+  if (!text) return null;
+  for (const code of [GAME_FILES_DIRTY, GAME_FILES_DAMAGED]) {
+    if (text.startsWith(`${code}: `)) return { dirty: code === GAME_FILES_DIRTY, message: text.slice(code.length + 2) };
+  }
+  return null;
+}
+
+/**
+ * [2026-11-03] Play refused for the game folder
+ * itself: other projects' files, missing or changed game files, or a game program that is not 1.14.7's (GAME_BUILD_UNSUPPORTED,
+ * which reaches the page as its sentence from commands/auth.rs). Home then offers Verify, which opens Library's checks.
+ */
+export function gameFolderRefusal(text: string | undefined | null): { message: string } | null {
+  const files = gameFilesRefusal(text);
+  if (files) return { message: files.message };
+  if (text?.startsWith("Your Dauntless is not the 1.14.7 release")) return { message: text };
+  return null;
+}
+
+/** [2026-10-28] A runtime update that waits only for this PC's realm, whose servers use the runtime (commands/updates.rs). */
+export const REALM_RUNTIME_RESTART = "REALM_RUNTIME_RESTART";
+
+/** Whether Play was refused because this PC's realm must restart for the runtime update. */
+export function isRealmRestartRefusal(text: string | undefined | null): boolean {
+  return typeof text === "string" && text.startsWith(`${REALM_RUNTIME_RESTART}: `);
 }
 
 export async function secureLaunch(expectedChannel: string): Promise<void> {
@@ -268,9 +460,32 @@ export async function openLogFolder(): Promise<void> {
   return invoke<void>("native_open_log_folder");
 }
 
-/** [2026-10-17] Uploads this account's newest session and the logs written since (tester accounts). */
-export async function uploadLogs(): Promise<LogUploadReport> {
-  return invoke<LogUploadReport>("native_upload_logs");
+/**
+ * [2026-10-17] Uploads this account's newest session and the logs written since (tester accounts). [2026-11-08] `sessionId` sends an
+ * earlier session instead (its logs end where the next session began); `note` is the player's own words about the problem.
+ */
+export async function uploadLogs(options: { sessionId?: string; note?: string } = {}): Promise<LogUploadReport> {
+  return invoke<LogUploadReport>("native_upload_logs", { sessionId: options.sessionId ?? null, note: options.note ?? null });
+}
+
+/**
+ * [2026-11-08] Removes this account's session folders older than `olderThanDays` (7) from this PC, its newest session always kept;
+ * `dryRun` only counts them.
+ */
+export async function cleanOldSessions(accountId: string, options: { olderThanDays?: number; dryRun?: boolean } = {}): Promise<LogCleanupReport> {
+  return invoke<LogCleanupReport>("native_clean_old_sessions", {
+    accountId, olderThanDays: options.olderThanDays ?? null, dryRun: options.dryRun ?? null,
+  });
+}
+
+/** [2026-11-08] What `uploadLogs` would send for a session (none = the newest), file group by file group; sends nothing. */
+export async function planSessionUpload(sessionId?: string): Promise<LogUploadPreview> {
+  return invoke<LogUploadPreview>("native_plan_session_upload", { sessionId: sessionId ?? null });
+}
+
+/** [2026-10-22] Checks the PC's connection (clock, server, relay, firewall, game files, hosts); read only, logged. */
+export async function runConnectionCheck(): Promise<ConnectionCheckReport> {
+  return invoke<ConnectionCheckReport>("native_connection_check");
 }
 
 export function onLogUploadProgress(handler: (progress: LogUploadProgress) => void): Promise<UnlistenFn> {
@@ -339,11 +554,6 @@ export async function acceptConsent(termsVersion: string, privacyVersion: string
   return invoke<ConsentStatus>("native_accept_consent", { serverId, termsVersion, privacyVersion, ageConfirmed: true });
 }
 
-/** [2026-10-17] The Library's channel switch (test-channel accounts only); refused while a game runs or this PC hosts. */
-export async function setRuntimeChannel(channel: string, serverId?: string): Promise<{ channel: string }> {
-  return invoke<{ channel: string }>("native_set_runtime_channel", { serverId, channel });
-}
-
 export async function getDeletionStatus(serverId?: string): Promise<DeletionStatus> {
   return invoke<DeletionStatus>("native_deletion_status", { serverId });
 }
@@ -358,34 +568,32 @@ export async function cancelAccountDeletion(serverId?: string): Promise<Deletion
   return invoke<DeletionStatus>("native_cancel_deletion", { serverId });
 }
 
-// ---- [2026-10-15] About -> "Check against GitHub" ----
+// ---- [2026-10-28] About -> "Check this build": verified against the server's signed release ----
 
-export type PublicBuildStatus = "match" | "differs" | "notPublished" | "missing" | "operatorBuild" | "unavailable";
+export type InstalledFileStatus = "verified" | "updateReady" | "differs" | "notListed" | "missing" | "unavailable";
 
-/** One installed file compared with the public repository's release build (commands/provenance.rs). */
-export interface PublicBuildCheck {
+/** This launcher or a runtime file, against the server's signed release for the account's channel (commands/provenance.rs). */
+export interface InstalledFileCheck {
   name: string;
   label: string;
-  /** The installed file's full path, for checking it by hand. */
-  path?: string | null;
   installedSha256?: string | null;
-  publishedSha256?: string | null;
-  /** The release tag the published hash comes from. */
+  /** The hash the server's signed release lists. */
+  expectedSha256?: string | null;
+  /** The release it belongs to ("runtime 0.2.248", "launcher 0.1.97"). */
   release?: string | null;
-  status: PublicBuildStatus;
+  status: InstalledFileStatus;
   note: string;
 }
 
-export interface PublicBuildReport {
-  /** The public repository (owner/name). */
-  repository: string;
-  launcherVersion: string;
-  files: PublicBuildCheck[];
+export interface InstalledFilesReport {
+  /** The account's channel whose release was checked. */
+  channel?: string | null;
+  files: InstalledFileCheck[];
 }
 
-/** Compares this launcher, the runtime loader and the co-op transport with the public release builds. Contacts GitHub. */
-export async function checkPublicBuilds(): Promise<PublicBuildReport> {
-  return invoke<PublicBuildReport>("check_public_builds");
+/** Checks this launcher and the runtime files in the game folder against the server's signed release (read-only). */
+export async function checkInstalledFiles(): Promise<InstalledFilesReport> {
+  return invoke<InstalledFilesReport>("check_installed_files");
 }
 
 /** [2026-10-16] "official" (built by the official release with its build profile), "unofficial" (any other release build) or
@@ -394,4 +602,23 @@ export type BuildKind = "official" | "unofficial" | "development";
 
 export async function launcherBuildKind(): Promise<BuildKind> {
   return invoke<BuildKind>("launcher_build_kind");
+}
+
+/** [2026-10-19] The launcher's test server switch (src-tauri/src/auth/test_server.rs). */
+export interface TestServerStatus {
+  /** This build has a test server. */
+  available: boolean;
+  /** This run talks to it. */
+  active: boolean;
+  /** [2026-10-26] The switch is on but the test server did not answer at startup: this run uses the main server. */
+  fellBack?: boolean;
+}
+
+export async function testServerStatus(): Promise<TestServerStatus> {
+  return invoke<TestServerStatus>("native_test_server_status");
+}
+
+/** Turns the test server on or off; the launcher restarts (refused while a game runs or this PC hosts). */
+export async function setTestServer(enabled: boolean): Promise<void> {
+  await invoke("native_set_test_server", { enabled });
 }

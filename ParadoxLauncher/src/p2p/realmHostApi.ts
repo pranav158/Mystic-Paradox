@@ -35,6 +35,8 @@ export interface RealmHostPlayer {
 export interface RealmHostBan {
   accountId: string;
   displayName: string | null;
+  /** [2026-10-23] The Discord picture, when the account is linked to Discord (also on requests and people). */
+  avatarUrl?: string;
   reason: string | null;
   at: string | null;
 }
@@ -79,6 +81,7 @@ export type RealmJoinPolicy = "SOLO" | "INVITE_ONLY" | "PUBLIC";
 export interface RealmJoinRequest {
   accountId: string;
   displayName: string | null;
+  avatarUrl?: string;
   /** When the player asked (ISO-8601, UTC). */
   at: string | null;
 }
@@ -100,6 +103,8 @@ export interface RealmHostStatus {
     serving: boolean;
     /** [2026-10-15] Who may join now; "" when the server did not say. */
     joinPolicy: RealmJoinPolicy | "";
+    /** [2026-10-22] Shown in Discover (others' Realms page). Absent from a launcher core older than 0.1.90. */
+    listed?: boolean;
     /** [2026-10-15] Players waiting for the host's approval. */
     joinRequestCount: number;
   } | null;
@@ -125,8 +130,14 @@ export function realmHostStop(): Promise<RealmHostStatus> {
   return invoke<RealmHostStatus>("realm_host_stop");
 }
 
-export function realmHostKick(accountId: string): Promise<RealmHostStatus> {
-  return invoke<RealmHostStatus>("realm_host_kick", { accountId });
+/** [2026-10-26] Stop, then start again with the same limits. A failed start comes back as the status's error notice. */
+export function realmHostRestart(): Promise<RealmHostStatus> {
+  return invoke<RealmHostStatus>("realm_host_restart");
+}
+
+/** [2026-10-21] `reason` (null when the host gave none) is shown to the kicked player. */
+export function realmHostKick(accountId: string, reason: string | null = null): Promise<RealmHostStatus> {
+  return invoke<RealmHostStatus>("realm_host_kick", { accountId, reason });
 }
 
 /** `reason` is null when the host gave none. */
@@ -174,6 +185,7 @@ export function realmHostCancelInvite(accountId: string): Promise<RealmHostStatu
 export interface RealmPerson {
   accountId: string;
   displayName: string | null;
+  avatarUrl?: string;
   at: string | null;
 }
 
@@ -186,6 +198,11 @@ export interface RealmPeople {
 
 export function realmHostPeople(): Promise<RealmPeople> {
   return invoke<RealmPeople>("realm_host_people");
+}
+
+/** [2026-10-22] Shows the realm in Discover, or takes it out. Answers the whole status. */
+export function realmHostSetListed(listed: boolean): Promise<RealmHostStatus> {
+  return invoke<RealmHostStatus>("realm_host_set_listed", { listed });
 }
 
 /** [2026-10-15] Sets who may join (the realm's join policy). Answers the whole status. */

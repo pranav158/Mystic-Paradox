@@ -171,13 +171,10 @@ pub fn start_host_bundle(
         &bootstrap.matchmaker_hunt_id,
         &bootstrap.expected_players,
     );
-    let runtime_profile = match fetch_policy(access_token)
-        .inspect_err(|_error| {
-            log_host_failure(&bridge_log, "runtime_policy", "policy_fetch_failed");
-        })?
-        .diagnostics_profile
-        .as_str()
-    {
+    let policy = fetch_policy(access_token).inspect_err(|_error| {
+        log_host_failure(&bridge_log, "runtime_policy", "policy_fetch_failed");
+    })?;
+    let runtime_profile = match policy.diagnostics_profile.as_str() {
         "DEVELOPMENT" => "development",
         _ => "production",
     };
@@ -220,6 +217,10 @@ pub fn start_host_bundle(
             host_variables.push(("MYSTICPARADOX_HUB_AFK_SECONDS", afk));
         }
     }
+    // [2026-10-19] On the test server, the servers this PC hosts talk to it too (auth/test_server.rs).
+    if let Some(url) = crate::auth::test_server::game_backend_url() {
+        host_variables.push(("MYSTICPARADOX_BACKEND_URL", url));
+    }
     if let Some(week) = trials_week(&bootstrap.matchmaker_hunt_id) {
         host_variables.push(("MYSTICPARADOX_TRIALS_WEEK", week));
         append_log(
@@ -228,12 +229,27 @@ pub fn start_host_bundle(
             &format!("HOST_TRIALS_WEEK week={week}"),
         );
     }
+    // [2026-10-29] Under Wine the server has to load the game folder's winmm.dll, the runtime's loader (launch/wine.rs).
+    let wine_overrides = crate::launch::wine::game_dll_overrides();
+    if let Some(overrides) = &wine_overrides {
+        host_variables.push((crate::launch::wine::DLL_OVERRIDES_ENV, overrides.as_str()));
+        append_log(
+            &bridge_log,
+            "launcher",
+            &format!(
+                "HOST_WINE {}={overrides}",
+                crate::launch::wine::DLL_OVERRIDES_ENV
+            ),
+        );
+    }
     // Never inherit the old combat-mutation switches into a normal player-host process.
     let mut environment = host_environment(
         &host_variables,
         &[
             "MYSTICPARADOX_ALLOW_DAMAGE_DEBUG",
             "MYSTICPARADOX_DEBUG_DAMAGE_MULTIPLIER",
+            // [2026-10-19] Only the test server's address (set above) may reach a hosted server, never an inherited one.
+            "MYSTICPARADOX_BACKEND_URL",
         ],
     );
     // [2026-10-17] Where this server's runtime log ends before it starts, and who hosts it: a tester's log upload sends
@@ -243,6 +259,23 @@ pub fn start_host_bundle(
         bootstrap.server_udp_port,
         host_account_id.as_deref(),
     );
+    // [2026-10-29] Where this server's runtime log ends now: a server that never gets ready without writing to it never loaded the
+    // runtime, and the player is told that instead of a timeout.
+    let server_log = crate::launch::log_upload::LogSpan {
+        path: game_dir
+            .join(format!(
+                "mysticparadox_dll_port{}.log",
+                bootstrap.server_udp_port
+            ))
+            .to_string_lossy()
+            .into_owned(),
+        start: std::fs::metadata(game_dir.join(format!(
+            "mysticparadox_dll_port{}.log",
+            bootstrap.server_udp_port
+        )))
+        .map_or(0, |metadata| metadata.len()),
+        end: None,
+    };
     // These positional arguments are the frozen DeployServer launch manifest. The launcher must not reinterpret
     // hunt IDs or content; it only transports the dedicated resolver's result into the local host process.
     // The player client is reparented under Explorer before it joins the protection job. This host is spawned by
@@ -325,10 +358,12 @@ pub fn start_host_bundle(
                 "internal_server_ready_pipe",
                 &format!("ready_pipe_timeout; {child_status}"),
             );
+            let exited = server.try_wait().ok().flatten();
+            let runtime_loaded = crate::launch::log_upload::log_grew(Some(&server_log));
             let _ = server.kill();
             unblock_pipe(&ready_pipe_name);
             cleanup_directory(&session_dir);
-            return Err("InternalServer readiness timed out.".to_string());
+            return Err(server_not_ready_message(runtime_loaded, exited));
         }
     }
 
@@ -342,8 +377,9 @@ pub fn start_host_bundle(
             generation,
             &session_dir,
         );
+        // [2026-10-29] A realm host has no game to restart: the launcher is what loads the connection.
         return Err(
-            "The co-op connection is not running. Restart Dauntless from the Mystic launcher."
+            "The co-op connection stopped while the server started. Restart the launcher, then try again."
                 .to_string(),
         );
     }
@@ -497,6 +533,8 @@ pub fn start_host_bundle(
         peers: Default::default(),
         relay_expires_at,
         local_since: None,
+        local_rx: None,
+        local_traffic_at: None,
     }));
     set_live(session_id, Arc::clone(&live));
     // A hub's roster follows its members: the first sync runs now, later ones every few seconds or on request.
@@ -511,6 +549,12 @@ pub fn start_host_bundle(
                 &bridge_log,
             );
             let _ = sender.send(SyncCommand::Now);
+            set_peer_sync(session_id, sender.clone());
+            Some((sender, join))
+        }
+        // [2026-10-21] A hunt: removals only (a realm's host may drop a kicked or banned player mid-hunt).
+        Link::Ice(handle) => {
+            let (sender, join) = hub::spawn_hunt_peer_removal(handle, &bridge_log);
             set_peer_sync(session_id, sender.clone());
             Some((sender, join))
         }
@@ -576,4 +620,43 @@ pub fn start_host_bundle(
         local_port,
         log_path: log_path.to_string_lossy().into_owned(),
     })
+}
+
+/// [2026-10-29] Why a realm server did not get ready, in the player's words: it never loaded the runtime (Wine's own winmm.dll, or the
+/// file blocked), it closed while starting, or it was too slow.
+fn server_not_ready_message(runtime_loaded: Option<bool>, exited: Option<u32>) -> String {
+    if runtime_loaded == Some(false) {
+        return format!(
+            "Your realm's server started without the Mystic Paradox runtime, so it could not get ready. {}",
+            crate::launch::process::runtime_not_loaded_help()
+        );
+    }
+    match exited {
+        Some(code) => format!(
+            "Your realm's server closed while it was starting (exit code 0x{code:08X}). Check Library, Game files for files \
+             another program changed, then start the realm again."
+        ),
+        None => "Your realm's server did not get ready in time. Close other heavy programs and start the realm again; if it \
+                 keeps happening, ask for help on our Discord."
+            .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_not_ready_message;
+
+    #[test]
+    fn a_server_that_never_got_ready_says_why() {
+        let missing = server_not_ready_message(Some(false), Some(0));
+        assert!(
+            missing.starts_with("Your realm's server started without the Mystic Paradox runtime"),
+            "{missing}"
+        );
+        // On Windows (the test machine) the help names the antivirus and Repair.
+        assert!(missing.contains("Repair"), "{missing}");
+        assert!(server_not_ready_message(Some(true), Some(0xC000_0005))
+            .contains("exit code 0xC0000005"));
+        assert!(server_not_ready_message(None, None).contains("did not get ready in time"));
+    }
 }

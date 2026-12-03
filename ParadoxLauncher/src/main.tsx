@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import "@fontsource-variable/cinzel";
 import "@fontsource-variable/inter";
 import App from "./App";
+import { installAppChrome } from "./lib/browserChrome";
 import { installPointerFx } from "./lib/pointerFx";
 import { applyUiScale } from "./lib/prefs";
 import { revealMainWindow } from "./lib/windowReveal";
@@ -25,6 +26,7 @@ async function boot() {
   // Set the saved interface size before the first paint so the layout never jumps.
   await applyUiScale();
   installPointerFx();
+  installAppChrome(import.meta.env.DEV);
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
       <App />

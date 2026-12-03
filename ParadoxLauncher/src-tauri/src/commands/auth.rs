@@ -109,13 +109,24 @@ fn hold(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
 /// public source never talks to the Mystic Paradox servers by default. The official release applies
 /// `build-profiles/official.json` (scripts/use-build-profile.ps1); a self-hosted build gets its own address from
 /// scripts/configure-selfhost.ps1.
-#[cfg(debug_assertions)]
+/// [2026-10-19] With the launcher's "Test server" switch on (auth/test_server.rs), the test server's address instead: every
+/// official-scope call (sign-in, policy, feed, Guard, co-op, realms) then goes there.
 pub(crate) fn api_base_url() -> &'static str {
+    if crate::auth::test_server::is_active() {
+        if let Some(url) = crate::auth::test_server::test_server_url() {
+            return url;
+        }
+    }
+    main_api_base_url()
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn main_api_base_url() -> &'static str {
     option_env!("MYSTICPARADOX_API_BASE_URL").unwrap_or("http://127.0.0.1:3000")
 }
 
 #[cfg(not(debug_assertions))]
-pub(crate) fn api_base_url() -> &'static str {
+pub(crate) fn main_api_base_url() -> &'static str {
     env!(
         "MYSTICPARADOX_API_BASE_URL",
         "A release build needs its server: set MYSTICPARADOX_API_BASE_URL (and MYSTICPARADOX_RUNTIME_PUBLIC_KEY_B64), \
@@ -181,7 +192,8 @@ struct ErrorEnvelope {
 #[derive(Deserialize)]
 struct ErrorBody {
     code: Option<String>,
-    /// [2026-10-16] Read only for a refused username (`username_refusal`); every other refusal uses the launcher's own words.
+    /// [2026-10-16] Read only for a refused username (`username_refusal`) and the launcher rule (`passed_through_message`); every
+    /// other refusal uses the launcher's own words.
     #[serde(default)]
     message: Option<String>,
 }
@@ -279,7 +291,23 @@ pub(crate) fn safe_api_error(response: reqwest::blocking::Response, fallback: &s
     if let Some(message) = deactivated_message(&body) {
         return message;
     }
+    // [2026-10-29] The launcher-rule refusal: the server's sentence names the launcher version it requires.
+    if let Some(message) = passed_through_message(&body) {
+        return message;
+    }
     api_error_message(status, error_code_of(&body).as_deref(), fallback)
+}
+
+/// [2026-10-29] The few refusals whose own sentence the launcher shows, because it carries what the player needs (a version number).
+fn passed_through_message(body: &[u8]) -> Option<String> {
+    let error = serde_json::from_slice::<ErrorEnvelope>(body).ok()?.error?;
+    if error.code.as_deref() != Some("LAUNCHER_UPDATE_REQUIRED") {
+        return None;
+    }
+    error
+        .message
+        .map(|message| message.trim().to_string())
+        .filter(|message| !message.is_empty() && message.len() <= 300)
 }
 
 /// The sentence for a refused launcher call: the code's own sentence, or `fallback` with the status. Every launcher
@@ -289,9 +317,8 @@ pub(crate) fn api_error_message(status: u16, code: Option<&str>, fallback: &str)
         Some("AUTH_APPROVAL_PENDING") => {
             "Your closed-test access request is waiting for approval.".to_string()
         }
-        Some("AUTH_APPROVAL_REJECTED") => {
-            "Your closed-test access request was not approved.".to_string()
-        }
+        // [2026-10-19] An account blocked the old way (refused approval): the sign-in page shows it with how to reach the staff.
+        Some("AUTH_APPROVAL_REJECTED") => "This account is blocked.".to_string(),
         Some("AUTH_ACCOUNT_DISABLED") => "This account has been disabled.".to_string(),
         // [2026-10-17] The channel switch from an account that is not a test-channel account.
         // [2026-10-18] A concurrent refresh renewed the session; the caller retries (never a sign-out: no "expired" in it).
@@ -331,14 +358,27 @@ pub(crate) fn api_error_message(status: u16, code: Option<&str>, fallback: &str)
                 .to_string()
         }
         // [2026-10-15] Linking and unlinking Discord in Settings.
-        Some("AUTH_DISCORD_ONLY_LOGIN") => {
-            "Discord is this account's only sign-in, so it can't be unlinked.".to_string()
-        }
+        // [2026-10-23] Also an account registered through Discord (no password): it sets one by email code first.
+        Some("AUTH_DISCORD_ONLY_LOGIN") => "Discord is this account's only sign-in, so it can't be unlinked yet. \
+            Set a password first with \"Forgot password?\" on the sign-in screen, then unlink Discord."
+            .to_string(),
         Some("AUTH_DISCORD_ALREADY_LINKED") => {
             "That Discord account is already linked to another Mystic Paradox account.".to_string()
         }
         Some("AUTH_DISCORD_ACCOUNT_HAS_LINK") => {
             "This account already has a Discord account linked.".to_string()
+        }
+        // [2026-10-23] Registering through Discord.
+        Some("AUTH_DISCORD_EMAIL_UNVERIFIED") => {
+            "Your Discord account has no verified email. Verify it on Discord, or register with your email and password."
+                .to_string()
+        }
+        Some("AUTH_DISCORD_EMAIL_REGISTERED") => {
+            "That email already has a Mystic Paradox account. Sign in with it, then link Discord on the Account page."
+                .to_string()
+        }
+        Some("AUTH_REGISTRATION_CLOSED") => {
+            "New accounts can't be made on this server.".to_string()
         }
         // [2026-10-15] Unlinking an account with no Discord link (the unlink routes).
         Some("AUTH_DISCORD_NOT_LINKED") => {
@@ -347,8 +387,24 @@ pub(crate) fn api_error_message(status: u16, code: Option<&str>, fallback: &str)
         Some("AUTH_USERNAME_REQUIRED") => {
             "Choose your launcher username before playing.".to_string()
         }
+        // [2026-10-29] Said what to do: the game program is not 1.14.7's (a later release, or changed by another program).
         Some("GAME_BUILD_UNSUPPORTED") => {
-            "This Dauntless installation is not approved. Verify or repair it.".to_string()
+            "Your Dauntless is not the 1.14.7 release Mystic Paradox runs: a later version, or a game program another program \
+             changed. Open Library, Game version and files, and run Full scan; reinstall Dauntless 1.14.7 if it says so."
+                .to_string()
+        }
+        // [2026-10-29] These read "(server status 409/426)" before.
+        Some("RUNTIME_BUILD_UNSUPPORTED") => {
+            "The Mystic Paradox files in your game folder are not the current release for your account. Open Library and \
+             choose Repair, then try again."
+                .to_string()
+        }
+        Some("AUTH_CHANNEL_MISMATCH") => {
+            "Your account's update channel changed. Restart the launcher, then try again.".to_string()
+        }
+        // The server's own sentence names the version (safe_api_error); this is for a body without one.
+        Some("LAUNCHER_UPDATE_REQUIRED") => {
+            "This server needs a newer launcher. Restart the launcher and choose Update now.".to_string()
         }
         Some("GUARD_REPORT_INVALID") => {
             "Launcher Guard rejected an invalid heartbeat report.".to_string()
@@ -420,6 +476,14 @@ pub struct NativeDiscordLink {
     pub linked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// [2026-10-23] The Discord picture (cdn.discordapp.com), when the account is linked to Discord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+/// [2026-10-23] A Discord picture address the UI may load: https on cdn.discordapp.com only (the CSP allows no other image host).
+pub(crate) fn checked_avatar_url(url: Option<String>) -> Option<String> {
+    url.filter(|url| url.starts_with("https://cdn.discordapp.com/") && url.len() <= 300)
 }
 
 #[derive(Deserialize)]
@@ -651,9 +715,9 @@ pub(crate) fn current_account_id(app: &AppHandle) -> Result<String, String> {
     access_token_account_id(&token).ok_or_else(|| "Sign in again, then try once more.".to_string())
 }
 
-/// Sends an authenticated request with `scope`'s current access token. On 401/403 the token is
-/// dropped and the session refreshed once: the refresh path owns sign-out for expired,
-/// unapproved, disabled and banned accounts, exactly as when every call refreshed.
+/// Sends an authenticated request with `scope`'s current access token. On 401 (and a 403 that ends the session) the token is
+/// dropped and the session refreshed once: the refresh path owns sign-out for expired, revoked, disabled, blocked and banned
+/// accounts. Any other 403 is the route's answer and is returned unchanged.
 pub(crate) fn send_authorized_with<F>(
     host: &dyn SessionHost,
     scope: &AuthScope,
@@ -666,6 +730,24 @@ where
     let response = send(&token)?;
     if !matches!(response.status().as_u16(), 401 | 403) {
         return Ok(response);
+    }
+    // [2026-10-23] The backend answers an expired or revoked access token with 401; a 403 is a route refusing (maintenance or
+    // another access mode, a realm's rules, ...). Refreshing on every such 403 rotated the session each time a background loop
+    // was refused, and those rotations could end it. Only a 403 that ends the session (a banned, disabled or blocked account)
+    // still goes through the refresh, which then signs out; every other 403 reaches the caller as it came.
+    if response.status().as_u16() == 403 {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .bytes()
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default();
+        if !ends_session(error_code_of(&body).as_deref()) {
+            let mut rebuilt = tauri::http::Response::new(body);
+            *rebuilt.status_mut() = status;
+            *rebuilt.headers_mut() = headers;
+            return Ok(reqwest::blocking::Response::from(rebuilt));
+        }
     }
     invalidate_access_token_for(scope);
     let session = refresh_session_with(host, scope)?;
@@ -684,7 +766,8 @@ where
     send_authorized_with(&AppHost(app), scope, send)
 }
 
-/// `send_authorized_for` on the OFFICIAL scope (the log upload, the co-op module).
+/// `send_authorized_for` on the OFFICIAL scope (the log upload, the co-op module, realms). LIMITED_ACCESS while the account
+/// is pending: none of those routes serve it.
 pub(crate) fn send_authorized<F>(
     app: &AppHandle,
     send: F,
@@ -781,6 +864,37 @@ fn cross_process_refresh_lock(scope: &AuthScope) -> CrossProcessRefreshLock {
 /// [2026-10-18] The backend's answer for a token another refresh replaced moments ago (a concurrent refresh, not a replay).
 const REFRESH_SUPERSEDED: &str = "AUTH_REFRESH_SUPERSEDED";
 
+/// [2026-10-23] The refresh refusals after which the
+/// saved sign-in is gone: the backend has revoked the session itself (expired or revoked, or a banned, disabled or blocked account).
+/// Every other answer (maintenance or another access mode, a server restart, a rate limit, no network) keeps it. Until 0.1.90 the
+/// words of the message decided ("expired", "approval", ...), so a sentence that only mentioned approval signed the player out.
+const SESSION_ENDING_CODES: [&str; 4] = [
+    "AUTH_REFRESH_INVALID",
+    "AUTH_ACCOUNT_BANNED",
+    "AUTH_ACCOUNT_DISABLED",
+    "AUTH_APPROVAL_REJECTED",
+];
+
+pub(crate) fn ends_session(code: Option<&str>) -> bool {
+    code.is_some_and(|code| SESSION_ENDING_CODES.contains(&code))
+}
+
+/// [2026-10-23] A refusal's code and the sentence `safe_api_error` gives it, from one read of the body.
+fn refusal_parts(
+    response: reqwest::blocking::Response,
+    fallback: &str,
+) -> (Option<String>, String) {
+    let status = response.status().as_u16();
+    let body = response
+        .bytes()
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default();
+    let code = error_code_of(&body);
+    let message = deactivated_message(&body)
+        .unwrap_or_else(|| api_error_message(status, code.as_deref(), fallback));
+    (code, message)
+}
+
 /// Rotates the refresh token. The caller holds the scope's refresh lock.
 fn refresh_locked(host: &dyn SessionHost, scope: &AuthScope) -> Result<NativeSession, String> {
     let _cross_process = cross_process_refresh_lock(scope);
@@ -835,26 +949,35 @@ fn refresh_locked(host: &dyn SessionHost, scope: &AuthScope) -> Result<NativeSes
                     continue;
                 }
             }
-            break Err(api_error_message(
-                status,
-                code.as_deref(),
+            break Err((
+                code.clone(),
+                api_error_message(
+                    status,
+                    code.as_deref(),
+                    "Couldn't restore your launcher session.",
+                ),
+            ));
+        }
+        if !response.status().is_success() {
+            break Err(refusal_parts(
+                response,
                 "Couldn't restore your launcher session.",
             ));
         }
-        break parse_success::<NativeSession>(response, "Couldn't restore your launcher session.");
+        break response.json::<NativeSession>().map_err(|_| {
+            (
+                None,
+                "The account server returned an invalid response.".to_string(),
+            )
+        });
     };
     let mut current_epoch = session_epoch::lock(scope.key());
     session_epoch::check(epoch, *current_epoch)?;
     let session = match parsed {
         Ok(session) => session,
-        Err(error) => {
+        Err((code, error)) => {
             invalidate_access_token_for(scope);
-            if error.contains("expired")
-                || error.contains("approval")
-                || error.contains("approved")
-                || error.contains("disabled")
-                || error.contains("banned")
-            {
+            if ends_session(code.as_deref()) {
                 *current_epoch += 1;
                 let _ = host.clear_token(scope);
                 host.session_ended(scope);
@@ -1675,6 +1798,17 @@ pub async fn native_set_username(
 #[serde(rename_all = "camelCase")]
 pub struct NativeLogUpload {
     pub auto: bool,
+    /// [2026-11-05] Whether this account may send "Upload logs" now (backend `LogUploadPolicyField`: testers, or every player once
+    /// the operator opens it). Read by Settings' Logs card; before this field reached the page, every player who was not a tester
+    /// saw "available to tester accounts" even with the upload open to everyone. Absent on an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<bool>,
+    /// Uploads are open, but this account must accept the Privacy Policy that says so first (Settings shows the accept card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_needed: Option<bool>,
+    /// That Privacy Policy's version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1690,16 +1824,23 @@ pub struct NativePolicy {
     /// The server's half of the co-op switch (p2p/mod.rs); absent on a dedicated-only server.
     #[serde(default)]
     pub coop_hunts: bool,
-    /// [2026-10-17] Present only for a test-channel account: the channels its switch offers and the one in use (Library).
+    /// [2026-10-20] How strict the game-files check is (block, warn or off; launch/game_files.rs). Absent on an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_switch: Option<NativeChannelSwitch>,
+    pub game_files: Option<String>,
+    /// [2026-10-21] The main server's test server offer (backend `TestServerField`), read by Settings' test server card
+    /// (auth/test_server.rs). Without this field the offer was dropped here and the card never showed. Absent for an account
+    /// that is not offered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_server: Option<NativeTestServerOffer>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NativeChannelSwitch {
-    pub channels: Vec<String>,
-    pub current: String,
+pub struct NativeTestServerOffer {
+    #[serde(default)]
+    pub offered: bool,
+    #[serde(default)]
+    pub current: bool,
 }
 
 // Shared by native_get_policy (badge/channel, exposed to JS) and secure_launch's flag
@@ -1796,7 +1937,9 @@ pub async fn native_refresh_account(
                         .to_string()
                 })
         })?;
-        parse_success(response, "Couldn't refresh your account status.")
+        let account: NativeAccount =
+            parse_success(response, "Couldn't refresh your account status.")?;
+        Ok(account)
     })
     .await
 }
@@ -1830,6 +1973,21 @@ fn logout_local_session(
     }
 
     Ok(())
+}
+
+/// [2026-10-23] Whether the selected server's sign-in is still saved. The screens ask after a failed restore or account read:
+/// the native side removes it only when the server ended the session (`ends_session`), so a sign-in that is still saved means
+/// "try again", never "signed out".
+#[tauri::command]
+pub async fn native_has_saved_session(
+    app: AppHandle,
+    server_id: Option<String>,
+) -> Result<bool, String> {
+    run_auth_task(move || {
+        let scope = selected_scope(&app, server_id.as_deref())?;
+        Ok(AppHost(&app).load_token(&scope)?.is_some())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1866,6 +2024,56 @@ pub(crate) fn forget_server(app: &AppHandle, entry: &servers::ServerEntry) {
 mod tests {
     use super::super::test_support::{access_token, error_json, mock_backend, session_json};
     use super::*;
+
+    #[test]
+    fn the_policy_keeps_the_test_server_offer_for_the_settings_card() {
+        let base = r#""policyVersion":"1","roles":["admin"],"channel":"dev","managedFeatureIds":[],"logUpload":{"auto":false},"guardEnforcement":"observe","diagnosticsProfile":"production""#;
+        let offered: NativePolicy = serde_json::from_str(&format!(
+            r#"{{{base},"testServer":{{"offered":true,"current":false}}}}"#
+        ))
+        .unwrap();
+        let page = serde_json::to_value(&offered).unwrap();
+        assert_eq!(
+            page["testServer"]["offered"], true,
+            "the page reads policy.testServer.offered"
+        );
+        assert_eq!(page["testServer"]["current"], false);
+        let none: NativePolicy = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        assert!(none.test_server.is_none());
+        assert!(serde_json::to_value(&none)
+            .unwrap()
+            .get("testServer")
+            .is_none());
+    }
+
+    #[test]
+    fn the_policy_keeps_the_log_upload_access_for_the_settings_card() {
+        let base = r#""policyVersion":"1","roles":[],"channel":"stable","managedFeatureIds":[],"guardEnforcement":"observe","diagnosticsProfile":"production""#;
+        let open: NativePolicy = serde_json::from_str(&format!(
+            r#"{{{base},"logUpload":{{"auto":false,"allowed":true,"privacyNeeded":false,"privacyVersion":"2026-11-01"}}}}"#
+        ))
+        .unwrap();
+        let page = serde_json::to_value(&open).unwrap();
+        assert_eq!(
+            page["logUpload"]["allowed"], true,
+            "the page reads policy.logUpload.allowed"
+        );
+        assert_eq!(page["logUpload"]["privacyNeeded"], false);
+        assert_eq!(page["logUpload"]["privacyVersion"], "2026-11-01");
+        let accept: NativePolicy = serde_json::from_str(&format!(
+            r#"{{{base},"logUpload":{{"auto":false,"allowed":false,"privacyNeeded":true,"privacyVersion":"2026-11-01"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&accept).unwrap()["logUpload"]["privacyNeeded"],
+            true
+        );
+        let older: NativePolicy =
+            serde_json::from_str(&format!(r#"{{{base},"logUpload":{{"auto":false}}}}"#)).unwrap();
+        let older_page = serde_json::to_value(&older).unwrap();
+        assert!(older_page["logUpload"].get("allowed").is_none());
+        assert!(older_page["logUpload"].get("privacyNeeded").is_none());
+    }
 
     #[test]
     fn the_account_id_comes_from_the_access_tokens_user_id_claim() {
@@ -2156,6 +2364,90 @@ mod tests {
             Some("official-refresh-secret")
         );
         assert!(host.ended().is_empty());
+    }
+
+    fn cache_stale_access(scope: &AuthScope) {
+        let stale = NativeSession {
+            access_token: access_token("stale"),
+            refresh_token: "r".into(),
+            account: serde_json::from_str::<NativeSession>(&session_json("s", "r"))
+                .unwrap()
+                .account,
+        };
+        cache_access(scope, session_epoch::current(scope.key()), &stale);
+    }
+
+    fn get_me(scope: &AuthScope, token: &str) -> Result<reqwest::blocking::Response, String> {
+        http_client_for(scope)?
+            .get(format!("{}/launcher/v1/me", scope.base_url()))
+            .bearer_auth(token)
+            .send()
+            .map_err(|_| "unreachable".to_string())
+    }
+
+    #[test]
+    fn a_routes_403_reaches_the_caller_with_its_code_and_never_rotates_the_session() {
+        // [2026-10-23] Maintenance refuses hosting with 403 every few seconds; each one used to rotate the session.
+        let (base, requests) = mock_backend(vec![(403, error_json("AUTH_APPROVAL_PENDING"))]);
+        let scope = local("s-auth-403-refusal", &base);
+        let host = TestHost::with(&[(&scope, "kept-refresh")]);
+        cache_stale_access(&scope);
+        let response = send_authorized_with(&host, &scope, |token| get_me(&scope, token)).unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+        let body = response.bytes().unwrap().to_vec();
+        assert_eq!(
+            error_code_of(&body).as_deref(),
+            Some("AUTH_APPROVAL_PENDING")
+        );
+        assert_eq!(requests.recv().unwrap().path, "/launcher/v1/me");
+        assert!(requests.try_recv().is_err(), "no refresh was sent");
+        assert_eq!(host.token(&scope).as_deref(), Some("kept-refresh"));
+        assert!(host.ended().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_refused_for_maintenance_an_outage_or_a_rate_limit_keeps_the_saved_sign_in() {
+        let (base, _requests) = mock_backend(vec![
+            (403, error_json("AUTH_APPROVAL_PENDING")),
+            (503, String::new()),
+            (429, error_json("AUTH_RATE_LIMITED")),
+        ]);
+        let scope = local("s-auth-keep-sign-in", &base);
+        let host = TestHost::with(&[(&scope, "kept-refresh")]);
+        for _ in 0..3 {
+            let error = refresh_session_with(&host, &scope).err().expect("refused");
+            assert_eq!(
+                host.token(&scope).as_deref(),
+                Some("kept-refresh"),
+                "{error}"
+            );
+        }
+        assert!(host.ended().is_empty());
+    }
+
+    #[test]
+    fn an_expired_session_or_a_banned_account_ends_the_sign_in() {
+        let (base, _requests) = mock_backend(vec![(401, error_json("AUTH_REFRESH_INVALID"))]);
+        let scope = local("s-auth-expired", &base);
+        let host = TestHost::with(&[(&scope, "dead-refresh")]);
+        assert!(refresh_session_with(&host, &scope).is_err());
+        assert_eq!(host.token(&scope), None);
+        assert_eq!(host.ended(), vec![scope.key().to_string()]);
+
+        // A route refusing a banned account goes through the refresh, which the server refuses the same way: signed out.
+        let (base, requests) = mock_backend(vec![
+            (403, error_json("AUTH_ACCOUNT_BANNED")),
+            (403, error_json("AUTH_ACCOUNT_BANNED")),
+        ]);
+        let scope = local("s-auth-banned", &base);
+        let host = TestHost::with(&[(&scope, "banned-refresh")]);
+        cache_stale_access(&scope);
+        let error = send_authorized_with(&host, &scope, |token| get_me(&scope, token)).unwrap_err();
+        assert_eq!(error, "This account has been banned.");
+        assert_eq!(requests.recv().unwrap().path, "/launcher/v1/me");
+        assert_eq!(requests.recv().unwrap().path, "/launcher/v1/auth/refresh");
+        assert_eq!(host.token(&scope), None);
+        assert_eq!(host.ended(), vec![scope.key().to_string()]);
     }
 
     #[test]
@@ -2828,6 +3120,7 @@ mod tests {
             Some(NativeDiscordLink {
                 linked: false,
                 username: None,
+                avatar_url: None,
             })
         );
         let request = requests.recv().unwrap();
@@ -2881,7 +3174,8 @@ mod tests {
         requests.recv().unwrap();
         assert_eq!(
             sole,
-            "Discord is this account's only sign-in, so it can't be unlinked."
+            "Discord is this account's only sign-in, so it can't be unlinked yet. \
+             Set a password first with \"Forgot password?\" on the sign-in screen, then unlink Discord."
         );
 
         let not_linked = confirm_discord_unlink_with(&host, &scope, "123456")

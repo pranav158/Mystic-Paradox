@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms under AGPLv3 Section 7 apply. See ADDITIONAL_TERMS.md.
 
-//! Guard's integrity measurements, run on every heartbeat of a protected game (`launch::guard::integrity_signals`):
-//! executable private memory, the hash allowlist of loaded modules, the protected code pages of the signed artifacts,
-//! and the publisher of each module that fails the allowlist. The launcher only measures and reports. Nothing here
-//! ends a process or blocks a launch; the backend decides what a finding means.
+//! Guard's integrity measurements of a protected game (`launch::guard::integrity_signals`): the hash allowlist of loaded
+//! modules and the publisher of each module that fails it (every heartbeat), executable private memory and the protected
+//! code pages of the signed artifacts (every `MEMORY_MEASURE_INTERVAL`, since 26 Oct). The launcher only measures and
+//! reports. Nothing here ends a process or blocks a launch; the backend decides what a finding means.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -330,19 +330,80 @@ fn unexpected_module_report(candidates: Vec<UnexpectedCandidate>) -> Vec<Unexpec
     )
 }
 
+/// [2026-10-26] The memory measurements - the walk over
+/// the game's address space and the reads of the protected code pages, both from outside the game - run at most once every
+/// `MEMORY_MEASURE_INTERVAL` per game process; the heartbeats in between report the last values, and the process is then opened
+/// without read access to its memory (`launch::guard::collect_signals`). The module list is still checked on every heartbeat.
+pub(crate) const MEMORY_MEASURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[derive(Clone, Copy)]
+struct MemoryMeasure {
+    at: std::time::Instant,
+    private_executable_bytes: usize,
+    writable_executable_bytes: usize,
+    protected_page_mismatch_count: usize,
+}
+
+fn memory_measures() -> &'static Mutex<HashMap<u32, MemoryMeasure>> {
+    static MEASURES: OnceLock<Mutex<HashMap<u32, MemoryMeasure>>> = OnceLock::new();
+    MEASURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether this heartbeat measures the process's memory (none yet for this process, or the last is `MEMORY_MEASURE_INTERVAL` old).
+pub(crate) fn memory_measurement_due(process_id: u32) -> bool {
+    memory_measures()
+        .lock()
+        .map(|measures| {
+            measures
+                .get(&process_id)
+                .is_none_or(|last| last.at.elapsed() >= MEMORY_MEASURE_INTERVAL)
+        })
+        .unwrap_or(true)
+}
+
+fn remember_memory_measure(process_id: u32, measure: MemoryMeasure) {
+    if let Ok(mut measures) = memory_measures().lock() {
+        // Process ids are reused; an entry this old belongs to a game that has ended.
+        measures.retain(|_, last| last.at.elapsed() < std::time::Duration::from_secs(3600));
+        measures.insert(process_id, measure);
+    }
+}
+
+fn last_memory_measure(process_id: u32) -> Option<MemoryMeasure> {
+    memory_measures()
+        .lock()
+        .ok()
+        .and_then(|measures| measures.get(&process_id).copied())
+}
+
 /// # Safety
-/// `process` must be an open handle with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` access, and
-/// `modules` must come from a Toolhelp snapshot of that same process.
+/// `process` must be an open handle with `PROCESS_QUERY_INFORMATION` access, plus `PROCESS_VM_READ` when `measure_memory`
+/// is true, and `modules` must come from a Toolhelp snapshot of that same process.
 pub(crate) unsafe fn collect(
     process: HANDLE,
     process_id: u32,
     payload: &GuardPayload,
     game_dir: &Path,
     modules: &[LoadedModule],
+    measure_memory: bool,
 ) -> IntegritySignals {
     let mut signals = IntegritySignals::default();
+    // Between measurements: the last values (`memory_measurement_due` asks for one while a process has none).
+    let reuse = if measure_memory {
+        None
+    } else {
+        last_memory_measure(process_id)
+    };
+    if let Some(last) = reuse {
+        signals.private_executable_bytes = last.private_executable_bytes;
+        signals.writable_executable_bytes = last.writable_executable_bytes;
+        signals.protected_page_mismatch_count = last.protected_page_mismatch_count;
+    }
     let mut address = 0usize;
     loop {
+        if !measure_memory {
+            break;
+        }
         let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         let read = VirtualQueryEx(
             process,
@@ -401,7 +462,6 @@ pub(crate) unsafe fn collect(
         .map(|path| path.to_string_lossy().to_lowercase())
         .collect::<Vec<_>>();
     let steam_roots = steam_roots(&program_files);
-    let mut unexpected_details = Vec::new();
     let mut candidates = Vec::new();
     for module in modules {
         let lower = module.path.to_lowercase();
@@ -421,15 +481,11 @@ pub(crate) unsafe fn collect(
                             candidates.push(candidate);
                         }
                     }
-                    if unexpected_details.len() < 16 {
-                        unexpected_details.push(format!(
-                            "name={:?} sha256={}",
-                            module.name,
-                            result.unwrap_or_else(|_| "unreadable".into())
-                        ));
-                    }
                 }
             }
+        }
+        if !measure_memory {
+            continue;
         }
         if let Some(artifact) = payload
             .artifacts
@@ -466,20 +522,61 @@ pub(crate) unsafe fn collect(
             }
         }
     }
-    signals.unexpected_modules = unexpected_module_report(candidates);
-    if signals.unexpected_module_count > 0 {
-        crate::launch::process::append_active_session_log(&format!(
-            "guard unexpected modules pid={process_id} count={} first_16=[{}]",
-            signals.unexpected_module_count,
-            unexpected_details.join(", ")
-        ));
+    if measure_memory {
+        remember_memory_measure(
+            process_id,
+            MemoryMeasure {
+                at: std::time::Instant::now(),
+                private_executable_bytes: signals.private_executable_bytes,
+                writable_executable_bytes: signals.writable_executable_bytes,
+                protected_page_mismatch_count: signals.protected_page_mismatch_count,
+            },
+        );
     }
+    // [2026-11-03] Sent in the heartbeat only: the player's session log never lists what Guard found.
+    signals.unexpected_modules = unexpected_module_report(candidates);
     signals
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_measured_first_then_at_most_once_per_interval() {
+        // A process id no real test process has.
+        let process_id = u32::MAX - 7;
+        assert!(memory_measurement_due(process_id), "none yet: measured");
+        remember_memory_measure(
+            process_id,
+            MemoryMeasure {
+                at: std::time::Instant::now(),
+                private_executable_bytes: 4096,
+                writable_executable_bytes: 0,
+                protected_page_mismatch_count: 1,
+            },
+        );
+        assert!(!memory_measurement_due(process_id), "just measured: reused");
+        let last = last_memory_measure(process_id).expect("kept");
+        assert_eq!(
+            (
+                last.private_executable_bytes,
+                last.protected_page_mismatch_count
+            ),
+            (4096, 1)
+        );
+        remember_memory_measure(
+            process_id,
+            MemoryMeasure {
+                at: std::time::Instant::now() - MEMORY_MEASURE_INTERVAL,
+                ..last
+            },
+        );
+        assert!(
+            memory_measurement_due(process_id),
+            "an interval old: measured again"
+        );
+    }
 
     #[test]
     fn platform_module_allowlist_is_narrow() {

@@ -17,6 +17,9 @@ import { realmStatus, type RealmStatus } from "./realmStatus";
 // different account on the same PC never sees another account's standing.
 
 export const REALM_STATUS_POLL_MS = 15_000;
+// [2026-10-23] While the realm is starting (its host just pressed Start realm), it is read again this often, so Home switches to
+// Play within a couple of seconds of the realm coming online instead of at the next 15 s read.
+export const REALM_STATUS_STARTING_POLL_MS = 2_000;
 
 const lastKnown = new Map<string, RealmStatus | null>();
 
@@ -56,6 +59,7 @@ export function useRealmStatus(server: SelectedServer | null | undefined, accoun
     setEntry({ key, status: lastKnown.get(key) ?? null });
     let cancelled = false;
     let running = false;
+    let followUp: number | undefined;
     const check = async () => {
       if (running) return;
       running = true;
@@ -66,6 +70,8 @@ export function useRealmStatus(server: SelectedServer | null | undefined, accoun
         if (cancelled) return;
         lastKnown.set(key, next);
         setEntry({ key, status: next });
+        window.clearTimeout(followUp);
+        followUp = next?.state === "starting" ? window.setTimeout(() => void check(), REALM_STATUS_STARTING_POLL_MS) : undefined;
       } finally {
         running = false;
       }
@@ -79,6 +85,7 @@ export function useRealmStatus(server: SelectedServer | null | undefined, accoun
       cancelled = true;
       checkRef.current = () => {};
       window.clearInterval(timer);
+      window.clearTimeout(followUp);
       window.removeEventListener("focus", onFocus);
     };
   }, [id, key, realmName]);
