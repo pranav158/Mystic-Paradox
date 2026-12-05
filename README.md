@@ -5,22 +5,32 @@
 <h1 align="center">Mystic Paradox</h1>
 
 <p align="center">
-  <b>Private server for Dauntless</b> — play Dauntless 1.14.7 again on the official Mystic Paradox server. This
-  repository holds the code released before 10 November 2026, under AGPL-3.0.
+  <b>Play Dauntless again.</b> Mystic Paradox is a free community server for Dauntless 1.14.7, the game's final
+  release, with new Behemoths, islands, weapons and armour, dedicated servers in US Central, Europe and Asia, and up to
+  12 Slayers in a hunt. One launcher downloads the game for you, with no manual setup: you play in a few clicks.
+</p>
+
+<p align="center">
+  <a href="https://mysticparadox.com"><b>mysticparadox.com</b></a> ·
+  <a href="https://mysticparadox.com/docs/launcher"><b>Download the launcher</b></a> ·
+  <a href="https://discord.gg/e3HuAZGdU3"><b>Discord</b></a>
 </p>
 
 <p align="center">
   <a href="NOTICE.md"><img alt="License: AGPL-3.0-only, code before 10 November 2026" src="https://img.shields.io/badge/license-AGPL--3.0--only%20(before%2010%20Nov%202026)-blue"></a>
   <a href="docs/DAUNTLESS_1_14_7_PORT.md"><img alt="Dauntless: 1.14.7" src="https://img.shields.io/badge/Dauntless-1.14.7-orange"></a>
-  <a href="https://github.com/pranav158/Mystic-Paradox/releases"><img alt="Launcher: download" src="https://img.shields.io/badge/launcher-download-brightgreen"></a>
-  <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-lightgrey">
+  <a href="https://mysticparadox.com/docs/launcher"><img alt="Download the launcher at mysticparadox.com" src="https://img.shields.io/badge/download-mysticparadox.com-brightgreen"></a>
+  <a href="https://mysticparadox.com/docs/linux"><img alt="Play on Windows, or on Linux with Proton or Wine" src="https://img.shields.io/badge/play%20on-Windows%20%7C%20Linux-lightgrey"></a>
   <a href="https://discord.gg/e3HuAZGdU3"><img alt="Discord: join the server" src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
+<p align="center"><sub>This repository holds the code Mystic Paradox released before 10 November 2026, under AGPL-3.0, for
+developers and self-hosters. You don't need anything from it to play.</sub></p>
+
 <p align="center">
+  <a href="#-play-dauntless-on-mystic-paradox">Play</a> ·
+  <a href="#-why-play-on-mystic-paradox">Why Mystic Paradox</a> ·
   <a href="#-what-this-repository-holds">This repository</a> ·
-  <a href="#-play-on-the-official-server">Play</a> ·
-  <a href="#-on-the-official-server">Official server</a> ·
   <a href="#-host-your-own-server">Host your own</a> ·
   <a href="#-documentation">Docs</a> ·
   <a href="docs/FAQ.md">FAQ</a> ·
@@ -47,6 +57,77 @@
 > Epic Games, Forte Labs, or any current or former Dauntless rights holder. This repository ships
 > **source code only** — no game files, SDK, game data or assets.
 
+## 🎮 Play Dauntless on Mystic Paradox
+
+From download to Ramsgate in a few clicks, with no manual setup:
+
+1. **Download the launcher** from **[mysticparadox.com](https://mysticparadox.com/docs/launcher)** and install it.
+2. **Create your account** in the launcher with an email and a password. An account with Discord linked can also
+   sign in with Discord.
+3. **Get the game:** press **Download game** and the launcher downloads Dauntless 1.14.7 for you (14.9 GB) and checks
+   every file. Already have 1.14.7? Press **Locate my game** instead.
+4. **Press Play.** You land in Ramsgate. The launcher keeps itself and the game's runtime up to date.
+
+> [!TIP]
+> Always start Dauntless from the Mystic Paradox launcher. Don't let the Epic Games Launcher, Heroic or Legendary
+> update the game folder: they install 2.1.1, which Mystic Paradox does not run. If it happens, **Verify & repair** in
+> the launcher puts 1.14.7 back.
+
+### Guides on mysticparadox.com
+
+- 🖥️ **[Install the launcher](https://mysticparadox.com/docs/launcher)**: download, your account and your first Play
+- 📥 **[Get the game](https://mysticparadox.com/docs/get-the-game)**: download Dauntless 1.14.7 in the launcher, or use a
+  copy you already have; verify and repair
+- 🤝 **[Realms and friends](https://mysticparadox.com/docs/realms)**: join a friend's realm, find a public one, or host
+  your own
+- 🐧 **[Linux](https://mysticparadox.com/docs/linux)**: play through Proton or Wine
+- 🛠️ **[Troubleshooting](https://mysticparadox.com/docs/troubleshooting)** and **[FAQ](https://mysticparadox.com/docs/faq)**
+- 📰 **[News](https://mysticparadox.com/news)** and **[Leaderboards](https://mysticparadox.com/leaderboards)**
+
+Questions, news and help are also on our [Discord server](https://discord.gg/e3HuAZGdU3).
+
+## ✨ Why play on Mystic Paradox
+
+The official server runs a newer, rewritten version of the Mystic Paradox code that is not published here. This is
+what players get there today. It is not a list of what this repository contains.
+
+- **New Behemoths and islands:** **Karkonos** and his island event Titan's Awakening, and the umbral island
+  **Twilight's Domain**, from the game's last era and rebuilt for 1.14.7; **Paradox Isle**, the community's own
+  island, with its three-round Paradox Breach; and **Kimchi**, a frost Behemoth the game's makers planned but never
+  finished (in testing).
+- **Custom weapons, armour and transmogs:** **the Bow**, a new weapon (in testing), and custom armour such as the
+  **Cobra Queen**. More Behemoths, weapons, armour, cells, game modes and skins are on the way.
+- **Dedicated regional servers:** dedicated servers in **US Central**, **Europe** and **Asia** run Ramsgate around the
+  clock and host hunts, so there is always a server to play on.
+- **Community realms as a backup:** host a realm on your own PC from the launcher, or join a friend's or a public one.
+  Your progress stays on your account, whoever hosts.
+- **Up to 12 Slayers in one hunt** on the islands, and you can join a hunt that is already running.
+- **Smooth connections:** Mystic Paradox's own relays in five regions beside Cloudflare's network in more than 330
+  cities, and the launcher picks the fastest. **DirectX 12 and frame generation** are in testing.
+- **Free:** free and non-commercial. Nothing is sold and there are no paid perks.
+- **Hubs:** Ramsgate and the Training Grounds.
+- **Hunts:** the Shattered Isles and the Hunting Grounds, **Escalations**, **Trials**, **the Gauntlet** and
+  **Paradox Isle events**.
+- **Together:** parties, also across realms (invite a friend who is in another realm, start a hunt, and you land in
+  the same hunt), friends, chat, **guilds** and **leaderboards**.
+- **Your Slayer, saved on the server:** loot, XP, weapon levels, reforge, mastery, bounties, **Slayer's Path**, the
+  **Hunt Pass**, **loadouts**, **pets** and the in-game store.
+- **Paradox realms:** every hub and hunt runs in a realm, on a dedicated regional server or hosted by a Slayer. A
+  self-hosted server can run realms too, or classic dedicated hubs and hunts.
+- **Graphics:** NVIDIA **DLSS** upscaling, turned on in the launcher's settings; the DLSS module is not part of this
+  repository. AMD **FSR 2.2** is in this repository's runtime, off unless switched on (see
+  [ParadoxRuntime/fsr](ParadoxRuntime/fsr/README.md)).
+- **Launcher:** sign in with email or Discord; it downloads Dauntless 1.14.7 for you, **Verify & repair** keeps the
+  game files on 1.14.7, and the launcher and the game's runtime update themselves. On Windows, and on Linux through
+  Proton or Wine.
+
+What's new on the server: [mysticparadox.com/news](https://mysticparadox.com/news).
+
+| Game version | State |
+|---|---|
+| **Dauntless 1.14.7** (CL `647472`) | ✅ **Live** on the official server; `main` targets 1.14.7 — [progress notes](docs/DAUNTLESS_1_14_7_PORT.md) · [co-op and realms](docs/SELF_HOSTING.md#co-op-hunts-and-paradox-realms) |
+| **Dauntless 1.12.0** (CL `392819`) | 🗄️ Legacy, no longer updated — build it from the [`dauntless-1.12.0`](https://github.com/pranav158/Mystic-Paradox/tree/dauntless-1.12.0) tag |
+
 ## 📦 What this repository holds
 
 > [!IMPORTANT]
@@ -67,50 +148,13 @@ tools.
   subject to an open-source licence such as the AGPL, so they are kept in a separate module that is not part of this repository. AMD FidelityFX Super
   Resolution 2.2 is included under its own MIT licence.
 
-## 🎮 Play on the official server
-
-1. **Install Dauntless 1.14.7** from Epic with your own account — [Installing Dauntless](docs/INSTALLING_DAUNTLESS.md).
-2. **Download the Mystic Paradox launcher** from the [Releases](https://github.com/pranav158/Mystic-Paradox/releases)
-   page and install it. It keeps itself and the game's runtime up to date. Each release lists the installer's
-   SHA-256 in `SHA256SUMS` if you want to check your download.
-3. **Create your account** in the launcher, with an email and a password or through Discord.
-4. **Point the launcher at your Dauntless folder and press Play.**
-
-Questions, news and help are on our [Discord server](https://discord.gg/e3HuAZGdU3).
-
-## ✨ On the official server
-
-The official server runs a newer, rewritten version of the Mystic Paradox code that is not published here. This is
-what players get there today. It is not a list of what this repository contains.
-
-- **Hubs:** Ramsgate and the Training Grounds.
-- **Hunts:** the Shattered Isles and the Hunting Grounds, **Escalations**, **Trials**, **the Gauntlet** and
-  **Paradox Isle events**.
-- **Together:** parties, also across realms (invite a friend who is in another realm, start a hunt, and you land in
-  the same hunt), friends, chat, **guilds** and **leaderboards**.
-- **Your Slayer, saved on the server:** loot, XP, weapon levels, reforge, mastery, bounties, **Slayer's Path**, the
-  **Hunt Pass**, **loadouts**, **pets** and the in-game store.
-- **Paradox realms:** every hub and hunt on the official server is hosted on a player's PC and joined through
-  **Mystic Relay**, so the game does not depend on rented game servers. Host a realm of your own from the launcher
-  and choose who can join: Solo, Allowlisted or Public. A self-hosted server can run realms too, or classic
-  dedicated hubs and hunts.
-- **Graphics:** NVIDIA **DLSS** upscaling, turned on in the launcher's settings; the DLSS module is not part of this
-  repository. AMD **FSR 2.2** is in this repository's runtime, off unless switched on (see
-  [ParadoxRuntime/fsr](ParadoxRuntime/fsr/README.md)).
-- **Launcher:** sign in with email or Discord; the launcher and the game's runtime update themselves; install checks;
-  and **About → Check this build** confirms that your launcher and its files match the official release.
-
-| Game version | State |
-|---|---|
-| **Dauntless 1.14.7** (CL `647472`) | ✅ **Live** on the official server; `main` targets 1.14.7 — [progress notes](docs/DAUNTLESS_1_14_7_PORT.md) · [co-op and realms](docs/SELF_HOSTING.md#co-op-hunts-and-paradox-realms) |
-| **Dauntless 1.12.0** (CL `392819`) | 🗄️ Legacy, no longer updated — build it from the [`dauntless-1.12.0`](https://github.com/pranav158/Mystic-Paradox/tree/dauntless-1.12.0) tag |
-
 ## 🏠 Host your own server
 
 Run Mystic Paradox for yourself and your friends, from source. These steps are for the current code in `main`.
 
 1. **Read the [FAQ](docs/FAQ.md)** — what the project is, what it isn't, and where to get help.
-2. **Install Dauntless 1.14.7** from Epic with your own account — [Installing Dauntless](docs/INSTALLING_DAUNTLESS.md).
+2. **Get Dauntless 1.14.7** with the Mystic Paradox launcher's **Download game**, or with Legendary and the 1.14.7
+   manifest — [Installing Dauntless](docs/INSTALLING_DAUNTLESS.md).
 3. **Generate the SDK** from your own 1.14.7 install — [Generating the SDK](docs/GENERATING_SDK.md).
 4. **Generate the game data** from the same install — [Generating game data](docs/GENERATING_GAME_DATA.md).
 5. **Deploy and play** — [Self-hosting](docs/SELF_HOSTING.md) walks from source to Ramsgate:
@@ -120,7 +164,8 @@ Run Mystic Paradox for yourself and your friends, from source. These steps are f
 
 | Guide | What's inside |
 |---|---|
-| 🎮 [Installing Dauntless](docs/INSTALLING_DAUNTLESS.md) | Getting the 1.14.7 client from Epic with your own account and Legendary |
+| 🌐 [Player guides](https://mysticparadox.com/docs) | On mysticparadox.com: install the launcher, get the game, realms, Linux, troubleshooting |
+| 🎮 [Installing Dauntless](docs/INSTALLING_DAUNTLESS.md) | Getting the 1.14.7 client with the Mystic Paradox launcher; for self-hosting also with Legendary and the 1.14.7 manifest; checks and repair |
 | 🏠 [Self-hosting](docs/SELF_HOSTING.md) | Full deployment: prerequisites, configuration helper, ports, validation, troubleshooting |
 | 🧩 [Generating the SDK](docs/GENERATING_SDK.md) | Dumping the Unreal SDK with Dumper-7 and building the C++ projects |
 | 📦 [Generating game data](docs/GENERATING_GAME_DATA.md) | Exporting the catalogue and tables from your install |

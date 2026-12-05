@@ -29,10 +29,10 @@ says how to turn it on.
 
 ## Is there a public server or launcher?
 
-Yes. Download the launcher from the [Releases](https://github.com/pranav158/Mystic-Paradox/releases) page, create
-an account in it and press Play: it connects to the official Mystic Paradox server and keeps itself and the game's
-runtime up to date. You need your own Dauntless 1.14.7 install ([Installing Dauntless](INSTALLING_DAUNTLESS.md)).
-News and help are on our [Discord server](https://discord.gg/e3HuAZGdU3).
+Yes. Download the launcher from [mysticparadox.com](https://mysticparadox.com/docs/launcher), create an account in
+it and press Play: it connects to the official Mystic Paradox server, downloads Dauntless 1.14.7 for you with no
+manual setup ([Get the game](https://mysticparadox.com/docs/get-the-game)) and keeps itself and the game's runtime
+up to date. News and help are on our [Discord server](https://discord.gg/e3HuAZGdU3).
 
 You can also [self-host the project](SELF_HOSTING.md) to play with friends or run your own server.
 
@@ -45,8 +45,9 @@ longer updated; it builds from the
 [`dauntless-1.12.0`](https://github.com/pranav158/Mystic-Paradox/tree/dauntless-1.12.0) tag. Other versions are
 not expected to work.
 
-If Dauntless is in your Epic Games library, [Installing Dauntless](INSTALLING_DAUNTLESS.md) shows how to download
-1.14.7 from Epic with your own account. Epic itself now only offers 2.1.1, which is not supported.
+The Mystic Paradox launcher downloads 1.14.7 for you, whether you play on the official server or self-host from this
+code. For self-hosting you can also download it with Legendary or a similar tool and the 1.14.7 manifest
+([Installing Dauntless](INSTALLING_DAUNTLESS.md)). The store's build is now 2.1.1, which is not supported.
 
 ## How can I help with development or contact you?
 
