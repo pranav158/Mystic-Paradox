@@ -127,7 +127,9 @@ servers.
 ### Realms only on the official server (15 October 2026)
 
 - The official server runs no dedicated servers any more: every hub and hunt is a Paradox realm hosted on a
-  player's PC.
+  player's PC. **Update:** since late November 2026, dedicated regional servers in US Central, Europe and Asia run
+  Ramsgate and hunts again, with community-hosted realms as a backup
+  ([Why play on Mystic Paradox](../README.md#-why-play-on-mystic-paradox)).
 - **Hunt end:** calling the airship at the end of a hunt used to cut the hunt server out from under the
   player. The hunt now drains and closes once everyone has left it.
 - Email codes for sign-up, password reset and Discord linking; launcher notices.
